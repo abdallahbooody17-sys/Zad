@@ -1,0 +1,525 @@
+زاد المسلم — جميع ملفات المشروع في ملف نصي واحد
+ملاحظة: هذا الملف للقراءة والنسخ. كل قسم يبدأ بمسار الملف الأصلي.
+أنشئ المجلدات بنفس الأسماء عند نقل الأكواد إلى مشروعك.
+==============================================================================
+
+
+
+==============================================================================
+FILE: .env.example
+==============================================================================
+
+NEXT_PUBLIC_SUPABASE_URL=https://YOUR_PROJECT.supabase.co
+NEXT_PUBLIC_SUPABASE_ANON_KEY=YOUR_SUPABASE_ANON_KEY
+
+
+==============================================================================
+FILE: .gitignore
+==============================================================================
+
+node_modules
+.next
+.env.local
+.DS_Store
+
+
+==============================================================================
+FILE: README-AR.md
+==============================================================================
+
+# زاد المسلم — نسخة ويب موبايل
+
+منصة عربية RTL بتصميم داكن، مبنية باستخدام Next.js وSupabase. لا يوجد تطبيق Android أو APK في هذا المشروع.
+
+## المميزات الموجودة
+- تسجيل حساب جديد وتسجيل الدخول بالبريد وكلمة المرور.
+- نوع دخول عضو / أدمن في شاشة الدخول، مع تحقق حقيقي من صلاحية الأدمن في قاعدة البيانات.
+- حسابات التسجيل الجديدة تصبح `member` تلقائياً.
+- لوحة إدارة للأدمن لنشر المنشورات والأدعية وتعديلها وحذفها.
+- إرسال إشعارات عامة تظهر للمستخدمين المسجلين.
+- بحث وتصنيفات ومفضلة محلية على الجهاز.
+- تصميم عربي داكن ومناسب لشاشات الهواتف.
+
+## 1) إنشاء مشروع Supabase
+1. افتح https://supabase.com وأنشئ مشروعاً جديداً.
+2. من SQL Editor افتح ملف `supabase/schema.sql` والصق محتواه ثم اضغط Run.
+3. من Project Settings > API انسخ Project URL و anon/public key.
+4. انسخ `.env.example` إلى ملف جديد اسمه `.env.local`، وضع القيم الحقيقية:
+   - `NEXT_PUBLIC_SUPABASE_URL`
+   - `NEXT_PUBLIC_SUPABASE_ANON_KEY`
+5. من Authentication > Providers تأكد أن Email مفعّل. يمكنك تعطيل تأكيد البريد أثناء التجربة فقط، والأفضل إبقاؤه مفعلاً للإطلاق.
+
+## 2) إنشاء حساب الأدمن
+1. شغّل الموقع محلياً أو انشره أولاً.
+2. أنشئ حسابك من شاشة «إنشاء حساب» باستخدام بريدك.
+3. أكّد البريد إذا كان تأكيد البريد مفعلاً، ثم سجّل الدخول مرة واحدة.
+4. افتح Supabase > SQL Editor ونفّذ هذا الأمر بعد استبدال البريد ببريدك:
+   ```sql
+   update public.profiles
+   set role = 'admin'
+   where email = 'YOUR_EMAIL@example.com';
+   ```
+5. سجّل الخروج ثم الدخول مرة أخرى واختر «أدمن». ستظهر لوحة الإدارة لحسابك فقط.
+6. لا تعطِ أحداً صلاحية `admin`. لا تضع أي service-role key داخل كود المتصفح أو مستودع GitHub.
+
+## 3) التشغيل
+يتطلب Node.js 20 أو أحدث:
+```bash
+npm install
+npm run dev
+```
+ثم افتح `http://localhost:3000`.
+
+## 4) النشر على Vercel
+1. ارفع مجلد المشروع إلى مستودع GitHub.
+2. في Vercel اختر Add New Project ثم اربط المستودع.
+3. أضف متغيري البيئة نفسهما من `.env.local` في إعدادات Vercel.
+4. اضغط Deploy.
+5. انسخ رابط Vercel وضعه في Supabase > Authentication > URL Configuration:
+   - Site URL: رابط الموقع.
+   - Redirect URLs: أضف رابط الموقع مع `/**` إن لزم.
+
+## ملاحظات مهمة
+- زر «أدمن» في شاشة الدخول يحدد مسار الدخول المقصود فقط؛ لا يمنح الصلاحيات. قاعدة البيانات هي صاحبة القرار.
+- الإشعارات الحالية إشعارات داخل المنصة وليست Push Notifications التي تظهر بعد إغلاق المتصفح. دعم إشعارات المتصفح الفورية يحتاج إعداد Web Push وService Worker ومفاتيح VAPID وخادم إرسال آمن.
+- المفضلة في هذه النسخة محفوظة محلياً على الجهاز/المتصفح. يمكن تطويرها لاحقاً لتتزامن بين الأجهزة.
+- المحتوى التجريبي يظهر عند عدم وجود منشورات في قاعدة البيانات. أدخل المحتوى الحقيقي من لوحة الإدارة.
+
+
+==============================================================================
+FILE: next-env.d.ts
+==============================================================================
+
+/// <reference types="next" />
+/// <reference types="next/image-types/global" />
+
+// NOTE: This file should not be edited
+
+
+==============================================================================
+FILE: next.config.ts
+==============================================================================
+
+import type { NextConfig } from 'next';
+const nextConfig: NextConfig = {};
+export default nextConfig;
+
+
+==============================================================================
+FILE: package.json
+==============================================================================
+
+{
+  "name": "zad-almuslim-web",
+  "version": "1.0.0",
+  "private": true,
+  "scripts": {"dev": "next dev", "build": "next build", "start": "next start", "lint": "next lint"},
+  "dependencies": {
+    "@supabase/supabase-js": "^2.49.1",
+    "lucide-react": "^0.468.0",
+    "next": "^15.1.6",
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0"
+  },
+  "devDependencies": {"@types/node": "^22.10.5", "@types/react": "^19.0.6", "@types/react-dom": "^19.0.3", "typescript": "^5.7.3"}
+}
+
+
+==============================================================================
+FILE: tsconfig.json
+==============================================================================
+
+{
+  "compilerOptions": {
+    "target": "ES2017", "lib": ["dom", "dom.iterable", "esnext"],
+    "allowJs": true, "skipLibCheck": true, "strict": true, "noEmit": true,
+    "esModuleInterop": true, "module": "esnext", "moduleResolution": "bundler",
+    "resolveJsonModule": true, "isolatedModules": true, "jsx": "preserve",
+    "incremental": true, "plugins": [{"name": "next"}],
+    "paths": {"@/*": ["./*"]}
+  },
+  "include": ["next-env.d.ts", "**/*.ts", "**/*.tsx", ".next/types/**/*.ts"],
+  "exclude": ["node_modules"]
+}
+
+
+==============================================================================
+FILE: app/globals.css
+==============================================================================
+
+@import url('https://fonts.googleapis.com/css2?family=Alexandria:wght@300;400;500;600;700;800&family=Amiri:wght@400;700&display=swap');
+:root{--bg:#080a0c;--panel:#101416;--panel2:#141b19;--line:#202a26;--text:#f1f2ec;--muted:#929c96;--green:#55c69a;--green2:#1d7658;--gold:#c9ad72;--red:#d97777}
+*{box-sizing:border-box}html,body{margin:0;min-height:100%;background:var(--bg);color:var(--text);font-family:'Alexandria',sans-serif}body{max-width:100vw;overflow-x:hidden}button,input,textarea,select{font:inherit}button{cursor:pointer}button:disabled{opacity:.6;cursor:wait}.app-shell{width:100%;max-width:520px;min-height:100dvh;margin:0 auto;padding:0 17px 105px;background:radial-gradient(ellipse at 85% 0%,rgba(33,105,77,.12),transparent 34%),var(--bg);position:relative}.loading-screen,.auth-shell{min-height:100dvh;display:flex;align-items:center;justify-content:center;flex-direction:column;padding:24px}.loading-screen{gap:14px;color:var(--green)}.loading-screen p{font-weight:700}.spin{animation:spin 1s linear infinite}@keyframes spin{to{transform:rotate(360deg)}}.brand-mark{width:62px;height:62px;border-radius:22px;display:grid;place-items:center;color:var(--gold);background:linear-gradient(145deg,#193d30,#101a17);border:1px solid #315d49;box-shadow:0 12px 35px #0008}.brand-mark.small{width:40px;height:40px;border-radius:14px}.auth-shell{position:relative;justify-content:flex-start;padding-top:42px;overflow:hidden}.auth-glow{position:absolute;width:340px;height:340px;top:-190px;left:50%;transform:translateX(-50%);background:#1b694a;filter:blur(100px);opacity:.28;pointer-events:none}.auth-top{display:flex;align-items:center;flex-direction:column;gap:10px;margin-bottom:30px;z-index:1}.auth-top span{font-size:23px;font-weight:800;letter-spacing:1px}.auth-top small,.muted,.copyright{color:var(--muted);font-size:12px}.auth-card{width:100%;max-width:430px;background:linear-gradient(160deg,#121a17,#0d1110);border:1px solid #27362e;border-radius:26px;padding:23px 19px;box-shadow:0 24px 80px #0008;z-index:1}.eyebrow{display:flex;align-items:center;gap:7px;color:var(--green);font-size:11px;font-weight:600}.auth-card h1{font-size:25px;margin:13px 0 5px}.auth-card>.muted{margin:0 0 22px}.auth-switch{display:grid;grid-template-columns:1fr 1fr;padding:4px;background:#090e0c;border:1px solid var(--line);border-radius:13px;margin-bottom:18px}.auth-switch button{border:0;background:transparent;color:var(--muted);padding:11px;border-radius:10px;display:flex;align-items:center;justify-content:center;gap:6px;font-size:12px}.auth-switch button.selected{background:#1b3b2d;color:#9de0be;box-shadow:inset 0 0 0 1px #315f49}.security-note{display:flex;align-items:flex-start;gap:9px;color:#d7c69c;background:#282316;border:1px solid #4b4028;border-radius:12px;padding:11px;font-size:10px;line-height:1.8;margin:-5px 0 15px}.auth-card label,.editor-card label{display:flex;flex-direction:column;gap:8px;color:#c9d1cb;font-size:11px;margin:14px 0}.auth-card input,.editor-card input,.editor-card textarea,.editor-card select{width:100%;background:#090e0c;border:1px solid #27332c;border-radius:12px;color:var(--text);padding:13px;outline:none;font-size:12px}.auth-card input:focus,.editor-card input:focus,.editor-card textarea:focus{border-color:var(--green2)}.primary-btn{border:0;border-radius:13px;background:linear-gradient(110deg,#277b5a,#3ca77a);color:white;padding:13px 16px;display:inline-flex;align-items:center;justify-content:center;gap:8px;font-size:12px;font-weight:700;box-shadow:0 8px 22px #1d76582b}.primary-btn.full,.ghost-btn.full{width:100%}.auth-foot{text-align:center;color:var(--muted);font-size:11px;margin:18px 0 0}.auth-foot button{background:none;border:0;color:var(--green);font-weight:700}.message{color:#d9c58e;font-size:11px;line-height:1.8}.copyright{margin-top:auto;padding-top:25px}.topbar{height:70px;display:flex;align-items:center;justify-content:space-between}.brand-inline{display:flex;align-items:center;gap:10px}.brand-inline b{font-size:14px;display:block}.brand-inline small{display:block;color:var(--muted);font-size:9px;margin-top:2px}.top-actions{display:flex;align-items:center;gap:9px}.icon-btn{position:relative;width:36px;height:36px;border-radius:12px;border:1px solid var(--line);background:#101613;color:#b7c5bb;display:grid;place-items:center}.icon-btn i{position:absolute;width:6px;height:6px;background:var(--gold);border-radius:50%;top:7px;left:7px}.admin-pill{font-size:9px;color:#cbb782;border:1px solid #594c2e;background:#201c12;border-radius:20px;padding:6px 9px;display:flex;gap:5px;align-items:center}.welcome-banner{position:relative;overflow:hidden;border:1px solid #28543f;border-radius:24px;padding:23px 21px 17px;background:radial-gradient(circle at 10% 20%,#2d6e4c55,transparent 45%),linear-gradient(130deg,#12251c,#0d1512 70%);min-height:205px}.welcome-banner:after{content:"۞";position:absolute;left:-14px;bottom:-65px;font-family:serif;font-size:190px;color:#c9ad72;opacity:.07}.banner-stars{color:var(--gold);font-size:14px;letter-spacing:8px}.banner-label{display:block;color:#a8c8b3;font-size:10px;margin-top:17px}.welcome-banner h1{font-size:27px;line-height:1.55;margin:8px 0;font-weight:700}.welcome-banner h1 em{font-style:normal;color:#83d2a7}.welcome-banner p{font-size:10px;color:#a8b7ac;margin:0}.banner-bottom{border-top:1px solid #ffffff17;margin-top:15px;padding-top:11px;color:#d8c28f;font-family:'Amiri',serif;font-size:14px}.quick-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;margin:16px 0 20px}.quick-card{position:relative;text-align:right;border:1px solid var(--line);border-radius:17px;background:linear-gradient(145deg,#131b17,#0e1210);padding:14px 13px;min-height:112px;color:var(--text)}.quick-icon{width:34px;height:34px;border-radius:11px;display:grid;place-items:center;background:#1b3b2d;color:var(--green);margin-bottom:10px}.quick-icon svg{width:17px}.quick-card b{display:block;font-size:11px}.quick-card small{display:block;color:var(--muted);font-size:9px;margin-top:4px}.quick-arrow{position:absolute;left:10px;bottom:14px;color:#63776b}.admin-shortcut{width:100%;display:flex;align-items:center;gap:12px;text-align:right;padding:13px;border:1px solid #51452a;background:#1b1912;border-radius:15px;color:var(--gold);margin:0 0 22px}.admin-shortcut span{flex:1}.admin-shortcut b,.admin-shortcut small{display:block}.admin-shortcut b{font-size:11px}.admin-shortcut small{font-size:9px;color:#a99d7f;margin-top:3px}.content-section{margin-top:20px}.section-heading{display:flex;align-items:end;justify-content:space-between;margin-bottom:13px}.section-heading h2{font-size:19px;margin:5px 0 0}.count{font-size:9px;color:var(--muted);padding-bottom:4px}.search-box{display:flex;align-items:center;gap:9px;background:#101613;border:1px solid var(--line);border-radius:13px;padding:0 12px;height:45px;color:var(--muted)}.search-box input{flex:1;min-width:0;background:none;border:0;outline:0;color:var(--text);font-size:11px}.search-box button{background:none;border:0;color:var(--muted)}.category-strip{display:flex;gap:7px;overflow-x:auto;padding:12px 0 14px;scrollbar-width:none}.category-strip::-webkit-scrollbar{display:none}.category-strip button{white-space:nowrap;background:#111714;border:1px solid var(--line);border-radius:20px;padding:8px 12px;color:#9ba79f;font-size:9px}.category-strip button.active{background:#1b3c2d;border-color:#32664b;color:#a5e1bd}.post-list{display:flex;flex-direction:column;gap:10px}.post-card,.notice-card,.editor-card{border:1px solid var(--line);border-radius:17px;background:linear-gradient(145deg,#131a16,#0e1210);padding:15px}.post-meta{display:flex;align-items:center;justify-content:space-between}.post-meta>span{color:var(--green);background:#183126;border-radius:20px;padding:5px 9px;font-size:9px}.fav{background:none;border:0;color:#839187;padding:3px}.fav.active{color:#df8e9b}.post-card h3{font-size:14px;margin:11px 0 7px}.post-card p{font-family:'Amiri',serif;font-size:17px;line-height:1.9;color:#d1d9d1;margin:0}.post-bottom{display:flex;align-items:center;justify-content:space-between;border-top:1px solid #ffffff0d;margin-top:12px;padding-top:10px}.post-bottom small{font-size:9px;color:var(--muted)}.post-bottom button{display:flex;align-items:center;gap:5px;background:none;border:0;color:var(--green);font-size:9px}.bottom-nav{position:fixed;z-index:10;bottom:0;left:50%;transform:translateX(-50%);width:min(100%,520px);height:73px;padding:8px 9px calc(8px + env(safe-area-inset-bottom));display:flex;justify-content:space-around;background:#0c100ef2;backdrop-filter:blur(18px);border-top:1px solid #28342c}.bottom-nav button{min-width:53px;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:5px;background:none;border:0;color:#77847b}.bottom-nav button svg{width:19px;height:19px}.bottom-nav button small{font-size:8px}.bottom-nav button.nav-active{color:var(--green)}.admin-panel{display:flex;flex-direction:column;gap:13px}.admin-welcome{display:flex;align-items:center;gap:12px;padding:15px;border:1px solid #4c432d;border-radius:15px;background:#1c1a12;color:var(--gold)}.admin-welcome div{display:flex;flex-direction:column;gap:4px}.admin-welcome b{font-size:11px}.admin-welcome small{font-size:9px;color:#b4a783}.editor-card h3,.subheading{font-size:13px;display:flex;align-items:center;gap:8px;margin:0 0 12px}.editor-card textarea{resize:vertical;line-height:1.8}.editor-card select option{background:#101613}.row-actions{display:flex;gap:8px}.ghost-btn{border:1px solid var(--line);background:#151c18;color:#b6c3ba;border-radius:12px;padding:11px 15px;font-size:11px;display:inline-flex;justify-content:center;align-items:center;gap:7px}.manage-row{display:flex;align-items:center;gap:8px;border-bottom:1px solid var(--line);padding:10px 0}.manage-row>div{flex:1;min-width:0}.manage-row b,.manage-row small{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.manage-row b{font-size:10px}.manage-row small{font-size:9px;color:var(--muted);margin-top:4px}.danger{color:var(--red)}.notice-list{display:flex;flex-direction:column;gap:9px}.notice-card{display:flex;gap:11px}.notice-icon{width:35px;height:35px;flex-shrink:0;border-radius:11px;background:#1b3b2d;color:var(--green);display:grid;place-items:center}.notice-card b{font-size:11px}.notice-card p{font-size:10px;color:#bac5bc;line-height:1.8;margin:5px 0}.notice-card small{font-size:9px;color:var(--muted)}.empty-state{min-height:150px;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:9px;color:#65746a}.empty-state b{font-size:11px;color:#aeb9b0}.empty-state small{font-size:9px}.toast{position:fixed;z-index:20;bottom:85px;left:50%;transform:translateX(-50%);max-width:90%;background:#253b2e;border:1px solid #477657;border-radius:12px;padding:11px 14px;color:#d9f1df;font-size:10px;display:flex;gap:8px;align-items:center}.account-sheet{position:fixed;z-index:9;bottom:80px;left:50%;transform:translateX(-50%);width:min(calc(100% - 30px),480px);background:#151c18;border:1px solid #34443a;border-radius:20px;padding:20px;display:flex;align-items:center;flex-direction:column;gap:10px;box-shadow:0 20px 60px #000b}.account-avatar{width:48px;height:48px;border-radius:16px;background:#1b3b2d;color:var(--green);display:grid;place-items:center}.account-sheet b{font-size:12px}.account-sheet span{font-size:10px;color:var(--muted)}@media(min-width:600px){.app-shell{border-inline:1px solid #1b241e}.auth-shell{max-width:520px;margin:auto}}
+
+
+==============================================================================
+FILE: app/layout.tsx
+==============================================================================
+
+import type { Metadata, Viewport } from "next";
+import "./globals.css";
+
+export const metadata: Metadata = {
+  title: "زاد المسلم | نورٌ لحياتك",
+  description: "منصة إيمانية للأذكار والأدعية والقرآن وقصص الأنبياء",
+  applicationName: "زاد المسلم"
+};
+export const viewport: Viewport = {
+  width: "device-width", initialScale: 1, maximumScale: 1, userScalable: false,
+  themeColor: "#080a0c"
+};
+export default function RootLayout({ children }: Readonly<{ children: React.ReactNode }>) {
+  return <html lang="ar" dir="rtl"><body>{children}</body></html>;
+}
+
+
+==============================================================================
+FILE: app/page.tsx
+==============================================================================
+
+ "use client";
+
+import { useEffect, useMemo, useState } from "react";
+import {
+  BookOpen, Heart, House, Bell, UserRound, LogOut, ShieldCheck,
+  Plus, Trash2, Pencil, Search, Sparkles, MoonStar, Menu, X,
+  BookMarked, Send, ChevronLeft, LoaderCircle, LockKeyhole
+} from "lucide-react";
+import { supabase } from "@/lib/supabase";
+
+type Profile = { id: string; email: string; role: "admin" | "member" };
+type Post = { id: string; title: string; body: string; category: string; created_at: string };
+type Notice = { id: string; title: string; body: string; created_at: string };
+
+const categories = ["الكل", "أدعية", "أذكار", "آيات قرآنية", "أحاديث", "قصص الأنبياء", "خواطر إيمانية"];
+const initialPosts: Post[] = [
+  { id: "sample-1", title: "دعاء راحة القلب", body: "اللهم إني أسألك راحةً في القلب، وسكينةً في النفس، وطمأنينةً لا تزول، وقربًا منك يا أرحم الراحمين.", category: "أدعية", created_at: new Date().toISOString() },
+  { id: "sample-2", title: "ذكر يطمئن القلب", body: "ألا بذكر الله تطمئن القلوب.", category: "آيات قرآنية", created_at: new Date().toISOString() },
+  { id: "sample-3", title: "دعاء التيسير", body: "اللهم لا سهل إلا ما جعلته سهلاً، وأنت تجعل الحزن إذا شئت سهلاً.", category: "أدعية", created_at: new Date().toISOString() }
+];
+
+export default function Home() {
+  const [sessionUser, setSessionUser] = useState<any>(null);
+  const [profile, setProfile] = useState<Profile | null>(null);
+  const [posts, setPosts] = useState<Post[]>(initialPosts);
+  const [notices, setNotices] = useState<Notice[]>([]);
+  const [tab, setTab] = useState("الرئيسية");
+  const [category, setCategory] = useState("الكل");
+  const [query, setQuery] = useState("");
+  const [favorites, setFavorites] = useState<string[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [authMode, setAuthMode] = useState<"login" | "signup">("login");
+  const [authType, setAuthType] = useState<"member" | "admin">("member");
+  const [email, setEmail] = useState("");
+  const [password, setPassword] = useState("");
+  const [fullName, setFullName] = useState("");
+  const [authBusy, setAuthBusy] = useState(false);
+  const [message, setMessage] = useState("");
+  const [showEditor, setShowEditor] = useState(false);
+  const [editingId, setEditingId] = useState<string | null>(null);
+  const [postTitle, setPostTitle] = useState("");
+  const [postBody, setPostBody] = useState("");
+  const [postCategory, setPostCategory] = useState("أدعية");
+  const [noticeTitle, setNoticeTitle] = useState("");
+  const [noticeBody, setNoticeBody] = useState("");
+
+  const isAdmin = profile?.role === "admin";
+
+  async function loadProfile(user: any) {
+    if (!supabase || !user) return;
+    const { data } = await supabase.from("profiles").select("id,email,role").eq("id", user.id).maybeSingle();
+    setProfile(data as Profile | null);
+  }
+  async function loadContent() {
+    if (!supabase) return;
+    const [{ data: p }, { data: n }] = await Promise.all([
+      supabase.from("posts").select("*").order("created_at", { ascending: false }),
+      supabase.from("notifications").select("*").order("created_at", { ascending: false }).limit(30)
+    ]);
+    if (p) setPosts(p as Post[]);
+    if (n) setNotices(n as Notice[]);
+  }
+
+  useEffect(() => {
+    if (!supabase) { setLoading(false); return; }
+    supabase.auth.getSession().then(async ({ data }) => {
+      const user = data.session?.user ?? null;
+      setSessionUser(user);
+      if (user) await loadProfile(user);
+      await loadContent();
+      setLoading(false);
+    });
+    const { data: listener } = supabase.auth.onAuthStateChange(async (_event, session) => {
+      const user = session?.user ?? null;
+      setSessionUser(user);
+      if (user) {
+        setTimeout(() => { loadProfile(user); loadContent(); }, 0);
+      } else setProfile(null);
+    });
+    return () => listener.subscription.unsubscribe();
+  }, []);
+
+  const visiblePosts = useMemo(() => posts.filter(p =>
+    (category === "الكل" || p.category === category) &&
+    (p.title + " " + p.body).toLowerCase().includes(query.toLowerCase()) &&
+    (tab !== "المفضلة" || favorites.includes(p.id))
+  ), [posts, category, query, tab, favorites]);
+
+  async function authenticate() {
+    if (!supabase) { setMessage("أضف مفاتيح Supabase في ملف البيئة أولاً."); return; }
+    if (!email || !password) { setMessage("اكتب البريد الإلكتروني وكلمة المرور."); return; }
+    setAuthBusy(true); setMessage("");
+    if (authMode === "signup") {
+      const { data, error } = await supabase.auth.signUp({ email, password, options: { data: { full_name: fullName } } });
+      if (error) setMessage(error.message);
+      else if (data.session) { setMessage("تم إنشاء الحساب بنجاح."); setSessionUser(data.user); await loadProfile(data.user); }
+      else setMessage("تم إنشاء الحساب. راجع بريدك الإلكتروني لتأكيد التسجيل ثم سجّل الدخول.");
+    } else {
+      const { data, error } = await supabase.auth.signInWithPassword({ email, password });
+      if (error) setMessage("تعذر تسجيل الدخول. تأكد من البيانات وتأكيد البريد الإلكتروني.");
+      else {
+        setSessionUser(data.user);
+        await loadProfile(data.user);
+        setMessage(authType === "admin" ? "تم تسجيل الدخول. يجري التحقق من صلاحية الإدارة." : "أهلاً بك في زاد المسلم.");
+      }
+    }
+    setAuthBusy(false);
+  }
+
+  async function signOut() {
+    await supabase?.auth.signOut();
+    setSessionUser(null); setProfile(null); setTab("الرئيسية");
+  }
+
+  async function savePost() {
+    if (!supabase || !isAdmin || !postTitle.trim() || !postBody.trim()) return;
+    const payload = { title: postTitle.trim(), body: postBody.trim(), category: postCategory };
+    const result = editingId
+      ? await supabase.from("posts").update(payload).eq("id", editingId)
+      : await supabase.from("posts").insert(payload);
+    if (result.error) { setMessage("لم يتم حفظ المنشور: " + result.error.message); return; }
+    setShowEditor(false); setEditingId(null); setPostTitle(""); setPostBody("");
+    await loadContent(); setMessage("تم حفظ المنشور بنجاح.");
+  }
+
+  async function deletePost(id: string) {
+    if (!supabase || !isAdmin || !confirm("هل تريد حذف هذا المنشور؟")) return;
+    const { error } = await supabase.from("posts").delete().eq("id", id);
+    if (error) setMessage("تعذر حذف المنشور.");
+    else { await loadContent(); setMessage("تم حذف المنشور."); }
+  }
+
+  async function publishNotice() {
+    if (!supabase || !isAdmin || !noticeTitle.trim() || !noticeBody.trim()) return;
+    const { error } = await supabase.from("notifications").insert({ title: noticeTitle.trim(), body: noticeBody.trim() });
+    if (error) setMessage("تعذر إرسال الإشعار: " + error.message);
+    else { setNoticeTitle(""); setNoticeBody(""); await loadContent(); setMessage("تم نشر الإشعار لجميع الأعضاء."); }
+  }
+
+  function editPost(post: Post) {
+    setEditingId(post.id); setPostTitle(post.title); setPostBody(post.body);
+    setPostCategory(post.category); setShowEditor(true);
+  }
+
+  function toggleFavorite(id: string) {
+    setFavorites(prev => prev.includes(id) ? prev.filter(x => x !== id) : [...prev, id]);
+  }
+
+  if (loading) return <main className="loading-screen"><div className="brand-mark"><MoonStar /></div><p>زاد المسلم</p><LoaderCircle className="spin" /></main>;
+
+  if (!sessionUser) return (
+    <main className="auth-shell">
+      <div className="auth-glow" />
+      <div className="auth-top"><div className="brand-mark"><MoonStar size={28}/></div><span>زَادُ المُسْلِم</span><small>نورٌ لقلبك في كل يوم</small></div>
+      <section className="auth-card">
+        <div className="eyebrow"><Sparkles size={14}/> رحلتك الإيمانية تبدأ هنا</div>
+        <h1>{authMode === "login" ? "مرحباً بعودتك" : "أنشئ حسابك"}</h1>
+        <p className="muted">مساحة هادئة تجمع ما ينفع قلبك وروحك.</p>
+        <div className="auth-switch">
+          <button className={authType === "member" ? "selected" : ""} onClick={() => setAuthType("member")}>عضو عادي</button>
+          <button className={authType === "admin" ? "selected" : ""} onClick={() => setAuthType("admin")}><ShieldCheck size={15}/> أدمن</button>
+        </div>
+        {authType === "admin" && <div className="security-note"><LockKeyhole size={16}/> دخول الأدمن متاح للحسابات التي منحها مالك المنصة صلاحية الإدارة فقط.</div>}
+        {authMode === "signup" && <label>الاسم<input value={fullName} onChange={e => setFullName(e.target.value)} placeholder="اسمك الكريم"/></label>}
+        <label>البريد الإلكتروني<input type="email" dir="ltr" value={email} onChange={e => setEmail(e.target.value)} placeholder="name@example.com"/></label>
+        <label>كلمة المرور<input type="password" dir="ltr" value={password} onChange={e => setPassword(e.target.value)} placeholder="••••••••"/></label>
+        <button className="primary-btn full" onClick={authenticate} disabled={authBusy}>{authBusy ? <LoaderCircle className="spin"/> : null}{authMode === "login" ? "تسجيل الدخول" : "إنشاء الحساب"}<ChevronLeft size={18}/></button>
+        <p className="auth-foot">{authMode === "login" ? "ليس لديك حساب؟" : "لديك حساب بالفعل؟"} <button onClick={() => {setAuthMode(authMode === "login" ? "signup" : "login"); setMessage("");}}>{authMode === "login" ? "أنشئ حساباً" : "سجّل الدخول"}</button></p>
+        {message && <p className="message">{message}</p>}
+      </section>
+      <p className="copyright">© زاد المسلم — رفيق يومك إلى الخير</p>
+    </main>
+  );
+
+  return (
+    <main className="app-shell">
+      <header className="topbar">
+        <div className="brand-inline"><div className="brand-mark small"><MoonStar size={19}/></div><div><b>زاد المسلم</b><small>نورٌ لحياتك</small></div></div>
+        <div className="top-actions">
+          {isAdmin && <span className="admin-pill"><ShieldCheck size={13}/> إدارة</span>}
+          <button className="icon-btn" onClick={() => setTab("الإشعارات")} aria-label="الإشعارات"><Bell size={19}/>{notices.length > 0 && <i/>}</button>
+          <button className="icon-btn" onClick={signOut} aria-label="تسجيل الخروج"><LogOut size={18}/></button>
+        </div>
+      </header>
+
+      <div className="welcome-banner">
+        <div className="banner-stars">✦　✧　✦</div>
+        <span className="banner-label">مساحتك اليومية للسكينة</span>
+        <h1>اقترب من الله،<br/><em>يطمئن قلبك.</em></h1>
+        <p>كلمات تضيء يومك، وذكر يحيي قلبك.</p>
+        <div className="banner-bottom"><span>﴿ أَلَا بِذِكْرِ اللَّهِ تَطْمَئِنُّ الْقُلُوبُ ﴾</span></div>
+      </div>
+
+      <section className="quick-grid">
+        {[["القرآن الكريم","آيات وتدبر","قرآن"],["الأذكار","حصّن يومك","ذكر"],["الأدعية","دعاء من القلب","دعاء"],["قصص الأنبياء","عبر ونور","قصص"]].map(([title,sub,cat],i) =>
+          <button className="quick-card" key={title} onClick={() => {setCategory(cat==="قرآن"?"آيات قرآنية":cat==="ذكر"?"أذكار":cat==="دعاء"?"أدعية":"قصص الأنبياء");setTab("المكتبة");}}>
+            <span className="quick-icon">{i===0?<BookOpen/>:i===1?<Sparkles/>:i===2?<Heart/>:<BookMarked/>}</span><b>{title}</b><small>{sub}</small><ChevronLeft className="quick-arrow" size={15}/>
+          </button>
+        )}
+      </section>
+
+      {isAdmin && <button className="admin-shortcut" onClick={() => setTab("لوحة الإدارة")}><ShieldCheck size={18}/><span><b>لوحة الإدارة</b><small>إدارة المحتوى والإشعارات</small></span><ChevronLeft/></button>}
+
+      <section className="content-section">
+        <div className="section-heading"><div><span className="eyebrow">محتوى ينتظرك</span><h2>{tab === "المفضلة" ? "مفضلتك" : tab === "الإشعارات" ? "الإشعارات" : tab === "لوحة الإدارة" ? "لوحة الإدارة" : "زاد يومك"}</h2></div>
+          {tab !== "الإشعارات" && tab !== "لوحة الإدارة" && <span className="count">{visiblePosts.length} منشور</span>}
+        </div>
+
+        {tab === "لوحة الإدارة" && isAdmin ? (
+          <div className="admin-panel">
+            <div className="admin-welcome"><ShieldCheck/><div><b>مرحباً بك في لوحة الإدارة</b><small>أنت مسجل بصلاحية مدير المنصة.</small></div></div>
+            <button className="primary-btn full" onClick={() => {setEditingId(null);setPostTitle("");setPostBody("");setPostCategory("أدعية");setShowEditor(true);}}><Plus size={18}/> إضافة منشور جديد</button>
+            {showEditor && <div className="editor-card"><h3>{editingId ? "تعديل المنشور" : "منشور جديد"}</h3><label>عنوان المنشور<input value={postTitle} onChange={e=>setPostTitle(e.target.value)} placeholder="اكتب عنواناً مناسباً"/></label><label>القسم<select value={postCategory} onChange={e=>setPostCategory(e.target.value)}>{categories.slice(1).map(c=><option key={c}>{c}</option>)}</select></label><label>المحتوى<textarea rows={5} value={postBody} onChange={e=>setPostBody(e.target.value)} placeholder="اكتب الدعاء أو الذكر أو المحتوى هنا..."/></label><div className="row-actions"><button className="primary-btn" onClick={savePost}>حفظ ونشر</button><button className="ghost-btn" onClick={()=>setShowEditor(false)}>إلغاء</button></div></div>}
+            <div className="editor-card"><h3><Send size={17}/> إرسال إشعار للأعضاء</h3><label>عنوان الإشعار<input value={noticeTitle} onChange={e=>setNoticeTitle(e.target.value)} placeholder="عنوان التنبيه"/></label><label>نص الإشعار<textarea rows={3} value={noticeBody} onChange={e=>setNoticeBody(e.target.value)} placeholder="رسالة تظهر للأعضاء داخل المنصة"/></label><button className="primary-btn full" onClick={publishNotice}>نشر الإشعار للجميع <Send size={16}/></button></div>
+            <h3 className="subheading">إدارة المنشورات</h3>
+            {posts.map(p=><div className="manage-row" key={p.id}><div><b>{p.title}</b><small>{p.category}</small></div><button className="icon-btn" onClick={()=>editPost(p)}><Pencil size={16}/></button><button className="icon-btn danger" onClick={()=>deletePost(p.id)}><Trash2 size={16}/></button></div>)}
+          </div>
+        ) : tab === "الإشعارات" ? (
+          <div className="notice-list">{notices.length ? notices.map(n=><article className="notice-card" key={n.id}><span className="notice-icon"><Bell size={17}/></span><div><b>{n.title}</b><p>{n.body}</p><small>{new Date(n.created_at).toLocaleDateString("ar-EG")}</small></div></article>) : <div className="empty-state"><Bell/><b>لا توجد إشعارات بعد</b><small>ستظهر هنا التنبيهات الجديدة.</small></div>}</div>
+        ) : (
+          <>
+            <div className="search-box"><Search size={18}/><input value={query} onChange={e=>setQuery(e.target.value)} placeholder="ابحث عن دعاء أو ذكر..."/>{query && <button onClick={()=>setQuery("")}><X size={16}/></button>}</div>
+            <div className="category-strip">{categories.map(c=><button key={c} className={category===c?"active":""} onClick={()=>setCategory(c)}>{c}</button>)}</div>
+            <div className="post-list">{visiblePosts.map(p=><article className="post-card" key={p.id}><div className="post-meta"><span>{p.category}</span><button className={favorites.includes(p.id)?"fav active":"fav"} onClick={()=>toggleFavorite(p.id)}><Heart size={17} fill={favorites.includes(p.id)?"currentColor":"none"}/></button></div><h3>{p.title}</h3><p>{p.body}</p><div className="post-bottom"><small>{new Date(p.created_at).toLocaleDateString("ar-EG")}</small><button onClick={()=>toggleFavorite(p.id)}>{favorites.includes(p.id)?"إزالة من المفضلة":"أضف للمفضلة"} <Heart size={14}/></button></div></article>)}{!visiblePosts.length&&<div className="empty-state"><BookOpen/><b>لا يوجد محتوى هنا بعد</b><small>جرّب قسماً آخر أو كلمة بحث مختلفة.</small></div>}</div>
+          </>
+        )}
+      </section>
+
+      {message && <button className="toast" onClick={()=>setMessage("")}>{message} <X size={14}/></button>}
+      <nav className="bottom-nav">
+        {[["الرئيسية",<House/>],["المكتبة",<BookOpen/>],["المفضلة",<Heart/>],["الإشعارات",<Bell/>],["حسابي",<UserRound/>]].map(([name,icon]:any)=><button key={name} className={tab===name?"nav-active":""} onClick={()=>{if(name==="حسابي"){setTab("حسابي");}else setTab(name as string);}}>{icon}<small>{name}</small></button>)}
+      </nav>
+      {tab==="حسابي" && <div className="account-sheet"><div className="account-avatar"><UserRound/></div><b>{sessionUser.email}</b><span>{isAdmin?"مدير المنصة":"عضو في زاد المسلم"}</span><button className="ghost-btn full" onClick={signOut}><LogOut size={16}/> تسجيل الخروج</button>{isAdmin&&<button className="primary-btn full" onClick={()=>setTab("لوحة الإدارة")}>فتح لوحة الإدارة</button>}</div>}
+    </main>
+  );
+}
+
+
+==============================================================================
+FILE: lib/supabase.ts
+==============================================================================
+
+import { createClient } from "@supabase/supabase-js";
+
+const url = process.env.NEXT_PUBLIC_SUPABASE_URL;
+const key = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY;
+
+export const supabase = url && key ? createClient(url, key) : null;
+
+
+==============================================================================
+FILE: supabase/schema.sql
+==============================================================================
+
+-- زاد المسلم: قاعدة البيانات والصلاحيات
+-- شغّل هذا الملف كاملاً في Supabase > SQL Editor
+
+create extension if not exists pgcrypto;
+
+create table if not exists public.profiles (
+  id uuid primary key references auth.users(id) on delete cascade,
+  email text,
+  full_name text,
+  role text not null default 'member' check (role in ('member','admin')),
+  created_at timestamptz not null default now()
+);
+
+create table if not exists public.posts (
+  id uuid primary key default gen_random_uuid(),
+  title text not null,
+  body text not null,
+  category text not null default 'أدعية',
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now()
+);
+
+create table if not exists public.notifications (
+  id uuid primary key default gen_random_uuid(),
+  title text not null,
+  body text not null,
+  created_at timestamptz not null default now()
+);
+
+create or replace function public.handle_new_user()
+returns trigger language plpgsql security definer set search_path = public
+as $$
+begin
+  insert into public.profiles (id, email, full_name, role)
+  values (new.id, new.email, new.raw_user_meta_data->>'full_name', 'member')
+  on conflict (id) do nothing;
+  return new;
+end;
+$$;
+
+drop trigger if exists on_auth_user_created on auth.users;
+create trigger on_auth_user_created
+after insert on auth.users
+for each row execute procedure public.handle_new_user();
+
+create or replace function public.is_admin()
+returns boolean language sql stable security definer set search_path = public
+as $$
+  select exists (
+    select 1 from public.profiles
+    where id = auth.uid() and role = 'admin'
+  );
+$$;
+
+alter table public.profiles enable row level security;
+alter table public.posts enable row level security;
+alter table public.notifications enable row level security;
+
+drop policy if exists "profiles read own" on public.profiles;
+create policy "profiles read own" on public.profiles
+for select to authenticated using (id = auth.uid() or public.is_admin());
+
+drop policy if exists "posts visible to everyone" on public.posts;
+create policy "posts visible to everyone" on public.posts
+for select to anon, authenticated using (true);
+
+drop policy if exists "admins insert posts" on public.posts;
+create policy "admins insert posts" on public.posts
+for insert to authenticated with check (public.is_admin());
+
+drop policy if exists "admins update posts" on public.posts;
+create policy "admins update posts" on public.posts
+for update to authenticated using (public.is_admin()) with check (public.is_admin());
+
+drop policy if exists "admins delete posts" on public.posts;
+create policy "admins delete posts" on public.posts
+for delete to authenticated using (public.is_admin());
+
+drop policy if exists "notifications visible to signed in" on public.notifications;
+create policy "notifications visible to signed in" on public.notifications
+for select to authenticated using (true);
+
+drop policy if exists "admins publish notifications" on public.notifications;
+create policy "admins publish notifications" on public.notifications
+for insert to authenticated with check (public.is_admin());
+
+-- لا تسمح بتغيير الدور من الواجهة. ترقية حساب المالك تتم يدوياً من SQL Editor فقط.
+-- بعد إنشاء حسابك وتأكيد البريد، نفّذ الأمر التالي مع بريدك الحقيقي:
+-- update public.profiles set role = 'admin' where email = 'YOUR_EMAIL@example.com';
+
+-- إعدادات Authentication المقترحة:
+-- فعّل Email provider، واضبط Site URL على رابط Vercel بعد النشر.

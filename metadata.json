@@ -1,0 +1,6 @@
+{
+  "name": "زاد المسلم | نورٌ لحياتك",
+  "description": "منصة إيمانية عربية للأذكار والأدعية والقرآن الكريم والأحاديث وقصص الأنبياء بتصميم داكن فاخر مخصص للموبايل.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

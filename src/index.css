@@ -1,0 +1,64 @@
+@import "tailwindcss";
+
+@theme {
+  --font-sans: "Alexandria", system-ui, -apple-system, sans-serif;
+  --font-serif: "Amiri", Georgia, serif;
+}
+
+:root {
+  --bg: #080a0c;
+  --panel: #101513;
+  --panel-elevated: #141c19;
+  --line: #202c26;
+  --text: #f1f2ec;
+  --muted: #93a098;
+  --emerald: #55c69a;
+  --emerald-deep: #1d7658;
+  --gold: #c9ad72;
+  --gold-soft: #e0c892;
+  --danger: #e07a7a;
+}
+
+@layer base {
+  html,
+  body {
+    margin: 0;
+    min-height: 100%;
+    background-color: var(--bg);
+    color: var(--text);
+    font-family: "Alexandria", system-ui, sans-serif;
+    direction: rtl;
+    -webkit-tap-highlight-color: transparent;
+  }
+
+  body {
+    overflow-x: hidden;
+  }
+}
+
+.font-amiri {
+  font-family: "Amiri", Georgia, serif;
+}
+
+.no-scrollbar {
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+}
+
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+
+.pb-safe {
+  padding-bottom: env(safe-area-inset-bottom, 0px);
+}
+
+input:-webkit-autofill,
+input:-webkit-autofill:hover,
+input:-webkit-autofill:focus,
+textarea:-webkit-autofill {
+  -webkit-box-shadow: 0 0 0 1000px #080d0b inset !important;
+  -webkit-text-fill-color: #f1f2ec !important;
+  caret-color: #f1f2ec;
+  transition: background-color 5000s ease-in-out 0s;
+}
