@@ -180,3 +180,309 @@ using (public.is_admin());
 -- لا تسمح أبداً بتغيير الدور من الواجهة. ترقية حساب المالك تتم يدوياً من SQL Editor فقط.
 -- بعد إنشاء حسابك وتأكيد البريد الإلكتروني، نفّذ الأمر التالي مع بريدك الحقيقي:
 -- update public.profiles set role = 'admin' where email = 'YOUR_EMAIL@example.com';
+
+-- ============================================================================
+-- 9) نظام إشعارات Web Push والتذكيرات اليومية التلقائية
+-- ============================================================================
+
+-- جدول اشتراكات الأجهزة (Web Push Subscriptions)
+create table if not exists public.push_subscriptions (
+  id uuid primary key default gen_random_uuid(),
+  endpoint text not null unique,
+  p256dh text not null,
+  auth text not null,
+  user_identifier text,
+  device_label text,
+  user_agent text,
+  is_active boolean not null default true,
+  preferences jsonb not null default '{"dailyReminders":true,"adhkar":true,"quranAndHadith":true,"salawatAndIstighfar":true,"prayers":true}'::jsonb,
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now()
+);
+
+create index if not exists idx_push_subscriptions_active
+  on public.push_subscriptions (is_active);
+
+drop trigger if exists trg_push_subscriptions_updated_at on public.push_subscriptions;
+create trigger trg_push_subscriptions_updated_at
+before update on public.push_subscriptions
+for each row execute procedure public.set_post_updated_at();
+
+-- جدول سجل إرسال إشعارات Web Push
+create table if not exists public.push_logs (
+  id uuid primary key default gen_random_uuid(),
+  title text not null,
+  body text not null,
+  target_url text not null default '/',
+  reminder_type text not null default 'instant',
+  total_subscribers integer not null default 0,
+  sent_count integer not null default 0,
+  failed_count integer not null default 0,
+  status text not null default 'completed',
+  error_summary text,
+  created_at timestamptz not null default now()
+);
+
+create index if not exists idx_push_logs_created_at
+  on public.push_logs (created_at desc);
+
+-- جدول إعدادات التذكيرات اليومية التلقائية
+create table if not exists public.daily_reminders (
+  id uuid primary key default gen_random_uuid(),
+  reminder_key text not null unique,
+  reminder_type text not null,
+  title text not null,
+  message text not null,
+  target_url text not null default '/',
+  send_time text not null default '06:00',
+  timezone text not null default 'Africa/Cairo',
+  is_enabled boolean not null default false,
+  last_sent_date text,
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now()
+);
+
+create index if not exists idx_daily_reminders_enabled
+  on public.daily_reminders (is_enabled);
+
+drop trigger if exists trg_daily_reminders_updated_at on public.daily_reminders;
+create trigger trg_daily_reminders_updated_at
+before update on public.daily_reminders
+for each row execute procedure public.set_post_updated_at();
+
+-- تفعيل RLS على جداول Web Push
+alter table public.push_subscriptions enable row level security;
+alter table public.push_logs enable row level security;
+alter table public.daily_reminders enable row level security;
+
+-- سياسات push_subscriptions:
+-- القراءة والتعديل المباشر للأدمن فقط؛ تسجيل/تحديث الأجهزة يتم بأمان عبر خادم API باستخدام service_role
+drop policy if exists "admins manage push_subscriptions" on public.push_subscriptions;
+create policy "admins manage push_subscriptions" on public.push_subscriptions
+for all to authenticated
+using (public.is_admin())
+with check (public.is_admin());
+
+-- سياسات push_logs: للأدمن فقط
+drop policy if exists "admins manage push_logs" on public.push_logs;
+create policy "admins manage push_logs" on public.push_logs
+for all to authenticated
+using (public.is_admin())
+with check (public.is_admin());
+
+-- سياسات daily_reminders: للأدمن فقط
+drop policy if exists "admins manage daily_reminders" on public.daily_reminders;
+create policy "admins manage daily_reminders" on public.daily_reminders
+for all to authenticated
+using (public.is_admin())
+with check (public.is_admin());
+
+-- إدراج التذكيرات اليومية الافتراضية للأنواع الستة المطلوبة
+insert into public.daily_reminders (
+  reminder_key,
+  reminder_type,
+  title,
+  message,
+  target_url,
+  send_time,
+  timezone,
+  is_enabled
+)
+values
+  (
+    'adhkar_morning_evening',
+    'أذكار الصباح والمساء',
+    'حصّن يومك بأذكار الصباح والمساء',
+    'لا تنسَ قراءة أذكار الصباح والمساء، فهي حِصن المسلم وسبب للسكينة والبركة طوال اليوم.',
+    '/?tab=library&category=أذكار',
+    '06:30',
+    'Africa/Cairo',
+    true
+  ),
+  (
+    'quran_verse',
+    'آية قرآنية',
+    'آية وتدبر من القرآن الكريم',
+    '﴿ أَلَا بِذِكْرِ اللَّهِ تَطْمَئِنُّ الْقُلُوبُ ﴾ — خصّص دقائق من يومك لتلاوة وردك من كتاب الله.',
+    '/?tab=library&category=آيات قرآنية',
+    '09:00',
+    'Africa/Cairo',
+    true
+  ),
+  (
+    'sahih_hadith',
+    'حديث نبوي صحيح',
+    'هدي نبوي صحيح',
+    'قال رسول الله ﷺ: «أَحَبُّ الأَعْمَالِ إِلَى اللَّهِ تَعَالَى أَدْوَمُهَا وَإِنْ قَلَّ» — متفق عليه.',
+    '/?tab=library&category=أحاديث',
+    '13:00',
+    'Africa/Cairo',
+    true
+  ),
+  (
+    'salawat',
+    'الصلاة على النبي ﷺ',
+    'أكثروا من الصلاة على النبي ﷺ',
+    'اللهم صلِّ وسلم وبارك على نبينا محمد وعلى آله وصحبه أجمعين.',
+    '/?tab=home',
+    '16:00',
+    'Africa/Cairo',
+    true
+  ),
+  (
+    'istighfar',
+    'الاستغفار',
+    'وقت الاستغفار والإنابة',
+    'أستغفر الله العظيم الذي لا إله إلا هو الحي القيوم وأتوب إليه — فالزم الاستغفار يفتح الله لك أبواب الفرج.',
+    '/?tab=home',
+    '20:00',
+    'Africa/Cairo',
+    true
+  ),
+  (
+    'prayers_fajr',
+    'تذكير بصلاة الفجر والصلوات الخمس',
+    'الصلاة عماد الدين — حافظ على الفجر والصلوات الخمس',
+    'بادر إلى تلبية نداء الله في وقته، واحرص على صلاة الفجر والصلوات الخمس بخشوع وطمأنينة.',
+    '/?tab=library&category=أدعية',
+    '04:45',
+    'Africa/Cairo',
+    true
+  )
+on conflict (reminder_key) do nothing;
+
+-- ============================================================================
+-- 10) جداول قسم القرآن الكريم (حفظ آخر موضع، العلامات المرجعية، المفضلة، الإعدادات)
+-- ============================================================================
+
+-- جدول آخر موضع قراءة لكل مستخدم
+create table if not exists public.quran_reading_progress (
+  id uuid primary key default gen_random_uuid(),
+  user_identifier text not null unique,
+  surah_number integer not null check (surah_number between 1 and 114),
+  surah_name text not null,
+  ayah_number integer not null check (ayah_number >= 1),
+  page_number integer not null default 1 check (page_number between 1 and 604),
+  juz_number integer not null default 1 check (juz_number between 1 and 30),
+  hizb_quarter integer not null default 1 check (hizb_quarter between 1 and 240),
+  ayah_text_preview text,
+  updated_at timestamptz not null default now()
+);
+
+drop trigger if exists trg_quran_progress_updated_at on public.quran_reading_progress;
+create trigger trg_quran_progress_updated_at
+before update on public.quran_reading_progress
+for each row execute procedure public.set_post_updated_at();
+
+-- جدول العلامات المرجعية للآيات
+create table if not exists public.quran_bookmarks (
+  id uuid primary key default gen_random_uuid(),
+  user_identifier text not null,
+  surah_number integer not null check (surah_number between 1 and 114),
+  surah_name text not null,
+  ayah_number integer not null check (ayah_number >= 1),
+  page_number integer not null default 1 check (page_number between 1 and 604),
+  juz_number integer not null default 1 check (juz_number between 1 and 30),
+  ayah_text text not null,
+  note text,
+  created_at timestamptz not null default now(),
+  unique (user_identifier, surah_number, ayah_number)
+);
+
+create index if not exists idx_quran_bookmarks_user
+  on public.quran_bookmarks (user_identifier, created_at desc);
+
+-- جدول الآيات المفضلة
+create table if not exists public.quran_favorites (
+  id uuid primary key default gen_random_uuid(),
+  user_identifier text not null,
+  surah_number integer not null check (surah_number between 1 and 114),
+  surah_name text not null,
+  ayah_number integer not null check (ayah_number >= 1),
+  page_number integer not null default 1 check (page_number between 1 and 604),
+  juz_number integer not null default 1 check (juz_number between 1 and 30),
+  ayah_text text not null,
+  created_at timestamptz not null default now(),
+  unique (user_identifier, surah_number, ayah_number)
+);
+
+create index if not exists idx_quran_favorites_user
+  on public.quran_favorites (user_identifier, created_at desc);
+
+-- جدول إعدادات القراءة لكل مستخدم
+create table if not exists public.quran_user_settings (
+  id uuid primary key default gen_random_uuid(),
+  user_identifier text not null unique,
+  font_size integer not null default 26 check (font_size between 18 and 42),
+  reading_theme text not null default 'obsidian' check (reading_theme in ('obsidian', 'emerald-night', 'warm-sepia')),
+  view_mode text not null default 'mushaf' check (view_mode in ('mushaf', 'ayah')),
+  show_translation boolean not null default false,
+  preferred_tafsir text not null default 'muyassar',
+  preferred_reciter text not null default 'ar.alafasy',
+  updated_at timestamptz not null default now()
+);
+
+drop trigger if exists trg_quran_settings_updated_at on public.quran_user_settings;
+create trigger trg_quran_settings_updated_at
+before update on public.quran_user_settings
+for each row execute procedure public.set_post_updated_at();
+
+-- تفعيل سياسات أمان الصفوف (RLS) على جداول القرآن الكريم
+alter table public.quran_reading_progress enable row level security;
+alter table public.quran_bookmarks enable row level security;
+alter table public.quran_favorites enable row level security;
+alter table public.quran_user_settings enable row level security;
+
+drop policy if exists "users manage own quran progress" on public.quran_reading_progress;
+create policy "users manage own quran progress" on public.quran_reading_progress
+for all to authenticated
+using (user_identifier = auth.uid()::text)
+with check (user_identifier = auth.uid()::text);
+
+drop policy if exists "users manage own quran bookmarks" on public.quran_bookmarks;
+create policy "users manage own quran bookmarks" on public.quran_bookmarks
+for all to authenticated
+using (user_identifier = auth.uid()::text)
+with check (user_identifier = auth.uid()::text);
+
+drop policy if exists "users manage own quran favorites" on public.quran_favorites;
+create policy "users manage own quran favorites" on public.quran_favorites
+for all to authenticated
+using (user_identifier = auth.uid()::text)
+with check (user_identifier = auth.uid()::text);
+
+drop policy if exists "users manage own quran settings" on public.quran_user_settings;
+create policy "users manage own quran settings" on public.quran_user_settings
+for all to authenticated
+using (user_identifier = auth.uid()::text)
+with check (user_identifier = auth.uid()::text);
+
+-- ============================================================================
+-- 11) إعدادات المنصة العامة (ضبط فرق التاريخ الهجري وإعدادات مواقيت الصلاة)
+-- ============================================================================
+
+create table if not exists public.app_settings (
+  key text primary key,
+  value jsonb not null default '{}'::jsonb,
+  updated_at timestamptz not null default now()
+);
+
+drop trigger if exists trg_app_settings_updated_at on public.app_settings;
+create trigger trg_app_settings_updated_at
+before update on public.app_settings
+for each row execute procedure public.set_post_updated_at();
+
+alter table public.app_settings enable row level security;
+
+drop policy if exists "anyone can read app_settings" on public.app_settings;
+create policy "anyone can read app_settings" on public.app_settings
+for select to anon, authenticated
+using (true);
+
+drop policy if exists "admins manage app_settings" on public.app_settings;
+create policy "admins manage app_settings" on public.app_settings
+for all to authenticated
+using (public.is_admin())
+with check (public.is_admin());
+
+

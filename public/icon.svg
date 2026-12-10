@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <defs>
+    <radialGradient id="bgGrad" cx="30%" cy="25%" r="80%">
+      <stop offset="0%" stop-color="#17382b" />
+      <stop offset="55%" stop-color="#0d1814" />
+      <stop offset="100%" stop-color="#080a0c" />
+    </radialGradient>
+    <linearGradient id="goldGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#f0d9a1" />
+      <stop offset="55%" stop-color="#c9ad72" />
+      <stop offset="100%" stop-color="#9e8147" />
+    </linearGradient>
+    <linearGradient id="ringGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#3c8b68" stop-opacity="0.7" />
+      <stop offset="100%" stop-color="#c9ad72" stop-opacity="0.35" />
+    </linearGradient>
+  </defs>
+  <rect width="512" height="512" rx="112" fill="url(#bgGrad)" />
+  <rect x="20" y="20" width="472" height="472" rx="96" fill="none" stroke="url(#ringGrad)" stroke-width="6" />
+  <path
+    d="M 294 134 C 218 134 156 196 156 272 C 156 348 218 410 294 410 C 333 410 368 394 393 367 C 378 372 362 375 345 375 C 276 375 220 319 220 250 C 220 198 252 153 298 134 Z"
+    fill="url(#goldGrad)"
+  />
+</svg>

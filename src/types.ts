@@ -53,8 +53,421 @@ export const CATEGORIES: Array<'الكل' | ContentCategory> = [
 
 export type AppTab =
   | 'الرئيسية'
+  | 'القرآن'
   | 'المكتبة'
   | 'المفضلة'
   | 'الإشعارات'
   | 'حسابي'
   | 'لوحة الإدارة';
+
+export type DailyReminderType =
+  | 'adhkar_morning_evening'
+  | 'quran_verse'
+  | 'sahih_hadith'
+  | 'salawat'
+  | 'istighfar'
+  | 'prayers_fajr';
+
+export const DAILY_REMINDER_TYPES: Array<{
+  key: DailyReminderType;
+  label: string;
+  description: string;
+}> = [
+  {
+    key: 'adhkar_morning_evening',
+    label: 'أذكار الصباح والمساء',
+    description: 'تذكير يومي بالتحصين بأذكار الصباح والمساء',
+  },
+  {
+    key: 'quran_verse',
+    label: 'آية قرآنية',
+    description: 'آية يومية للتدبر والسكينة',
+  },
+  {
+    key: 'sahih_hadith',
+    label: 'حديث نبوي صحيح',
+    description: 'حديث شريف صحيح يضيء يومك',
+  },
+  {
+    key: 'salawat',
+    label: 'الصلاة على النبي ﷺ',
+    description: 'تذكير بالإكثار من الصلاة على النبي ﷺ',
+  },
+  {
+    key: 'istighfar',
+    label: 'الاستغفار',
+    description: 'تذكير بالاستغفار والتوبة والإنابة',
+  },
+  {
+    key: 'prayers_fajr',
+    label: 'تذكير بصلاة الفجر والصلوات الخمس',
+    description: 'تنبيه للمحافظة على صلاة الفجر والصلوات الخمس في أوقاتها',
+  },
+];
+
+export interface PushPreferences {
+  dailyReminders: boolean;
+  adhkar: boolean;
+  quranAndHadith: boolean;
+  salawatAndIstighfar: boolean;
+  prayers: boolean;
+}
+
+export const DEFAULT_PUSH_PREFERENCES: PushPreferences = {
+  dailyReminders: true,
+  adhkar: true,
+  quranAndHadith: true,
+  salawatAndIstighfar: true,
+  prayers: true,
+};
+
+export interface DailyReminder {
+  id: string;
+  reminder_key: DailyReminderType;
+  reminder_type: string;
+  title: string;
+  message: string;
+  target_url: string;
+  send_time: string;
+  timezone: string;
+  is_enabled: boolean;
+  last_sent_date: string | null;
+  updated_at?: string;
+}
+
+export interface PushLogEntry {
+  id: string;
+  title: string;
+  body: string;
+  target_url: string;
+  reminder_type: string;
+  total_subscribers: number;
+  sent_count: number;
+  failed_count: number;
+  status: string;
+  error_summary?: string | null;
+  created_at: string;
+}
+
+export interface PushOverviewResponse {
+  vapidConfigured: boolean;
+  subscribersCount: number;
+  activeSubscribersCount: number;
+  logs: PushLogEntry[];
+  reminders: DailyReminder[];
+  source: 'supabase' | 'server-store';
+}
+
+// ============================================================================
+// أنواع وثوابت قسم القرآن الكريم
+// ============================================================================
+
+export type QuranRevelationType = 'Meccan' | 'Medinan';
+
+export interface QuranSurahMeta {
+  number: number;
+  name: string;
+  englishName: string;
+  englishNameTranslation: string;
+  numberOfAyahs: number;
+  revelationType: QuranRevelationType;
+}
+
+export interface QuranAyah {
+  number: number; // Global ayah number 1..6236
+  numberInSurah: number;
+  text: string;
+  juz: number;
+  manzil: number;
+  page: number;
+  ruku: number;
+  hizbQuarter: number;
+  sajda: boolean | { id: number; recommended: boolean; obligatory: boolean };
+  surahNumber: number;
+  surahName: string;
+  surahEnglishName?: string;
+  revelationType?: QuranRevelationType;
+  translationText?: string;
+}
+
+export interface QuranJuzRef {
+  number: number;
+  name: string;
+  surah: number;
+  ayah: number;
+}
+
+export interface QuranHizbQuarterRef {
+  number: number; // 1..240
+  hizb: number; // 1..60
+  quarterIndex: number; // 1..4
+  surah: number;
+  ayah: number;
+}
+
+export interface QuranMetaPayload {
+  surahs: QuranSurahMeta[];
+  juzs: QuranJuzRef[];
+  hizbQuarters: QuranHizbQuarterRef[];
+  totalPages: number;
+  totalAyahs: number;
+}
+
+export type QuranReaderMode = 'surah' | 'page' | 'juz' | 'hizbQuarter';
+export type QuranReadingTheme = 'obsidian' | 'emerald-night' | 'warm-sepia';
+export type QuranViewMode = 'mushaf' | 'ayah';
+
+export type TafsirEditionId =
+  | 'muyassar'
+  | 'saadi'
+  | 'ibn-kathir'
+  | 'tabari'
+  | 'qurtubi';
+
+export const TAFSIR_EDITIONS: Array<{
+  id: TafsirEditionId;
+  name: string;
+  shortName: string;
+  author: string;
+  description: string;
+}> = [
+  {
+    id: 'muyassar',
+    name: 'التفسير الميسر',
+    shortName: 'الميسر (مختصر)',
+    author: 'نخبة من العلماء — مجمع الملك فهد لطباعة المصحف الشريف',
+    description: 'تفسير مختصر واضح للمعاني بلغة ميسرة.',
+  },
+  {
+    id: 'saadi',
+    name: 'تيسير الكريم الرحمن (تفسير السعدي)',
+    shortName: 'السعدي',
+    author: 'الشيخ عبد الرحمن بن ناصر السعدي',
+    description: 'تفسير تربوي واضح العبارة غني بالفوائد الإيمانية.',
+  },
+  {
+    id: 'ibn-kathir',
+    name: 'تفسير القرآن العظيم (ابن كثير)',
+    shortName: 'ابن كثير',
+    author: 'الإمام الحافظ عماد الدين إسماعيل بن كثير',
+    description: 'من أشهر كتب التفسير بالمأثور بالقرآن والسنة وأقوال السلف.',
+  },
+  {
+    id: 'tabari',
+    name: 'جامع البيان في تأويل القرآن (الطبري)',
+    shortName: 'الطبري',
+    author: 'الإمام أبو جعفر محمد بن جرير الطبري',
+    description: 'شيخ المفسرين وأصل كتب التفسير بالمأثور واللغة.',
+  },
+  {
+    id: 'qurtubi',
+    name: 'الجامع لأحكام القرآن (القرطبي)',
+    shortName: 'القرطبي',
+    author: 'الإمام شمس الدين أبو عبد الله القرطبي',
+    description: 'تفسير جامع للأحكام الفقهية واللغوية والمعاني.',
+  },
+];
+
+export interface QuranReciter {
+  id: string;
+  name: string;
+  style: string;
+  bitrate: 64 | 128 | 192;
+}
+
+export const QURAN_RECITERS: QuranReciter[] = [
+  {
+    id: 'ar.alafasy',
+    name: 'مشاري راشد العفاسي',
+    style: 'مرتل',
+    bitrate: 128,
+  },
+  {
+    id: 'ar.abdulbasitmurattal',
+    name: 'عبد الباسط عبد الصمد',
+    style: 'مرتل',
+    bitrate: 192,
+  },
+  {
+    id: 'ar.husary',
+    name: 'محمود خليل الحصري',
+    style: 'مرتل',
+    bitrate: 128,
+  },
+  {
+    id: 'ar.minshawi',
+    name: 'محمد صديق المنشاوي',
+    style: 'مرتل',
+    bitrate: 128,
+  },
+  {
+    id: 'ar.mahermuaiqly',
+    name: 'ماهر المعيقلي',
+    style: 'مرتل',
+    bitrate: 128,
+  },
+  {
+    id: 'ar.abdurrahmaansudais',
+    name: 'عبدالرحمن السديس',
+    style: 'مرتل',
+    bitrate: 192,
+  },
+  {
+    id: 'ar.shaatree',
+    name: 'أبو بكر الشاطري',
+    style: 'مرتل',
+    bitrate: 128,
+  },
+];
+
+export interface QuranReadingProgress {
+  surah_number: number;
+  surah_name: string;
+  ayah_number: number;
+  page_number: number;
+  juz_number: number;
+  hizb_quarter: number;
+  ayah_text_preview?: string | null;
+  updated_at?: string;
+}
+
+export interface QuranBookmark {
+  id: string;
+  surah_number: number;
+  surah_name: string;
+  ayah_number: number;
+  page_number: number;
+  juz_number: number;
+  ayah_text: string;
+  note?: string | null;
+  created_at: string;
+}
+
+export interface QuranFavorite {
+  id: string;
+  surah_number: number;
+  surah_name: string;
+  ayah_number: number;
+  page_number: number;
+  juz_number: number;
+  ayah_text: string;
+  created_at: string;
+}
+
+export interface QuranUserSettings {
+  font_size: number;
+  reading_theme: QuranReadingTheme;
+  view_mode: QuranViewMode;
+  show_translation: boolean;
+  preferred_tafsir: TafsirEditionId;
+  preferred_reciter: string;
+}
+
+export const DEFAULT_QURAN_SETTINGS: QuranUserSettings = {
+  font_size: 22,
+  reading_theme: 'obsidian',
+  view_mode: 'mushaf',
+  show_translation: false,
+  preferred_tafsir: 'muyassar',
+  preferred_reciter: 'ar.alafasy',
+};
+
+export interface QuranSearchMatch {
+  number: number;
+  numberInSurah: number;
+  text: string;
+  surahNumber: number;
+  surahName: string;
+  revelationType?: QuranRevelationType;
+}
+
+export const JUZ_NAMES: string[] = [
+  'الم',
+  'سيقول',
+  'تلك الرسل',
+  'لن تنالوا',
+  'والمحصنات',
+  'لا يحب الله',
+  'وإذا سمعوا',
+  'ولو أننا',
+  'قال الملأ',
+  'واعلموا',
+  'يعتذرون',
+  'وما من دابة',
+  'وما أبرئ',
+  'ربما',
+  'سبحان الذي',
+  'قال ألم',
+  'اقترب للناس',
+  'قد أفلح',
+  'وقال الذين',
+  'أمن خلق',
+  'اتل ما أوحي',
+  'ومن يقنت',
+  'وما لي',
+  'فمن أظلم',
+  'إليه يرد',
+  'حم',
+  'قال فما خطبكم',
+  'قد سمع الله',
+  'تبارك الذي',
+  'عمّ',
+];
+
+// ============================================================================
+// أنواع وثوابت مواقيت الصلاة والتاريخ الهجري والميلادي
+// ============================================================================
+
+export type PrayerNameKey =
+  | 'Fajr'
+  | 'Sunrise'
+  | 'Dhuhr'
+  | 'Asr'
+  | 'Maghrib'
+  | 'Isha';
+
+export interface PrayerTimesPayload {
+  isoDate: string;
+  timezone: string;
+  latitude: number;
+  longitude: number;
+  cityName: string;
+  method: number;
+  methodNameAr: string;
+  hijriOffset: number;
+  hijri: {
+    day: string;
+    monthNumber: number;
+    monthAr: string;
+    year: string;
+    weekdayAr: string;
+  };
+  gregorian: {
+    day: number;
+    monthName: string;
+    year: number;
+    weekdayAr: string;
+    formatted: string;
+  };
+  timings: Record<PrayerNameKey, string>;
+  tomorrowFajr: string;
+  updatedAt: string;
+}
+
+export interface EgyptCityItem {
+  key: string;
+  name: string;
+  country: string;
+  lat: number;
+  lon: number;
+  timezone: string;
+}
+
+export interface SavedPrayerLocation {
+  mode: 'city' | 'gps';
+  cityKey?: string;
+  cityName: string;
+  lat: number;
+  lon: number;
+}
+

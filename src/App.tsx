@@ -1,8 +1,10 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   Bell,
+  BellRing,
   BookMarked,
   BookOpen,
+  BookText,
   Check,
   ChevronLeft,
   Heart,
@@ -12,6 +14,7 @@ import {
   Moon,
   RotateCcw,
   Search,
+  Settings,
   ShieldCheck,
   Sparkles,
   UserRound,
@@ -19,8 +22,14 @@ import {
 } from 'lucide-react';
 import { AdminDashboard } from './components/AdminDashboard';
 import { AuthScreen } from './components/AuthScreen';
+import { NotificationSettingsView } from './components/NotificationSettingsView';
+import { OfflineIndicator } from './components/OfflineIndicator';
 import { PostCard } from './components/PostCard';
 import { PostReaderModal } from './components/PostReaderModal';
+import { PrayerAndDateBanner } from './components/PrayerAndDateBanner';
+import { PWAInstallButton } from './components/PWAInstallButton';
+import { QuranSection } from './components/quran/QuranSection';
+import { useWebPush } from './hooks/useWebPush';
 import { isSupabaseConfigured, supabase } from './lib/supabase';
 import {
   CATEGORIES,
@@ -48,7 +57,6 @@ export default function App() {
   // Admin and Member Bearer tokens kept strictly in JS/React memory (never localStorage/sessionStorage)
   const [adminToken, setAdminToken] = useState<string | null>(null);
   const [memberToken, setMemberToken] = useState<string | null>(null);
-  const [isDemoMember, setIsDemoMember] = useState(false);
 
   const [posts, setPosts] = useState<Post[]>([]);
   const [hasDatabasePosts, setHasDatabasePosts] = useState(false);
@@ -70,6 +78,14 @@ export default function App() {
 
   const [loading, setLoading] = useState(true);
   const [toast, setToast] = useState<string | null>(null);
+  const [showNotificationSettings, setShowNotificationSettings] =
+    useState(false);
+  const [quranInitialJump, setQuranInitialJump] = useState<{
+    surah: number;
+    ayah?: number;
+  } | null>(null);
+
+  const webPush = useWebPush(sessionUser?.phone || sessionUser?.id || null);
 
   const isPasscodeAdmin = Boolean(adminToken);
   const isAdmin = isPasscodeAdmin || profile?.role === 'admin';
@@ -266,6 +282,69 @@ export default function App() {
     }
   }, [tab, isAdmin]);
 
+  const applyDeepLinkUrl = useCallback((rawUrl: string) => {
+    try {
+      const parsed = new URL(rawUrl, window.location.origin);
+      const tabParam = parsed.searchParams.get('tab');
+      const catParam = parsed.searchParams.get('category');
+
+      if (catParam && CATEGORIES.includes(catParam as 'الكل' | ContentCategory)) {
+        setCategory(catParam);
+      }
+
+      if (tabParam === 'quran') {
+        setShowNotificationSettings(false);
+        const sParam = Number(parsed.searchParams.get('surah') || 0);
+        const aParam = Number(parsed.searchParams.get('ayah') || 0);
+        if (Number.isInteger(sParam) && sParam >= 1 && sParam <= 114) {
+          setQuranInitialJump({
+            surah: sParam,
+            ayah: Number.isInteger(aParam) && aParam >= 1 ? aParam : undefined,
+          });
+        }
+        setTab('القرآن');
+      } else if (tabParam === 'library') {
+        setShowNotificationSettings(false);
+        setTab('المكتبة');
+      } else if (tabParam === 'favorites') {
+        setShowNotificationSettings(false);
+        setTab('المفضلة');
+      } else if (tabParam === 'notifications') {
+        setShowNotificationSettings(false);
+        setTab('الإشعارات');
+      } else if (tabParam === 'notification-settings') {
+        setTab('الإشعارات');
+        setShowNotificationSettings(true);
+      } else if (tabParam === 'account') {
+        setShowNotificationSettings(false);
+        setTab('حسابي');
+      } else if (tabParam === 'home') {
+        setShowNotificationSettings(false);
+        setTab('الرئيسية');
+      }
+    } catch {
+      // Ignore malformed deep link
+    }
+  }, []);
+
+  useEffect(() => {
+    if (window.location.search) {
+      applyDeepLinkUrl(window.location.href);
+    }
+
+    if (!('serviceWorker' in navigator)) return;
+    const handleSwMessage = (event: MessageEvent) => {
+      const data = event.data as { type?: string; url?: string } | undefined;
+      if (data?.type === 'ZAD_NOTIFICATION_CLICK' && data.url) {
+        applyDeepLinkUrl(data.url);
+      }
+    };
+    navigator.serviceWorker.addEventListener('message', handleSwMessage);
+    return () => {
+      navigator.serviceWorker.removeEventListener('message', handleSwMessage);
+    };
+  }, [applyDeepLinkUrl]);
+
   const publishedPosts = useMemo(
     () => posts.filter((p) => p.is_published !== false),
     [posts]
@@ -359,7 +438,6 @@ export default function App() {
   }
 
   async function handleAdminPasscodeAuthenticated(token: string) {
-    setIsDemoMember(false);
     setMemberToken(null);
     setAdminToken(token);
     setSessionUser({ id: 'passcode-admin', email: 'إدارة زاد المسلم' });
@@ -374,33 +452,12 @@ export default function App() {
     showToast('تم تسجيل دخول الأدمن بنجاح.');
   }
 
-  async function handleDemoMemberLogin() {
-    setAdminToken(null);
-    setMemberToken(null);
-    setIsDemoMember(true);
-    setSessionUser({
-      id: 'demo-member',
-      email: 'member@zad-preview.local',
-    });
-    setProfile({
-      id: 'demo-member',
-      email: 'member@zad-preview.local',
-      full_name: 'عضو زاد المسلم',
-      role: 'member',
-    });
-    setEditingName('عضو زاد المسلم');
-    await loadContent(null);
-    setTab('الرئيسية');
-    showToast('أهلاً بك في زاد المسلم.');
-  }
-
   async function handleSignOut() {
-    if (supabase && !isDemoMember && !isPasscodeAdmin && !memberToken) {
+    if (supabase && !isPasscodeAdmin && !memberToken) {
       await supabase.auth.signOut();
     }
     setAdminToken(null);
     setMemberToken(null);
-    setIsDemoMember(false);
     setSessionUser(null);
     setProfile(null);
     setTab('الرئيسية');
@@ -409,13 +466,6 @@ export default function App() {
   async function handleUpdateName(e: React.FormEvent) {
     e.preventDefault();
     if (!sessionUser || isPasscodeAdmin) return;
-    if (isDemoMember) {
-      setProfile((prev) =>
-        prev ? { ...prev, full_name: editingName.trim() } : prev
-      );
-      showToast('تم تحديث الاسم في المعاينة المحلية.');
-      return;
-    }
     if (memberToken) {
       setSavingName(true);
       try {
@@ -456,6 +506,41 @@ export default function App() {
       showToast('تم تحديث اسمك بنجاح.');
     }
   }
+
+  const getAdminHeaders = useCallback(async (): Promise<
+    Record<string, string>
+  > => {
+    if (adminToken) {
+      return { Authorization: `Bearer ${adminToken}` };
+    }
+    if (supabase) {
+      const { data } = await supabase.auth.getSession();
+      const accessToken = data.session?.access_token;
+      if (accessToken) {
+        return { Authorization: `Bearer ${accessToken}` };
+      }
+    }
+    return {};
+  }, [adminToken]);
+
+  const getUserAuthHeaders = useCallback(async (): Promise<
+    Record<string, string>
+  > => {
+    if (memberToken) {
+      return { Authorization: `Bearer ${memberToken}` };
+    }
+    if (adminToken) {
+      return { Authorization: `Bearer ${adminToken}` };
+    }
+    if (supabase) {
+      const { data } = await supabase.auth.getSession();
+      const accessToken = data.session?.access_token;
+      if (accessToken) {
+        return { Authorization: `Bearer ${accessToken}` };
+      }
+    }
+    return {};
+  }, [memberToken, adminToken]);
 
   async function adminFetch(url: string, init: RequestInit = {}) {
     const res = await fetch(url, {
@@ -708,7 +793,6 @@ export default function App() {
     return (
       <AuthScreen
         onMemberAuthenticated={async (user, loadedProfile, token) => {
-          setIsDemoMember(false);
           setAdminToken(null);
           setMemberToken(token ?? null);
           setSessionUser(user);
@@ -718,7 +802,6 @@ export default function App() {
           setTab('الرئيسية');
         }}
         onAdminAuthenticated={handleAdminPasscodeAuthenticated}
-        onDemoMemberLogin={handleDemoMemberLogin}
       />
     );
   }
@@ -726,26 +809,30 @@ export default function App() {
   const quickCards = [
     {
       title: 'القرآن الكريم',
-      sub: 'آيات وتدبر',
+      sub: 'المصحف والتفسير',
       category: 'آيات قرآنية',
-      icon: <BookOpen size={18} />,
+      targetTab: 'القرآن' as AppTab,
+      icon: <BookText size={18} />,
     },
     {
       title: 'الأذكار',
       sub: 'حصّن يومك',
       category: 'أذكار',
+      targetTab: 'المكتبة' as AppTab,
       icon: <Sparkles size={18} />,
     },
     {
       title: 'الأدعية',
       sub: 'دعاء من القلب',
       category: 'أدعية',
+      targetTab: 'المكتبة' as AppTab,
       icon: <Heart size={18} />,
     },
     {
       title: 'قصص الأنبياء',
       sub: 'عبر ونور',
       category: 'قصص الأنبياء',
+      targetTab: 'المكتبة' as AppTab,
       icon: <BookMarked size={18} />,
     },
   ];
@@ -755,15 +842,16 @@ export default function App() {
     icon: React.ReactNode;
     badge?: number;
   }> = [
-    { name: 'الرئيسية', icon: <House size={20} /> },
-    { name: 'المكتبة', icon: <BookOpen size={20} /> },
-    { name: 'المفضلة', icon: <Heart size={20} /> },
+    { name: 'الرئيسية', icon: <House size={19} /> },
+    { name: 'القرآن', icon: <BookText size={19} /> },
+    { name: 'المكتبة', icon: <BookOpen size={19} /> },
+    { name: 'المفضلة', icon: <Heart size={19} /> },
     {
       name: 'الإشعارات',
-      icon: <Bell size={20} />,
+      icon: <Bell size={19} />,
       badge: unreadNoticesCount > 0 ? unreadNoticesCount : undefined,
     },
-    { name: 'حسابي', icon: <UserRound size={20} /> },
+    { name: 'حسابي', icon: <UserRound size={19} /> },
   ];
 
   return (
@@ -784,10 +872,15 @@ export default function App() {
           </button>
 
           <div className="flex items-center gap-1.5">
+            <PWAInstallButton compact />
+
             {isAdmin && (
               <button
                 type="button"
-                onClick={() => setTab('لوحة الإدارة')}
+                onClick={() => {
+                  setShowNotificationSettings(false);
+                  setTab('لوحة الإدارة');
+                }}
                 className={`min-h-[36px] px-3 rounded-full border text-[11px] font-medium flex items-center gap-1.5 transition-colors whitespace-nowrap ${
                   tab === 'لوحة الإدارة'
                     ? 'border-[#c9ad72] bg-[#2a2315] text-[#f0d89d]'
@@ -801,7 +894,10 @@ export default function App() {
 
             <button
               type="button"
-              onClick={() => setTab('الإشعارات')}
+              onClick={() => {
+                setShowNotificationSettings(false);
+                setTab('الإشعارات');
+              }}
               aria-label="الإشعارات"
               className="relative min-w-[44px] min-h-[44px] rounded-[12px] border border-[#1d2822] bg-[#101613] text-[#b7c5bb] grid place-items-center"
             >
@@ -815,9 +911,13 @@ export default function App() {
           </div>
         </header>
 
+        <OfflineIndicator />
+
         <div className="px-4 pt-4 space-y-5">
           {tab === 'الرئيسية' && (
             <>
+              <PrayerAndDateBanner onNotifyToast={showToast} />
+
               <section className="relative overflow-hidden rounded-[24px] border border-[#28543f] p-5 bg-[radial-gradient(circle_at_12%_20%,rgba(45,110,76,0.34),transparent_48%),linear-gradient(135deg,#12251c,#0c1411_72%)]">
                 <div className="text-[#c9ad72] text-[13px] tracking-[8px] mb-3">
                   ✦ ✧ ✦
@@ -844,8 +944,12 @@ export default function App() {
                     key={item.title}
                     type="button"
                     onClick={() => {
-                      setCategory(item.category);
-                      setTab('المكتبة');
+                      if (item.targetTab === 'القرآن') {
+                        setTab('القرآن');
+                      } else {
+                        setCategory(item.category);
+                        setTab(item.targetTab);
+                      }
                     }}
                     className="relative text-right rounded-[18px] border border-[#202c26] bg-gradient-to-br from-[#131b17] to-[#0d1210] p-4 min-h-[112px] hover:border-[#315443] transition-colors"
                   >
@@ -908,6 +1012,55 @@ export default function App() {
                   </span>
                 </button>
               </section>
+
+              {!webPush.loading && !webPush.isSubscribed && (
+                <section className="rounded-[20px] border border-[#28503c] bg-gradient-to-l from-[#12261d] to-[#0d1411] p-4 space-y-3">
+                  <div className="flex items-start gap-3">
+                    <span className="w-10 h-10 rounded-[12px] bg-[#1a3e2e] border border-[#2f664b] text-[#55c69a] grid place-items-center shrink-0">
+                      <BellRing size={19} />
+                    </span>
+                    <div className="min-w-0 flex-1">
+                      <b className="block text-[13px] font-bold text-[#f1f2ec]">
+                        تذكيرات زاد المسلم اليومية
+                      </b>
+                      <p className="text-[11px] text-[#9eb2a6] leading-[1.7] mt-0.5">
+                        فعّل الإشعارات ليصلك يومياً أذكار الصباح والمساء وآيات
+                        وأحاديث وتذكير بالصلاة.
+                      </p>
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      disabled={webPush.busy}
+                      onClick={async () => {
+                        const res = await webPush.enablePush();
+                        showToast(res.message);
+                      }}
+                      className="flex-1 min-h-[44px] rounded-[12px] bg-gradient-to-l from-[#247656] to-[#3ca77a] text-white text-[12px] font-bold flex items-center justify-center gap-2"
+                    >
+                      {webPush.busy ? (
+                        <LoaderCircle size={15} className="animate-spin" />
+                      ) : (
+                        <BellRing size={15} />
+                      )}
+                      <span>تفعيل الإشعارات</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setTab('الإشعارات');
+                        setShowNotificationSettings(true);
+                      }}
+                      className="min-h-[44px] px-3.5 rounded-[12px] border border-[#273830] bg-[#101714] text-[#c3d0c8] text-[11px] font-semibold"
+                    >
+                      الإعدادات
+                    </button>
+                  </div>
+                </section>
+              )}
+
+              <PWAInstallButton />
 
               {isAdmin && (
                 <button
@@ -1098,59 +1251,117 @@ export default function App() {
 
           {tab === 'الإشعارات' && (
             <section className="space-y-4">
-              <div className="flex items-end justify-between">
-                <div>
-                  <span className="text-[11px] text-[#55c69a] font-semibold">
-                    رسائل الإدارة والتنبيهات
-                  </span>
-                  <h1 className="text-[20px] font-bold text-[#f1f2ec] mt-0.5">
-                    الإشعارات
-                  </h1>
-                </div>
-                <span className="text-[11px] text-[#93a098] tabular-nums">
-                  {notices.length} إشعار
-                </span>
-              </div>
-
-              <div className="space-y-2.5">
-                {notices.map((notice) => (
-                  <article
-                    key={notice.id}
-                    className="flex gap-3 rounded-[18px] border border-[#202c26] bg-gradient-to-b from-[#131a16] to-[#0e1210] p-4"
-                  >
-                    <span className="w-10 h-10 rounded-[12px] bg-[#1b3b2d] text-[#55c69a] grid place-items-center shrink-0">
-                      <Bell size={18} />
-                    </span>
-                    <div className="min-w-0 flex-1">
-                      <b className="block text-[13px] text-[#f1f2ec]">
-                        {notice.title}
-                      </b>
-                      <p className="text-[12px] text-[#c3cec6] leading-[1.8] mt-1">
-                        {notice.body}
-                      </p>
-                      <small className="block text-[10px] text-[#7f8e84] mt-2 tabular-nums">
-                        {new Date(notice.created_at).toLocaleDateString('ar-EG', {
-                          day: 'numeric',
-                          month: 'long',
-                          year: 'numeric',
-                        })}
-                      </small>
+              {showNotificationSettings ? (
+                <NotificationSettingsView
+                  supported={webPush.supported}
+                  isIOSNeedsInstall={webPush.isIOSNeedsInstall}
+                  permission={webPush.permission}
+                  vapidConfigured={webPush.vapidConfigured}
+                  isSubscribed={webPush.isSubscribed}
+                  preferences={webPush.preferences}
+                  busy={webPush.busy}
+                  error={webPush.error}
+                  onEnable={webPush.enablePush}
+                  onDisable={webPush.disablePush}
+                  onUpdatePreferences={webPush.updatePreferences}
+                  onNotifyToast={showToast}
+                  onBack={() => setShowNotificationSettings(false)}
+                />
+              ) : (
+                <>
+                  <div className="flex items-end justify-between gap-2">
+                    <div>
+                      <span className="text-[11px] text-[#55c69a] font-semibold">
+                        رسائل الإدارة والتنبيهات
+                      </span>
+                      <h1 className="text-[20px] font-bold text-[#f1f2ec] mt-0.5">
+                        الإشعارات
+                      </h1>
                     </div>
-                  </article>
-                ))}
 
-                {notices.length === 0 && (
-                  <div className="min-h-[220px] flex flex-col items-center justify-center gap-2 rounded-[20px] border border-[#1d2722] bg-[#0d1210] p-6 text-center">
-                    <Bell size={28} className="text-[#64746a]" />
-                    <b className="text-[13px] text-[#d5ded6]">
-                      لا توجد إشعارات جديدة
-                    </b>
-                    <small className="text-[11px] text-[#839188]">
-                      ستظهر هنا التنبيهات والرسائل المرسلة من الإدارة.
-                    </small>
+                    <button
+                      type="button"
+                      onClick={() => setShowNotificationSettings(true)}
+                      className="min-h-[38px] px-3 rounded-[11px] border border-[#2a4537] bg-[#122019] text-[#9be0bc] text-[11px] font-semibold flex items-center gap-1.5"
+                    >
+                      <Settings size={14} />
+                      <span>إعدادات الإشعارات</span>
+                    </button>
                   </div>
-                )}
-              </div>
+
+                  {!webPush.loading && !webPush.isSubscribed && (
+                    <div className="rounded-[18px] border border-[#2a4e3c] bg-[#112019] p-3.5 flex items-center justify-between gap-3">
+                      <div className="min-w-0">
+                        <b className="block text-[12px] text-[#f1f2ec]">
+                          إشعارات الجهاز غير مفعلة
+                        </b>
+                        <small className="block text-[11px] text-[#94a89c] mt-0.5">
+                          فعّلها لاستلام التذكيرات حتى عند إغلاق الموقع
+                        </small>
+                      </div>
+                      <button
+                        type="button"
+                        disabled={webPush.busy}
+                        onClick={async () => {
+                          const res = await webPush.enablePush();
+                          showToast(res.message);
+                        }}
+                        className="shrink-0 min-h-[40px] px-3.5 rounded-[11px] bg-gradient-to-l from-[#247656] to-[#3ca77a] text-white text-[11px] font-bold flex items-center gap-1.5"
+                      >
+                        {webPush.busy ? (
+                          <LoaderCircle size={14} className="animate-spin" />
+                        ) : (
+                          <BellRing size={14} />
+                        )}
+                        <span>تفعيل الإشعارات</span>
+                      </button>
+                    </div>
+                  )}
+
+                  <div className="space-y-2.5">
+                    {notices.map((notice) => (
+                      <article
+                        key={notice.id}
+                        className="flex gap-3 rounded-[18px] border border-[#202c26] bg-gradient-to-b from-[#131a16] to-[#0e1210] p-4"
+                      >
+                        <span className="w-10 h-10 rounded-[12px] bg-[#1b3b2d] text-[#55c69a] grid place-items-center shrink-0">
+                          <Bell size={18} />
+                        </span>
+                        <div className="min-w-0 flex-1">
+                          <b className="block text-[13px] text-[#f1f2ec]">
+                            {notice.title}
+                          </b>
+                          <p className="text-[12px] text-[#c3cec6] leading-[1.8] mt-1">
+                            {notice.body}
+                          </p>
+                          <small className="block text-[10px] text-[#7f8e84] mt-2 tabular-nums">
+                            {new Date(notice.created_at).toLocaleDateString(
+                              'ar-EG',
+                              {
+                                day: 'numeric',
+                                month: 'long',
+                                year: 'numeric',
+                              }
+                            )}
+                          </small>
+                        </div>
+                      </article>
+                    ))}
+
+                    {notices.length === 0 && (
+                      <div className="min-h-[220px] flex flex-col items-center justify-center gap-2 rounded-[20px] border border-[#1d2722] bg-[#0d1210] p-6 text-center">
+                        <Bell size={28} className="text-[#64746a]" />
+                        <b className="text-[13px] text-[#d5ded6]">
+                          لا توجد إشعارات جديدة
+                        </b>
+                        <small className="text-[11px] text-[#839188]">
+                          ستظهر هنا التنبيهات والرسائل المرسلة من الإدارة.
+                        </small>
+                      </div>
+                    )}
+                  </div>
+                </>
+              )}
             </section>
           )}
 
@@ -1235,6 +1446,34 @@ export default function App() {
                 </form>
               )}
 
+              <button
+                type="button"
+                onClick={() => {
+                  setTab('الإشعارات');
+                  setShowNotificationSettings(true);
+                }}
+                className="w-full flex items-center justify-between gap-3 text-right p-4 rounded-[18px] border border-[#22342b] bg-[#101613] hover:border-[#355a48] transition-colors"
+              >
+                <div className="flex items-center gap-3 min-w-0">
+                  <span className="w-10 h-10 rounded-[12px] bg-[#183327] text-[#55c69a] grid place-items-center shrink-0">
+                    <BellRing size={18} />
+                  </span>
+                  <div className="min-w-0">
+                    <b className="block text-[13px] font-bold text-[#f1f2ec]">
+                      إعدادات الإشعارات
+                    </b>
+                    <small className="block text-[11px] text-[#93a098] mt-0.5">
+                      {webPush.isSubscribed
+                        ? 'مفعّلة على هذا الجهاز — اضغط للتخصيص أو الإيقاف'
+                        : 'غير مفعّلة — اضغط لتفعيل التذكيرات اليومية'}
+                    </small>
+                  </div>
+                </div>
+                <ChevronLeft size={18} className="text-[#6d8075] shrink-0" />
+              </button>
+
+              <PWAInstallButton />
+
               {isAdmin && (
                 <button
                   type="button"
@@ -1257,12 +1496,24 @@ export default function App() {
             </section>
           )}
 
+          {tab === 'القرآن' && (
+            <QuranSection
+              userKey={sessionUser.id}
+              getAuthHeaders={getUserAuthHeaders}
+              initialJump={quranInitialJump}
+              onNotifyToast={showToast}
+            />
+          )}
+
           {tab === 'لوحة الإدارة' && isAdmin && (
             <AdminDashboard
               posts={posts}
               notices={notices}
               hasDatabasePosts={hasDatabasePosts}
               isDemoMode={false}
+              getAdminHeaders={getAdminHeaders}
+              onNotifyToast={showToast}
+              onRefreshContent={() => loadContent()}
               onSavePost={handleSavePost}
               onTogglePublish={handleTogglePublish}
               onDeletePost={handleDeletePost}
@@ -1286,7 +1537,7 @@ export default function App() {
 
         <nav
           aria-label="التنقل الرئيسي"
-          className="fixed bottom-0 left-1/2 -translate-x-1/2 z-30 w-full max-w-[480px] h-16 pb-safe px-2 grid grid-cols-5 items-center bg-[#0b0f0d]/92 backdrop-blur-lg border-t border-[#1e2a23]"
+          className="fixed bottom-0 left-1/2 -translate-x-1/2 z-30 w-full max-w-[480px] h-16 pb-safe px-1.5 grid grid-cols-6 items-center bg-[#0b0f0d]/92 backdrop-blur-lg border-t border-[#1e2a23]"
         >
           {bottomNavItems.map((item) => {
             const active = tab === item.name;
@@ -1294,7 +1545,10 @@ export default function App() {
               <button
                 key={item.name}
                 type="button"
-                onClick={() => setTab(item.name)}
+                onClick={() => {
+                  setShowNotificationSettings(false);
+                  setTab(item.name);
+                }}
                 className={`relative min-h-[48px] flex flex-col items-center justify-center gap-1 transition-colors ${
                   active ? 'text-[#55c69a]' : 'text-[#7b8980] hover:text-[#c7d3cb]'
                 }`}

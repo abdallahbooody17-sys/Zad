@@ -21,7 +21,6 @@ interface AuthScreenProps {
     memberToken?: string | null
   ) => void;
   onAdminAuthenticated: (token: string) => void;
-  onDemoMemberLogin: () => void;
 }
 
 interface AdminStatus {
@@ -36,7 +35,6 @@ function isValidEgyptianPhone(phone: string): boolean {
 export const AuthScreen: React.FC<AuthScreenProps> = ({
   onMemberAuthenticated,
   onAdminAuthenticated,
-  onDemoMemberLogin,
 }) => {
   const [authMode, setAuthMode] = useState<'login' | 'signup'>('login');
   const [authType, setAuthType] = useState<UserRole>('member');
@@ -495,17 +493,6 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                   {authMode === 'login' ? 'أنشئ حساباً' : 'سجّل الدخول'}
                 </button>
               </p>
-
-              <div className="mt-4 pt-3.5 border-t border-[#1e2a23]">
-                <button
-                  type="button"
-                  onClick={onDemoMemberLogin}
-                  className="w-full min-h-[44px] rounded-[11px] border border-[#2a3b32] bg-[#131b18] text-[#9eb0a5] text-[11px] font-medium flex items-center justify-center gap-1.5 hover:text-[#f1f2ec]"
-                >
-                  <UserRound size={14} />
-                  <span>تصفح كزائر بدون حساب</span>
-                </button>
-              </div>
             </>
           )}
 

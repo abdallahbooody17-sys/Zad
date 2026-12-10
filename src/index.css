@@ -40,6 +40,11 @@
   font-family: "Amiri", Georgia, serif;
 }
 
+.font-mushaf {
+  font-family: "Amiri Quran", "Amiri", Georgia, serif;
+  font-feature-settings: "kern" 1, "liga" 1, "calt" 1;
+}
+
 .no-scrollbar {
   scrollbar-width: none;
   -ms-overflow-style: none;
@@ -51,6 +56,25 @@
 
 .pb-safe {
   padding-bottom: env(safe-area-inset-bottom, 0px);
+}
+
+.pt-safe {
+  padding-top: env(safe-area-inset-top, 0px);
+}
+
+@keyframes zadFadeIn {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.zad-fade-in {
+  animation: zadFadeIn 180ms ease-out;
 }
 
 input:-webkit-autofill,

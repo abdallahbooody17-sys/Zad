@@ -1,0 +1,542 @@
+import crypto from 'node:crypto';
+import { createRequire } from 'node:module';
+import type { SupabaseClient } from '@supabase/supabase-js';
+import type * as WebPushTypes from 'web-push';
+
+const require = createRequire(import.meta.url);
+const webpush = require('web-push') as typeof WebPushTypes;
+
+export type DailyReminderType =
+  | 'adhkar_morning_evening'
+  | 'quran_verse'
+  | 'sahih_hadith'
+  | 'salawat'
+  | 'istighfar'
+  | 'prayers_fajr';
+
+export interface PushPreferences {
+  dailyReminders: boolean;
+  adhkar: boolean;
+  quranAndHadith: boolean;
+  salawatAndIstighfar: boolean;
+  prayers: boolean;
+}
+
+export const DEFAULT_PUSH_PREFERENCES: PushPreferences = {
+  dailyReminders: true,
+  adhkar: true,
+  quranAndHadith: true,
+  salawatAndIstighfar: true,
+  prayers: true,
+};
+
+export interface StoredPushSubscription {
+  id: string;
+  endpoint: string;
+  p256dh: string;
+  auth: string;
+  user_identifier: string | null;
+  device_label: string | null;
+  user_agent: string | null;
+  is_active: boolean;
+  preferences: PushPreferences;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface StoredPushLog {
+  id: string;
+  title: string;
+  body: string;
+  target_url: string;
+  reminder_type: string;
+  total_subscribers: number;
+  sent_count: number;
+  failed_count: number;
+  status: string;
+  error_summary: string | null;
+  created_at: string;
+}
+
+export interface StoredDailyReminder {
+  id: string;
+  reminder_key: DailyReminderType;
+  reminder_type: string;
+  title: string;
+  message: string;
+  target_url: string;
+  send_time: string;
+  timezone: string;
+  is_enabled: boolean;
+  last_sent_date: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface PushStore {
+  subscriptions: StoredPushSubscription[];
+  logs: StoredPushLog[];
+  reminders: StoredDailyReminder[];
+}
+
+export const DEFAULT_DAILY_REMINDERS: StoredDailyReminder[] = [
+  {
+    id: 'rem-adhkar',
+    reminder_key: 'adhkar_morning_evening',
+    reminder_type: 'أذكار الصباح والمساء',
+    title: 'حصّن يومك بأذكار الصباح والمساء',
+    message:
+      'لا تنسَ قراءة أذكار الصباح والمساء، فهي حِصن المسلم وسبب للسكينة والبركة طوال اليوم.',
+    target_url: '/?tab=library&category=أذكار',
+    send_time: '06:30',
+    timezone: 'Africa/Cairo',
+    is_enabled: true,
+    last_sent_date: null,
+    created_at: new Date().toISOString(),
+    updated_at: new Date().toISOString(),
+  },
+  {
+    id: 'rem-quran',
+    reminder_key: 'quran_verse',
+    reminder_type: 'آية قرآنية',
+    title: 'آية وتدبر من القرآن الكريم',
+    message:
+      '﴿ أَلَا بِذِكْرِ اللَّهِ تَطْمَئِنُّ الْقُلُوبُ ﴾ — خصّص دقائق من يومك لتلاوة وردك من كتاب الله.',
+    target_url: '/?tab=library&category=آيات قرآنية',
+    send_time: '09:00',
+    timezone: 'Africa/Cairo',
+    is_enabled: true,
+    last_sent_date: null,
+    created_at: new Date().toISOString(),
+    updated_at: new Date().toISOString(),
+  },
+  {
+    id: 'rem-hadith',
+    reminder_key: 'sahih_hadith',
+    reminder_type: 'حديث نبوي صحيح',
+    title: 'هدي نبوي صحيح',
+    message:
+      'قال رسول الله ﷺ: «أَحَبُّ الأَعْمَالِ إِلَى اللَّهِ تَعَالَى أَدْوَمُهَا وَإِنْ قَلَّ» — متفق عليه.',
+    target_url: '/?tab=library&category=أحاديث',
+    send_time: '13:00',
+    timezone: 'Africa/Cairo',
+    is_enabled: true,
+    last_sent_date: null,
+    created_at: new Date().toISOString(),
+    updated_at: new Date().toISOString(),
+  },
+  {
+    id: 'rem-salawat',
+    reminder_key: 'salawat',
+    reminder_type: 'الصلاة على النبي ﷺ',
+    title: 'أكثروا من الصلاة على النبي ﷺ',
+    message: 'اللهم صلِّ وسلم وبارك على نبينا محمد وعلى آله وصحبه أجمعين.',
+    target_url: '/?tab=home',
+    send_time: '16:00',
+    timezone: 'Africa/Cairo',
+    is_enabled: true,
+    last_sent_date: null,
+    created_at: new Date().toISOString(),
+    updated_at: new Date().toISOString(),
+  },
+  {
+    id: 'rem-istighfar',
+    reminder_key: 'istighfar',
+    reminder_type: 'الاستغفار',
+    title: 'وقت الاستغفار والإنابة',
+    message:
+      'أستغفر الله العظيم الذي لا إله إلا هو الحي القيوم وأتوب إليه — فالزم الاستغفار يفتح الله لك أبواب الفرج.',
+    target_url: '/?tab=home',
+    send_time: '20:00',
+    timezone: 'Africa/Cairo',
+    is_enabled: true,
+    last_sent_date: null,
+    created_at: new Date().toISOString(),
+    updated_at: new Date().toISOString(),
+  },
+  {
+    id: 'rem-prayers',
+    reminder_key: 'prayers_fajr',
+    reminder_type: 'تذكير بصلاة الفجر والصلوات الخمس',
+    title: 'الصلاة عماد الدين — حافظ على الفجر والصلوات الخمس',
+    message:
+      'بادر إلى تلبية نداء الله في وقته، واحرص على صلاة الفجر والصلوات الخمس بخشوع وطمأنينة.',
+    target_url: '/?tab=library&category=أدعية',
+    send_time: '04:45',
+    timezone: 'Africa/Cairo',
+    is_enabled: true,
+    last_sent_date: null,
+    created_at: new Date().toISOString(),
+    updated_at: new Date().toISOString(),
+  },
+];
+
+export function getVapidConfig(): {
+  configured: boolean;
+  publicKey: string | null;
+  privateKey: string | null;
+  subject: string;
+} {
+  const publicKey = (
+    process.env.VAPID_PUBLIC_KEY ||
+    process.env.VITE_VAPID_PUBLIC_KEY ||
+    ''
+  ).trim();
+  const privateKey = (process.env.VAPID_PRIVATE_KEY || '').trim();
+  const rawSubject = (process.env.VAPID_SUBJECT || '').trim();
+  const subject =
+    rawSubject && !rawSubject.includes('example.com')
+      ? rawSubject
+      : rawSubject || 'mailto:admin@zadalmuslim.app';
+
+  const isPlaceholder =
+    !publicKey ||
+    !privateKey ||
+    publicKey.includes('YOUR_VAPID') ||
+    privateKey.includes('YOUR_VAPID');
+
+  return {
+    configured: !isPlaceholder,
+    publicKey: isPlaceholder ? null : publicKey,
+    privateKey: isPlaceholder ? null : privateKey,
+    subject,
+  };
+}
+
+export function normalizePreferences(raw: unknown): PushPreferences {
+  if (!raw || typeof raw !== 'object') {
+    return { ...DEFAULT_PUSH_PREFERENCES };
+  }
+  const obj = raw as Record<string, unknown>;
+  return {
+    dailyReminders:
+      typeof obj.dailyReminders === 'boolean' ? obj.dailyReminders : true,
+    adhkar: typeof obj.adhkar === 'boolean' ? obj.adhkar : true,
+    quranAndHadith:
+      typeof obj.quranAndHadith === 'boolean' ? obj.quranAndHadith : true,
+    salawatAndIstighfar:
+      typeof obj.salawatAndIstighfar === 'boolean'
+        ? obj.salawatAndIstighfar
+        : true,
+    prayers: typeof obj.prayers === 'boolean' ? obj.prayers : true,
+  };
+}
+
+export function sanitizeTargetUrl(raw: unknown): string {
+  if (typeof raw !== 'string') return '/';
+  const trimmed = raw.trim();
+  if (!trimmed) return '/';
+  if (trimmed.startsWith('/')) return trimmed.slice(0, 400);
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+      return parsed.href.slice(0, 400);
+    }
+  } catch {
+    return '/';
+  }
+  return '/';
+}
+
+export function isValidPushEndpoint(raw: unknown): raw is string {
+  if (typeof raw !== 'string') return false;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 1500) return false;
+  try {
+    const parsed = new URL(trimmed);
+    return parsed.protocol === 'https:';
+  } catch {
+    return false;
+  }
+}
+
+export function subscriptionMatchesReminder(
+  prefs: PushPreferences | undefined | null,
+  reminderKey: DailyReminderType | 'instant'
+): boolean {
+  if (reminderKey === 'instant') return true;
+  const p = prefs || DEFAULT_PUSH_PREFERENCES;
+  if (!p.dailyReminders) return false;
+  switch (reminderKey) {
+    case 'adhkar_morning_evening':
+      return p.adhkar;
+    case 'quran_verse':
+    case 'sahih_hadith':
+      return p.quranAndHadith;
+    case 'salawat':
+    case 'istighfar':
+      return p.salawatAndIstighfar;
+    case 'prayers_fajr':
+      return p.prayers;
+    default:
+      return true;
+  }
+}
+
+export function getDateAndTimeInTimezone(timezone: string): {
+  dateStr: string;
+  timeStr: string;
+  minutesSinceMidnight: number;
+} {
+  let tz = timezone || 'Africa/Cairo';
+  try {
+    new Intl.DateTimeFormat('en-US', { timeZone: tz }).format(new Date());
+  } catch {
+    tz = 'Africa/Cairo';
+  }
+  const now = new Date();
+  const parts = new Intl.DateTimeFormat('en-GB', {
+    timeZone: tz,
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false,
+  }).formatToParts(now);
+
+  const getPart = (type: string) =>
+    parts.find((p) => p.type === type)?.value || '00';
+  const year = getPart('year');
+  const month = getPart('month');
+  const day = getPart('day');
+  const hourNum = Number(getPart('hour')) % 24;
+  const minuteNum = Number(getPart('minute'));
+  const hh = String(hourNum).padStart(2, '0');
+  const mm = String(minuteNum).padStart(2, '0');
+
+  return {
+    dateStr: `${year}-${month}-${day}`,
+    timeStr: `${hh}:${mm}`,
+    minutesSinceMidnight: hourNum * 60 + minuteNum,
+  };
+}
+
+export function parseTimeToMinutes(timeStr: string): number {
+  const match = /^(\d{1,2}):(\d{2})$/.exec((timeStr || '').trim());
+  if (!match) return 6 * 60;
+  const h = Math.min(23, Math.max(0, Number(match[1])));
+  const m = Math.min(59, Math.max(0, Number(match[2])));
+  return h * 60 + m;
+}
+
+export interface DispatchPushResult {
+  totalSubscribers: number;
+  sentCount: number;
+  failedCount: number;
+  expiredCleaned: number;
+  log: StoredPushLog;
+}
+
+export async function dispatchWebPushNotifications(params: {
+  sb: SupabaseClient | null;
+  getLocalStore: () => PushStore;
+  saveLocalStore: (next: PushStore) => void;
+  title: string;
+  body: string;
+  url: string;
+  reminderKey: DailyReminderType | 'instant';
+  reminderTypeLabel: string;
+  alsoSaveInAppNotice?: boolean;
+  onSaveLocalNotice?: (title: string, body: string) => void;
+}): Promise<DispatchPushResult> {
+  const {
+    sb,
+    getLocalStore,
+    saveLocalStore,
+    title,
+    body,
+    url,
+    reminderKey,
+    reminderTypeLabel,
+    alsoSaveInAppNotice,
+    onSaveLocalNotice,
+  } = params;
+
+  const vapid = getVapidConfig();
+  if (!vapid.configured || !vapid.publicKey || !vapid.privateKey) {
+    throw new Error(
+      'مفاتيح VAPID غير مضبوطة على الخادم. يرجى إضافة VAPID_PUBLIC_KEY و VAPID_PRIVATE_KEY في متغيرات البيئة.'
+    );
+  }
+
+  webpush.setVapidDetails(vapid.subject, vapid.publicKey, vapid.privateKey);
+
+  let activeSubs: StoredPushSubscription[] = [];
+
+  if (sb) {
+    const { data, error } = await sb
+      .from('push_subscriptions')
+      .select('*')
+      .eq('is_active', true);
+    if (error) {
+      throw new Error(
+        `تعذر قراءة اشتراكات الإشعارات من Supabase: ${error.message}`
+      );
+    }
+    activeSubs = ((data || []) as StoredPushSubscription[]).map((s) => ({
+      ...s,
+      preferences: normalizePreferences(s.preferences),
+    }));
+  } else {
+    const store = getLocalStore();
+    activeSubs = store.subscriptions.filter((s) => s.is_active);
+  }
+
+  const eligibleSubs = activeSubs.filter((sub) =>
+    subscriptionMatchesReminder(sub.preferences, reminderKey)
+  );
+
+  const payload = JSON.stringify({
+    title,
+    body,
+    url,
+    icon: '/pwa-192x192.png',
+    badge: '/pwa-192x192.png',
+    tag: `zad-${reminderKey}-${Date.now()}`,
+    reminderType: reminderTypeLabel,
+  });
+
+  let sentCount = 0;
+  let failedCount = 0;
+  const expiredEndpoints: string[] = [];
+  const errorMessages: string[] = [];
+
+  const BATCH_SIZE = 20;
+  for (let i = 0; i < eligibleSubs.length; i += BATCH_SIZE) {
+    const batch = eligibleSubs.slice(i, i + BATCH_SIZE);
+    await Promise.all(
+      batch.map(async (sub) => {
+        try {
+          await webpush.sendNotification(
+            {
+              endpoint: sub.endpoint,
+              keys: {
+                p256dh: sub.p256dh,
+                auth: sub.auth,
+              },
+            },
+            payload,
+            { TTL: 60 * 60 * 12 }
+          );
+          sentCount += 1;
+        } catch (err: unknown) {
+          failedCount += 1;
+          const statusCode =
+            typeof err === 'object' &&
+            err !== null &&
+            'statusCode' in err &&
+            typeof (err as { statusCode?: unknown }).statusCode === 'number'
+              ? (err as { statusCode: number }).statusCode
+              : 0;
+          if (statusCode === 404 || statusCode === 410) {
+            expiredEndpoints.push(sub.endpoint);
+          } else {
+            const msg =
+              err instanceof Error ? err.message : 'Push delivery error';
+            if (errorMessages.length < 3) errorMessages.push(msg);
+          }
+        }
+      })
+    );
+  }
+
+  // Deactivate expired/gone subscriptions automatically
+  if (expiredEndpoints.length > 0) {
+    if (sb) {
+      await sb
+        .from('push_subscriptions')
+        .update({ is_active: false })
+        .in('endpoint', expiredEndpoints);
+    } else {
+      const store = getLocalStore();
+      saveLocalStore({
+        ...store,
+        subscriptions: store.subscriptions.map((s) =>
+          expiredEndpoints.includes(s.endpoint)
+            ? { ...s, is_active: false, updated_at: new Date().toISOString() }
+            : s
+        ),
+      });
+    }
+  }
+
+  const status =
+    eligibleSubs.length === 0
+      ? 'no_subscribers'
+      : failedCount === 0
+      ? 'completed'
+      : sentCount > 0
+      ? 'partial'
+      : 'failed';
+
+  const errorSummary =
+    errorMessages.length > 0
+      ? errorMessages.join(' | ').slice(0, 400)
+      : expiredEndpoints.length > 0
+      ? `تم إلغاء تفعيل ${expiredEndpoints.length} اشتراك منتهي الصلاحية`
+      : null;
+
+  const logEntry: StoredPushLog = {
+    id: crypto.randomUUID(),
+    title,
+    body,
+    target_url: url,
+    reminder_type: reminderTypeLabel,
+    total_subscribers: eligibleSubs.length,
+    sent_count: sentCount,
+    failed_count: failedCount,
+    status,
+    error_summary: errorSummary,
+    created_at: new Date().toISOString(),
+  };
+
+  if (sb) {
+    const { data: insertedLog } = await sb
+      .from('push_logs')
+      .insert({
+        title: logEntry.title,
+        body: logEntry.body,
+        target_url: logEntry.target_url,
+        reminder_type: logEntry.reminder_type,
+        total_subscribers: logEntry.total_subscribers,
+        sent_count: logEntry.sent_count,
+        failed_count: logEntry.failed_count,
+        status: logEntry.status,
+        error_summary: logEntry.error_summary,
+      })
+      .select('*')
+      .single();
+
+    if (alsoSaveInAppNotice) {
+      await sb.from('notifications').insert({ title, body });
+    }
+
+    if (insertedLog) {
+      return {
+        totalSubscribers: eligibleSubs.length,
+        sentCount,
+        failedCount,
+        expiredCleaned: expiredEndpoints.length,
+        log: insertedLog as StoredPushLog,
+      };
+    }
+  } else {
+    const store = getLocalStore();
+    saveLocalStore({
+      ...store,
+      logs: [logEntry, ...store.logs].slice(0, 100),
+    });
+    if (alsoSaveInAppNotice && onSaveLocalNotice) {
+      onSaveLocalNotice(title, body);
+    }
+  }
+
+  return {
+    totalSubscribers: eligibleSubs.length,
+    sentCount,
+    failedCount,
+    expiredCleaned: expiredEndpoints.length,
+    log: logEntry,
+  };
+}

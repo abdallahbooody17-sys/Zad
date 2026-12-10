@@ -1,23 +1,35 @@
-import React, { useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
+  AlertTriangle,
   Bell,
+  BellRing,
+  CalendarDays,
   CheckCircle2,
+  Clock,
   Database,
   Eye,
   EyeOff,
+  History,
+  Link2,
   LoaderCircle,
   Pencil,
   Plus,
+  RefreshCw,
   Send,
   ShieldCheck,
+  Sparkles,
   Trash2,
+  Users,
 } from 'lucide-react';
 import {
   CATEGORIES,
   CONTENT_CATEGORIES,
   type ContentCategory,
+  type DailyReminder,
   type Notice,
   type Post,
+  type PushLogEntry,
+  type PushOverviewResponse,
 } from '../types';
 
 interface AdminDashboardProps {
@@ -25,6 +37,9 @@ interface AdminDashboardProps {
   notices: Notice[];
   hasDatabasePosts: boolean;
   isDemoMode: boolean;
+  getAdminHeaders: () => Promise<Record<string, string>>;
+  onNotifyToast: (msg: string) => void;
+  onRefreshContent: () => Promise<void>;
   onSavePost: (
     payload: {
       title: string;
@@ -42,11 +57,32 @@ interface AdminDashboardProps {
   onDeleteNotice: (id: string) => Promise<void>;
 }
 
+const TIMEZONE_OPTIONS = [
+  { value: 'Africa/Cairo', label: 'توقيت القاهرة (مصر)' },
+  { value: 'Asia/Riyadh', label: 'توقيت الرياض (السعودية)' },
+  { value: 'Asia/Dubai', label: 'توقيت دبي (الإمارات)' },
+  { value: 'Asia/Amman', label: 'توقيت عمّان (الأردن)' },
+  { value: 'Africa/Casablanca', label: 'توقيت الرباط (المغرب)' },
+  { value: 'UTC', label: 'التوقيت العالمي (UTC)' },
+];
+
+const QUICK_URL_OPTIONS = [
+  { label: 'الرئيسية', url: '/?tab=home' },
+  { label: 'المكتبة', url: '/?tab=library' },
+  { label: 'الأذكار', url: '/?tab=library&category=أذكار' },
+  { label: 'الأدعية', url: '/?tab=library&category=أدعية' },
+  { label: 'القرآن', url: '/?tab=library&category=آيات قرآنية' },
+  { label: 'الإشعارات', url: '/?tab=notifications' },
+];
+
 export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   posts,
   notices,
   hasDatabasePosts,
   isDemoMode,
+  getAdminHeaders,
+  onNotifyToast,
+  onRefreshContent,
   onSavePost,
   onTogglePublish,
   onDeletePost,
@@ -54,7 +90,11 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   onPublishNotice,
   onDeleteNotice,
 }) => {
-  const [adminTab, setAdminTab] = useState<'posts' | 'notices'>('posts');
+  const [adminTab, setAdminTab] = useState<
+    'posts' | 'notices' | 'push' | 'reminders' | 'calendar'
+  >('posts');
+
+  // Content management state
   const [showEditor, setShowEditor] = useState(false);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [postTitle, setPostTitle] = useState('');
@@ -66,9 +106,36 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const [savingPost, setSavingPost] = useState(false);
   const [seeding, setSeeding] = useState(false);
 
+  // In-app notices state
   const [noticeTitle, setNoticeTitle] = useState('');
   const [noticeBody, setNoticeBody] = useState('');
   const [sendingNotice, setSendingNotice] = useState(false);
+
+  // Web Push & Daily Reminders state
+  const [pushLoading, setPushLoading] = useState(false);
+  const [pushError, setPushError] = useState<string | null>(null);
+  const [vapidConfigured, setVapidConfigured] = useState<boolean | null>(null);
+  const [subscribersCount, setSubscribersCount] = useState(0);
+  const [activeSubscribersCount, setActiveSubscribersCount] = useState(0);
+  const [pushLogs, setPushLogs] = useState<PushLogEntry[]>([]);
+  const [reminders, setReminders] = useState<DailyReminder[]>([]);
+
+  const [pushTitle, setPushTitle] = useState('');
+  const [pushBody, setPushBody] = useState('');
+  const [pushUrl, setPushUrl] = useState('/?tab=home');
+  const [alsoSaveInApp, setAlsoSaveInApp] = useState(true);
+  const [sendingPush, setSendingPush] = useState(false);
+
+  const [savingReminderId, setSavingReminderId] = useState<string | null>(null);
+  const [testingReminderId, setTestingReminderId] = useState<string | null>(
+    null
+  );
+  const [runningCron, setRunningCron] = useState(false);
+
+  // Hijri Calendar Offset Settings
+  const [hijriOffset, setHijriOffset] = useState<number>(0);
+  const [savingHijriOffset, setSavingHijriOffset] = useState(false);
+  const [hijriPreviewText, setHijriPreviewText] = useState<string>('');
 
   const [confirmDelete, setConfirmDelete] = useState<{
     type: 'post' | 'notice';
@@ -90,6 +157,104 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       ),
     [posts, filterCategory]
   );
+
+  const loadPushOverview = useCallback(async () => {
+    setPushLoading(true);
+    setPushError(null);
+    try {
+      const headers = await getAdminHeaders();
+      const res = await fetch('/api/admin/push/overview', { headers });
+      const data = (await res.json().catch(() => ({}))) as
+        | (PushOverviewResponse & { error?: string })
+        | { error?: string };
+
+      if (!res.ok || !('reminders' in data)) {
+        setPushError(
+          data.error || 'تعذر تحميل بيانات إشعارات Web Push من الخادم.'
+        );
+        return;
+      }
+
+      setVapidConfigured(data.vapidConfigured);
+      setSubscribersCount(data.subscribersCount);
+      setActiveSubscribersCount(data.activeSubscribersCount);
+      setPushLogs(data.logs || []);
+      setReminders(data.reminders || []);
+    } catch {
+      setPushError('تعذر الاتصال بالخادم لجلب بيانات الإشعارات.');
+    } finally {
+      setPushLoading(false);
+    }
+  }, [getAdminHeaders]);
+
+  const loadCalendarSettings = useCallback(async () => {
+    try {
+      const [settingsRes, prayerRes] = await Promise.all([
+        fetch('/api/app-settings/public'),
+        fetch('/api/prayer-times?cityKey=cairo'),
+      ]);
+      if (settingsRes.ok) {
+        const sData = (await settingsRes.json()) as { hijriOffset?: number };
+        if (typeof sData.hijriOffset === 'number') {
+          setHijriOffset(sData.hijriOffset);
+        }
+      }
+      if (prayerRes.ok) {
+        const pData = (await prayerRes.json()) as {
+          hijri?: {
+            weekdayAr: string;
+            day: string;
+            monthAr: string;
+            year: string;
+          };
+          gregorian?: { formatted: string };
+        };
+        if (pData.hijri) {
+          setHijriPreviewText(
+            `${pData.hijri.weekdayAr}، ${pData.hijri.day} ${pData.hijri.monthAr} ${pData.hijri.year} هـ`
+          );
+        }
+      }
+    } catch {
+      // Ignore transient error
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadPushOverview();
+    void loadCalendarSettings();
+  }, [loadPushOverview, loadCalendarSettings]);
+
+  async function handleSaveHijriOffset(nextOffset: number) {
+    setSavingHijriOffset(true);
+    try {
+      const headers = await getAdminHeaders();
+      const res = await fetch('/api/admin/app-settings', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json', ...headers },
+        body: JSON.stringify({ hijriOffset: nextOffset }),
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        error?: string;
+      };
+      if (!res.ok) {
+        onNotifyToast(data.error || 'تعذر حفظ ضبط التاريخ الهجري.');
+        return;
+      }
+      setHijriOffset(nextOffset);
+      try {
+        localStorage.removeItem('zad_prayer_cache_v1');
+      } catch {
+        // Ignore storage error
+      }
+      await loadCalendarSettings();
+      onNotifyToast('تم تحديث ضبط التاريخ الهجري لجميع المستخدمين.');
+    } catch {
+      onNotifyToast('تعذر الاتصال بالخادم لحفظ ضبط التاريخ.');
+    } finally {
+      setSavingHijriOffset(false);
+    }
+  }
 
   function openNewEditor() {
     setEditingId(null);
@@ -151,6 +316,162 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     }
   }
 
+  async function handleSendInstantPush(e: React.FormEvent) {
+    e.preventDefault();
+    if (!pushTitle.trim() || !pushBody.trim()) return;
+    setSendingPush(true);
+    try {
+      const headers = await getAdminHeaders();
+      const res = await fetch('/api/admin/push/send', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...headers,
+        },
+        body: JSON.stringify({
+          title: pushTitle.trim(),
+          body: pushBody.trim(),
+          url: pushUrl.trim() || '/',
+          alsoSaveInAppNotice: alsoSaveInApp,
+        }),
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        sentCount?: number;
+        failedCount?: number;
+        totalSubscribers?: number;
+        error?: string;
+      };
+      if (!res.ok) {
+        onNotifyToast(data.error || 'تعذر إرسال الإشعار الفوري.');
+        return;
+      }
+
+      onNotifyToast(
+        `تم الإرسال: نجح ${data.sentCount ?? 0} من أصل ${
+          data.totalSubscribers ?? 0
+        } جهاز مشترك.`
+      );
+      setPushTitle('');
+      setPushBody('');
+      await Promise.all([loadPushOverview(), onRefreshContent()]);
+    } catch {
+      onNotifyToast('حدث خطأ أثناء إرسال الإشعار الفوري.');
+    } finally {
+      setSendingPush(false);
+    }
+  }
+
+  function updateReminderField(
+    id: string,
+    patch: Partial<DailyReminder>
+  ): void {
+    setReminders((prev) =>
+      prev.map((r) => (r.id === id ? { ...r, ...patch } : r))
+    );
+  }
+
+  async function handleSaveReminder(reminder: DailyReminder) {
+    setSavingReminderId(reminder.id);
+    try {
+      const headers = await getAdminHeaders();
+      const res = await fetch(
+        `/api/admin/reminders/${encodeURIComponent(reminder.id)}`,
+        {
+          method: 'PUT',
+          headers: {
+            'Content-Type': 'application/json',
+            ...headers,
+          },
+          body: JSON.stringify({
+            title: reminder.title,
+            message: reminder.message,
+            send_time: reminder.send_time,
+            timezone: reminder.timezone,
+            is_enabled: reminder.is_enabled,
+            target_url: reminder.target_url,
+          }),
+        }
+      );
+      const data = (await res.json().catch(() => ({}))) as {
+        reminder?: DailyReminder;
+        error?: string;
+      };
+      if (!res.ok || !data.reminder) {
+        onNotifyToast(data.error || 'تعذر حفظ إعدادات التذكير.');
+        return;
+      }
+      updateReminderField(reminder.id, data.reminder);
+      onNotifyToast(`تم حفظ تذكير «${reminder.reminder_type}» بنجاح.`);
+    } catch {
+      onNotifyToast('حدث خطأ أثناء حفظ التذكير.');
+    } finally {
+      setSavingReminderId(null);
+    }
+  }
+
+  async function handleTestReminder(reminder: DailyReminder) {
+    setTestingReminderId(reminder.id);
+    try {
+      const headers = await getAdminHeaders();
+      const res = await fetch(
+        `/api/admin/reminders/${encodeURIComponent(reminder.id)}/test`,
+        {
+          method: 'POST',
+          headers,
+        }
+      );
+      const data = (await res.json().catch(() => ({}))) as {
+        sentCount?: number;
+        totalSubscribers?: number;
+        error?: string;
+      };
+      if (!res.ok) {
+        onNotifyToast(data.error || 'تعذر إرسال التذكير الآن.');
+        return;
+      }
+      onNotifyToast(
+        `تم إرسال «${reminder.reminder_type}» إلى ${data.sentCount ?? 0} من ${
+          data.totalSubscribers ?? 0
+        } جهاز.`
+      );
+      await loadPushOverview();
+    } catch {
+      onNotifyToast('حدث خطأ أثناء الإرسال التجريبي.');
+    } finally {
+      setTestingReminderId(null);
+    }
+  }
+
+  async function handleRunDueCronNow() {
+    setRunningCron(true);
+    try {
+      const headers = await getAdminHeaders();
+      const res = await fetch('/api/cron/daily-reminders', {
+        method: 'POST',
+        headers,
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        dispatched?: Array<{ type: string; sentCount: number }>;
+        error?: string;
+      };
+      if (!res.ok) {
+        onNotifyToast(data.error || 'تعذر تشغيل فحص التذكيرات المستحقة.');
+        return;
+      }
+      const count = data.dispatched?.length ?? 0;
+      onNotifyToast(
+        count > 0
+          ? `تم إرسال ${count} تذكير مستحق الآن.`
+          : 'لا توجد تذكيرات مستحقة لم تُرسل اليوم بعد.'
+      );
+      await loadPushOverview();
+    } catch {
+      onNotifyToast('حدث خطأ أثناء تشغيل فحص التذكيرات.');
+    } finally {
+      setRunningCron(false);
+    }
+  }
+
   async function handleConfirmDelete() {
     if (!confirmDelete) return;
     setDeleting(true);
@@ -188,23 +509,24 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         </div>
         <div className="rounded-[14px] border border-[#202c26] bg-[#101613] p-3 text-center">
           <span className="block text-[18px] font-bold text-[#f1f2ec] tabular-nums">
-            {draftCount}
+            {activeSubscribersCount}
           </span>
-          <small className="text-[10px] text-[#c9ad72]">مسودة</small>
+          <small className="text-[10px] text-[#c9ad72]">جهاز مشترك</small>
         </div>
         <div className="rounded-[14px] border border-[#202c26] bg-[#101613] p-3 text-center">
           <span className="block text-[18px] font-bold text-[#f1f2ec] tabular-nums">
-            {notices.length}
+            {pushLogs.length}
           </span>
-          <small className="text-[10px] text-[#93a098]">إشعار مرسل</small>
+          <small className="text-[10px] text-[#93a098]">حملة إشعار</small>
         </div>
       </div>
 
-      <div className="grid grid-cols-2 p-1 rounded-[14px] bg-[#0a0f0d] border border-[#202c26]">
+      {/* تبويبات لوحة الإدارة (4 أقسام متجاوبة على شبكة 2×2) */}
+      <div className="grid grid-cols-2 gap-1.5 p-1.5 rounded-[16px] bg-[#0a0f0d] border border-[#202c26]">
         <button
           type="button"
           onClick={() => setAdminTab('posts')}
-          className={`min-h-[44px] rounded-[10px] text-[12px] font-semibold flex items-center justify-center gap-1.5 transition-colors ${
+          className={`min-h-[42px] rounded-[11px] text-[12px] font-semibold flex items-center justify-center gap-1.5 transition-colors ${
             adminTab === 'posts'
               ? 'bg-[#1b3b2d] text-[#a7e6c4]'
               : 'text-[#93a098] hover:text-[#f1f2ec]'
@@ -212,21 +534,61 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         >
           <span>إدارة المحتوى</span>
         </button>
+
+        <button
+          type="button"
+          onClick={() => setAdminTab('push')}
+          className={`min-h-[42px] rounded-[11px] text-[12px] font-semibold flex items-center justify-center gap-1.5 transition-colors ${
+            adminTab === 'push'
+              ? 'bg-[#1b3b2d] text-[#a7e6c4]'
+              : 'text-[#93a098] hover:text-[#f1f2ec]'
+          }`}
+        >
+          <BellRing size={14} />
+          <span>إشعارات فورية</span>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => setAdminTab('reminders')}
+          className={`min-h-[42px] rounded-[11px] text-[12px] font-semibold flex items-center justify-center gap-1.5 transition-colors ${
+            adminTab === 'reminders'
+              ? 'bg-[#1b3b2d] text-[#a7e6c4]'
+              : 'text-[#93a098] hover:text-[#f1f2ec]'
+          }`}
+        >
+          <Clock size={14} />
+          <span>التذكير اليومي</span>
+        </button>
+
         <button
           type="button"
           onClick={() => setAdminTab('notices')}
-          className={`min-h-[44px] rounded-[10px] text-[12px] font-semibold flex items-center justify-center gap-1.5 transition-colors ${
+          className={`min-h-[42px] rounded-[11px] text-[12px] font-semibold flex items-center justify-center gap-1.5 transition-colors ${
             adminTab === 'notices'
               ? 'bg-[#1b3b2d] text-[#a7e6c4]'
               : 'text-[#93a098] hover:text-[#f1f2ec]'
           }`}
         >
           <Bell size={14} />
-          <span>الإشعارات العامة</span>
+          <span>إشعارات التطبيق</span>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => setAdminTab('calendar')}
+          className={`col-span-2 min-h-[42px] rounded-[11px] text-[12px] font-semibold flex items-center justify-center gap-1.5 transition-colors ${
+            adminTab === 'calendar'
+              ? 'bg-[#2a2315] border border-[#c9ad72]/70 text-[#f0d89d]'
+              : 'text-[#c9ad72]/85 hover:text-[#f0d89d]'
+          }`}
+        >
+          <CalendarDays size={14} />
+          <span>ضبط التاريخ الهجري ({hijriOffset > 0 ? `+${hijriOffset}` : hijriOffset} يوم)</span>
         </button>
       </div>
 
-      {adminTab === 'posts' ? (
+      {adminTab === 'posts' && (
         <div className="space-y-4">
           <div className="flex flex-col gap-2.5">
             <button
@@ -472,7 +834,412 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             )}
           </div>
         </div>
-      ) : (
+      )}
+
+      {adminTab === 'push' && (
+        <div className="space-y-4">
+          <div className="rounded-[18px] border border-[#253e32] bg-gradient-to-b from-[#122019] to-[#0d1210] p-4 space-y-3">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2.5">
+                <span className="w-10 h-10 rounded-[12px] bg-[#1b3b2d] text-[#55c69a] grid place-items-center shrink-0">
+                  <Users size={18} />
+                </span>
+                <div>
+                  <b className="block text-[13px] text-[#f1f2ec]">
+                    المشتركون في إشعارات الأجهزة
+                  </b>
+                  <small className="block text-[11px] text-[#9eb0a5] tabular-nums">
+                    نشط الآن: {activeSubscribersCount} جهاز · إجمالي المسجلين:{' '}
+                    {subscribersCount}
+                  </small>
+                </div>
+              </div>
+
+              <button
+                type="button"
+                onClick={() => void loadPushOverview()}
+                aria-label="تحديث البيانات"
+                className="min-w-[38px] min-h-[38px] rounded-[10px] border border-[#273830] bg-[#111915] text-[#9be0bc] grid place-items-center"
+              >
+                <RefreshCw
+                  size={15}
+                  className={pushLoading ? 'animate-spin' : ''}
+                />
+              </button>
+            </div>
+
+            {vapidConfigured === false && (
+              <div className="rounded-[12px] border border-[#5a4623] bg-[#1e170c] p-3 text-[11px] text-[#e3c688] leading-[1.8] flex items-start gap-2">
+                <AlertTriangle size={15} className="shrink-0 mt-0.5" />
+                <span>
+                  مفاتيح VAPID غير مضبوطة على الخادم بعد. أضف{' '}
+                  <code dir="ltr">VAPID_PUBLIC_KEY</code> و{' '}
+                  <code dir="ltr">VAPID_PRIVATE_KEY</code> في متغيرات البيئة
+                  لتفعيل الإرسال الفعلي للأجهزة.
+                </span>
+              </div>
+            )}
+
+            {pushError && (
+              <div className="rounded-[12px] border border-[#5a2f33] bg-[#201214] p-3 text-[11px] text-[#e8a3a3]">
+                {pushError}
+              </div>
+            )}
+          </div>
+
+          <form
+            onSubmit={handleSendInstantPush}
+            className="rounded-[18px] border border-[#202c26] bg-[#101613] p-4 space-y-3.5"
+          >
+            <h3 className="text-[14px] font-bold text-[#f1f2ec] flex items-center gap-2">
+              <Send size={16} className="text-[#55c69a]" />
+              <span>إرسال إشعار Web Push فوري لجميع المشتركين</span>
+            </h3>
+
+            <label className="block text-[11px] text-[#c9d1cb]">
+              <span className="block mb-1.5">عنوان الإشعار</span>
+              <input
+                required
+                maxLength={160}
+                value={pushTitle}
+                onChange={(e) => setPushTitle(e.target.value)}
+                placeholder="مثال: أذكار المساء — حصّن نفسك الآن"
+                className="w-full min-h-[44px] bg-[#080d0b] border border-[#26342c] rounded-[12px] px-3 text-[12px] text-[#f1f2ec] focus:outline-none focus:border-[#55c69a]"
+              />
+            </label>
+
+            <label className="block text-[11px] text-[#c9d1cb]">
+              <span className="block mb-1.5">نص الإشعار</span>
+              <textarea
+                required
+                rows={3}
+                maxLength={1000}
+                value={pushBody}
+                onChange={(e) => setPushBody(e.target.value)}
+                placeholder="اكتب رسالة الإشعار التي ستظهر على شاشة هاتف المشترك..."
+                className="w-full bg-[#080d0b] border border-[#26342c] rounded-[12px] p-3 text-[12px] leading-[1.8] text-[#f1f2ec] focus:outline-none focus:border-[#55c69a]"
+              />
+            </label>
+
+            <div className="space-y-2">
+              <label className="block text-[11px] text-[#c9d1cb]">
+                <span className="flex items-center gap-1.5 mb-1.5">
+                  <Link2 size={13} className="text-[#c9ad72]" />
+                  <span>الرابط الذي يفتح عند الضغط على الإشعار</span>
+                </span>
+                <input
+                  dir="ltr"
+                  value={pushUrl}
+                  onChange={(e) => setPushUrl(e.target.value)}
+                  placeholder="/?tab=library&category=أذكار"
+                  className="w-full min-h-[44px] bg-[#080d0b] border border-[#26342c] rounded-[12px] px-3 text-[12px] text-[#f1f2ec] focus:outline-none focus:border-[#55c69a]"
+                />
+              </label>
+
+              <div className="flex flex-wrap gap-1.5">
+                {QUICK_URL_OPTIONS.map((opt) => (
+                  <button
+                    key={opt.url}
+                    type="button"
+                    onClick={() => setPushUrl(opt.url)}
+                    className={`px-2.5 py-1 rounded-[8px] border text-[10px] transition-colors ${
+                      pushUrl === opt.url
+                        ? 'border-[#3a7558] bg-[#163125] text-[#9de3be]'
+                        : 'border-[#23312a] bg-[#0c120f] text-[#8d9b92]'
+                    }`}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <label className="flex items-center justify-between py-2.5 px-3 rounded-[12px] bg-[#0a0f0d] border border-[#1f2b24] cursor-pointer">
+              <span className="text-[11px] text-[#d5ded6]">
+                حفظ نسخة أيضاً في تبويب الإشعارات داخل التطبيق
+              </span>
+              <input
+                type="checkbox"
+                checked={alsoSaveInApp}
+                onChange={(e) => setAlsoSaveInApp(e.target.checked)}
+                className="w-4 h-4 accent-[#3ca77a]"
+              />
+            </label>
+
+            <button
+              type="submit"
+              disabled={sendingPush}
+              className="w-full min-h-[48px] rounded-[13px] bg-gradient-to-l from-[#247656] to-[#3ca77a] text-white text-[13px] font-bold flex items-center justify-center gap-2 shadow-[0_8px_22px_rgba(29,118,88,0.28)] disabled:opacity-60"
+            >
+              {sendingPush ? (
+                <LoaderCircle size={16} className="animate-spin" />
+              ) : (
+                <BellRing size={16} />
+              )}
+              <span>إرسال إشعار فوري الآن ({activeSubscribersCount} جهاز)</span>
+            </button>
+          </form>
+
+          {/* سجل الإشعارات المرسلة ونتائج الإرسال */}
+          <div className="rounded-[18px] border border-[#202c26] bg-[#101513] overflow-hidden">
+            <div className="px-4 py-3 border-b border-[#1c2621] flex items-center justify-between">
+              <h4 className="text-[13px] font-bold text-[#f1f2ec] flex items-center gap-1.5">
+                <History size={15} className="text-[#c9ad72]" />
+                <span>سجل الإرسال ونتائج التوصيل</span>
+              </h4>
+              <span className="text-[11px] text-[#8d9b92] tabular-nums">
+                {pushLogs.length} سجل
+              </span>
+            </div>
+
+            <div className="divide-y divide-[#1c2621]">
+              {pushLogs.map((log) => (
+                <div key={log.id} className="p-3.5 space-y-1.5">
+                  <div className="flex items-start justify-between gap-2">
+                    <b className="text-[12px] text-[#f1f2ec]">{log.title}</b>
+                    <span className="shrink-0 px-2 py-0.5 rounded-[7px] border border-[#293d33] bg-[#13221b] text-[#83d2a7] text-[10px]">
+                      {log.reminder_type}
+                    </span>
+                  </div>
+                  <p className="text-[11px] text-[#a5b5ab] leading-[1.7]">
+                    {log.body}
+                  </p>
+                  <div className="flex flex-wrap items-center gap-2 text-[10px] text-[#7f8e84] pt-1 tabular-nums">
+                    <span className="text-[#55c69a]">
+                      وصل: {log.sent_count} / {log.total_subscribers}
+                    </span>
+                    {log.failed_count > 0 && (
+                      <span className="text-[#e08989]">
+                        فشل: {log.failed_count}
+                      </span>
+                    )}
+                    <span dir="ltr" className="text-[#c9ad72]">
+                      {log.target_url}
+                    </span>
+                    <span>
+                      ·{' '}
+                      {new Date(log.created_at).toLocaleString('ar-EG', {
+                        month: 'short',
+                        day: 'numeric',
+                        hour: '2-digit',
+                        minute: '2-digit',
+                      })}
+                    </span>
+                  </div>
+                  {log.error_summary && (
+                    <p className="text-[10px] text-[#c9ad72]">
+                      {log.error_summary}
+                    </p>
+                  )}
+                </div>
+              ))}
+
+              {pushLogs.length === 0 && (
+                <div className="p-8 text-center text-[12px] text-[#839188]">
+                  لم يتم إرسال أي إشعارات Web Push حتى الآن.
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {adminTab === 'reminders' && (
+        <div className="space-y-4">
+          <div className="rounded-[18px] border border-[#263f33] bg-[#101915] p-4 space-y-3">
+            <div className="flex items-start gap-2.5">
+              <Sparkles size={18} className="text-[#c9ad72] shrink-0 mt-0.5" />
+              <div className="min-w-0">
+                <b className="block text-[13px] text-[#f1f2ec]">
+                  نظام التذكير اليومي التلقائي
+                </b>
+                <p className="text-[11px] text-[#9eb0a5] leading-[1.75] mt-1">
+                  تُرسل التذكيرات المفعّلة تلقائياً عبر مهمة الجدولة (Cron)
+                  للمشتركين حتى عندما يكون التطبيق مغلقاً. يمكنك تفعيل أو إيقاف
+                  كل نوع وتعديل رسالته ووقته في أي وقت.
+                </p>
+              </div>
+            </div>
+
+            <button
+              type="button"
+              disabled={runningCron}
+              onClick={() => void handleRunDueCronNow()}
+              className="w-full min-h-[42px] rounded-[12px] border border-[#325e49] bg-[#152a20] text-[#9be0bc] text-[12px] font-semibold flex items-center justify-center gap-2"
+            >
+              {runningCron ? (
+                <LoaderCircle size={15} className="animate-spin" />
+              ) : (
+                <Clock size={15} />
+              )}
+              <span>تشغيل فحص وإرسال التذكيرات المستحقة الآن</span>
+            </button>
+          </div>
+
+          <div className="space-y-3">
+            {reminders.map((rem) => {
+              const isSaving = savingReminderId === rem.id;
+              const isTesting = testingReminderId === rem.id;
+              return (
+                <div
+                  key={rem.id}
+                  className="rounded-[18px] border border-[#212f28] bg-[#101613] p-4 space-y-3"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <div>
+                      <span className="inline-block px-2.5 py-0.5 rounded-[8px] border border-[#2e5240] bg-[#14271e] text-[#83d2a7] text-[11px] font-semibold">
+                        {rem.reminder_type}
+                      </span>
+                      {rem.last_sent_date && (
+                        <small className="block text-[10px] text-[#7f8e84] mt-1 tabular-nums">
+                          آخر إرسال تلقائي: {rem.last_sent_date}
+                        </small>
+                      )}
+                    </div>
+
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={rem.is_enabled}
+                      onClick={() =>
+                        updateReminderField(rem.id, {
+                          is_enabled: !rem.is_enabled,
+                        })
+                      }
+                      className={`relative w-12 h-7 rounded-full transition-colors shrink-0 border ${
+                        rem.is_enabled
+                          ? 'bg-[#237555] border-[#3ca77a]'
+                          : 'bg-[#171f1b] border-[#293730]'
+                      }`}
+                    >
+                      <span
+                        className={`absolute top-0.5 w-5 h-5 rounded-full bg-white transition-transform ${
+                          rem.is_enabled ? 'right-1' : 'right-6 bg-[#8d9b92]'
+                        }`}
+                      />
+                    </button>
+                  </div>
+
+                  <label className="block text-[11px] text-[#c9d1cb]">
+                    <span className="block mb-1">عنوان التذكير</span>
+                    <input
+                      value={rem.title}
+                      onChange={(e) =>
+                        updateReminderField(rem.id, { title: e.target.value })
+                      }
+                      className="w-full min-h-[42px] bg-[#080d0b] border border-[#26342c] rounded-[11px] px-3 text-[12px] text-[#f1f2ec] focus:outline-none focus:border-[#55c69a]"
+                    />
+                  </label>
+
+                  <label className="block text-[11px] text-[#c9d1cb]">
+                    <span className="block mb-1">رسالة التذكير</span>
+                    <textarea
+                      rows={2}
+                      value={rem.message}
+                      onChange={(e) =>
+                        updateReminderField(rem.id, { message: e.target.value })
+                      }
+                      className="w-full bg-[#080d0b] border border-[#26342c] rounded-[11px] p-2.5 text-[12px] leading-[1.75] text-[#f1f2ec] focus:outline-none focus:border-[#55c69a]"
+                    />
+                  </label>
+
+                  <div className="grid grid-cols-2 gap-2.5">
+                    <label className="block text-[11px] text-[#c9d1cb]">
+                      <span className="block mb-1">وقت الإرسال</span>
+                      <input
+                        type="time"
+                        dir="ltr"
+                        value={rem.send_time}
+                        onChange={(e) =>
+                          updateReminderField(rem.id, {
+                            send_time: e.target.value,
+                          })
+                        }
+                        className="w-full min-h-[42px] bg-[#080d0b] border border-[#26342c] rounded-[11px] px-3 text-[12px] text-[#f1f2ec] focus:outline-none focus:border-[#55c69a]"
+                      />
+                    </label>
+
+                    <label className="block text-[11px] text-[#c9d1cb]">
+                      <span className="block mb-1">المنطقة الزمنية</span>
+                      <select
+                        value={rem.timezone}
+                        onChange={(e) =>
+                          updateReminderField(rem.id, {
+                            timezone: e.target.value,
+                          })
+                        }
+                        className="w-full min-h-[42px] bg-[#080d0b] border border-[#26342c] rounded-[11px] px-2.5 text-[11px] text-[#f1f2ec] focus:outline-none focus:border-[#55c69a]"
+                      >
+                        {TIMEZONE_OPTIONS.map((tz) => (
+                          <option
+                            key={tz.value}
+                            value={tz.value}
+                            className="bg-[#101613]"
+                          >
+                            {tz.label}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                  </div>
+
+                  <label className="block text-[11px] text-[#c9d1cb]">
+                    <span className="block mb-1">رابط الفتح عند الضغط</span>
+                    <input
+                      dir="ltr"
+                      value={rem.target_url}
+                      onChange={(e) =>
+                        updateReminderField(rem.id, {
+                          target_url: e.target.value,
+                        })
+                      }
+                      className="w-full min-h-[40px] bg-[#080d0b] border border-[#26342c] rounded-[11px] px-3 text-[11px] text-[#c9ad72] focus:outline-none focus:border-[#55c69a]"
+                    />
+                  </label>
+
+                  <div className="grid grid-cols-2 gap-2 pt-1">
+                    <button
+                      type="button"
+                      disabled={isSaving}
+                      onClick={() => void handleSaveReminder(rem)}
+                      className="min-h-[42px] rounded-[11px] bg-gradient-to-l from-[#247656] to-[#3ca77a] text-white text-[12px] font-bold flex items-center justify-center gap-1.5"
+                    >
+                      {isSaving ? (
+                        <LoaderCircle size={14} className="animate-spin" />
+                      ) : (
+                        <CheckCircle2 size={14} />
+                      )}
+                      <span>حفظ التعديل</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      disabled={isTesting}
+                      onClick={() => void handleTestReminder(rem)}
+                      className="min-h-[42px] rounded-[11px] border border-[#2e4c3d] bg-[#13221b] text-[#9be0bc] text-[12px] font-semibold flex items-center justify-center gap-1.5"
+                    >
+                      {isTesting ? (
+                        <LoaderCircle size={14} className="animate-spin" />
+                      ) : (
+                        <Send size={14} />
+                      )}
+                      <span>إرسال الآن</span>
+                    </button>
+                  </div>
+                </div>
+              );
+            })}
+
+            {reminders.length === 0 && !pushLoading && (
+              <div className="rounded-[18px] border border-[#202c26] bg-[#101513] p-6 text-center text-[12px] text-[#839188]">
+                لم يتم العثور على قوالب تذكيرات يومية بعد.
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {adminTab === 'notices' && (
         <div className="space-y-4">
           <form
             onSubmit={handleSubmitNotice}
@@ -480,7 +1247,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           >
             <h3 className="text-[14px] font-bold text-[#f1f2ec] flex items-center gap-2">
               <Send size={16} className="text-[#55c69a]" />
-              <span>إرسال إشعار جديد للأعضاء</span>
+              <span>إرسال إشعار داخل التطبيق للأعضاء</span>
             </h3>
 
             <label className="block text-[11px] text-[#c9d1cb]">
@@ -566,6 +1333,63 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         </div>
       )}
 
+      {adminTab === 'calendar' && (
+        <div className="rounded-[18px] border border-[#2d3b32] bg-[#101613] p-4 space-y-4">
+          <div className="flex items-start gap-3">
+            <span className="w-10 h-10 rounded-[12px] bg-[#241e12] border border-[#4e3f22] text-[#c9ad72] grid place-items-center shrink-0">
+              <CalendarDays size={18} />
+            </span>
+            <div>
+              <h3 className="text-[14px] font-bold text-[#f1f2ec]">
+                ضبط فرق التاريخ الهجري
+              </h3>
+              <p className="text-[11px] text-[#9eb0a5] leading-[1.7] mt-0.5">
+                اضبط فرق الأيام (-2 إلى +2 يوم) لمطابقة رؤية الهلال الرسمية في بلدك،
+                وسيتم التحديث تلقائياً لجميع الأعضاء في الصفحة الرئيسية.
+              </p>
+            </div>
+          </div>
+
+          {hijriPreviewText && (
+            <div className="rounded-[14px] border border-[#3a311e] bg-[#14120c] px-3.5 py-3 text-center space-y-1">
+              <span className="block text-[10px] text-[#b4a682]">
+                المعاينة الحالية للتاريخ الهجري:
+              </span>
+              <b className="block text-[14px] font-bold text-[#f0d89d]">
+                {hijriPreviewText}
+              </b>
+            </div>
+          )}
+
+          <div className="grid grid-cols-5 gap-1.5">
+            {[-2, -1, 0, 1, 2].map((val) => {
+              const active = hijriOffset === val;
+              const label =
+                val === 0 ? 'تلقائي' : val > 0 ? `+${val}` : String(val);
+              return (
+                <button
+                  key={val}
+                  type="button"
+                  disabled={savingHijriOffset}
+                  onClick={() => void handleSaveHijriOffset(val)}
+                  className={`min-h-[44px] rounded-[11px] border text-[12px] font-bold transition-colors ${
+                    active
+                      ? 'bg-gradient-to-l from-[#247656] to-[#3ca77a] border-[#55c69a] text-white'
+                      : 'bg-[#0b100e] border-[#23322a] text-[#c7d3cb] hover:border-[#c9ad72]/60'
+                  }`}
+                >
+                  {savingHijriOffset && active ? (
+                    <LoaderCircle size={14} className="animate-spin mx-auto" />
+                  ) : (
+                    label
+                  )}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      )}
+
       {confirmDelete && (
         <div
           role="dialog"
@@ -604,3 +1428,4 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     </div>
   );
 };
+

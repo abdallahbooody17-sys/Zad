@@ -3,6 +3,42 @@ import fs from 'node:fs';
 import path from 'node:path';
 import express, { type NextFunction, type Request, type Response } from 'express';
 import { createClient, type SupabaseClient } from '@supabase/supabase-js';
+import {
+  DEFAULT_DAILY_REMINDERS,
+  DEFAULT_PUSH_PREFERENCES,
+  dispatchWebPushNotifications,
+  getDateAndTimeInTimezone,
+  getVapidConfig,
+  isValidPushEndpoint,
+  normalizePreferences,
+  parseTimeToMinutes,
+  sanitizeTargetUrl,
+  type DailyReminderType,
+  type PushStore,
+  type StoredDailyReminder,
+  type StoredPushLog,
+  type StoredPushSubscription,
+} from './push.ts';
+import {
+  DEFAULT_QURAN_SETTINGS_RECORD,
+  getAyahTafsir,
+  getOrInitUserBucket,
+  getQuranMeta,
+  loadQuranUserDataFromSupabase,
+  makeBookmarkOrFavoriteId,
+  normalizeQuranSettings,
+  readQuranSegment,
+  searchQuranText,
+  type QuranUsersStore,
+  type TafsirEditionId,
+} from './quran.ts';
+import {
+  DEFAULT_APP_PUBLIC_SETTINGS,
+  EGYPT_AND_HARAMAIN_CITIES,
+  fetchPrayerTimesAndDates,
+  reverseGeocodeCityName,
+  type AppPublicSettings,
+} from './prayer.ts';
 
 export type ContentCategory =
   | 'أدعية'
@@ -157,6 +193,17 @@ let memoryContentStore: ContentStore = {
   posts: [...DEFAULT_POSTS],
   notices: [...DEFAULT_NOTICES],
 };
+let memoryPushStore: PushStore = {
+  subscriptions: [],
+  logs: [],
+  reminders: DEFAULT_DAILY_REMINDERS.map((r) => ({ ...r })),
+};
+let memoryQuranStore: QuranUsersStore = {
+  users: {},
+};
+let memoryAppSettings: AppPublicSettings = {
+  ...DEFAULT_APP_PUBLIC_SETTINGS,
+};
 
 function resolveStorePath(filename: string): string {
   const localDir = path.resolve(process.cwd(), 'data');
@@ -236,6 +283,120 @@ function getContentStore(): ContentStore {
 function saveContentStore(next: ContentStore): void {
   memoryContentStore = next;
   writeJsonStore('content-store.json', next);
+}
+
+function getPushStore(): PushStore {
+  const loaded = readJsonStore<PushStore>('push-store.json', memoryPushStore);
+  const reminders =
+    Array.isArray(loaded.reminders) && loaded.reminders.length > 0
+      ? loaded.reminders
+      : DEFAULT_DAILY_REMINDERS.map((r) => ({ ...r }));
+  const normalized: PushStore = {
+    subscriptions: Array.isArray(loaded.subscriptions) ? loaded.subscriptions : [],
+    logs: Array.isArray(loaded.logs) ? loaded.logs : [],
+    reminders,
+  };
+  memoryPushStore = normalized;
+  return normalized;
+}
+
+function savePushStore(next: PushStore): void {
+  memoryPushStore = next;
+  writeJsonStore('push-store.json', next);
+}
+
+function getQuranUsersStore(): QuranUsersStore {
+  const loaded = readJsonStore<QuranUsersStore>(
+    'quran-users-store.json',
+    memoryQuranStore
+  );
+  const normalized: QuranUsersStore = {
+    users: loaded && typeof loaded.users === 'object' && loaded.users ? loaded.users : {},
+  };
+  memoryQuranStore = normalized;
+  return normalized;
+}
+
+function saveQuranUsersStore(next: QuranUsersStore): void {
+  memoryQuranStore = next;
+  writeJsonStore('quran-users-store.json', next);
+}
+
+function getAppSettingsStore(): AppPublicSettings {
+  const loaded = readJsonStore<Partial<AppPublicSettings>>(
+    'app-settings.json',
+    memoryAppSettings
+  );
+  const rawOffset = Number(loaded?.hijriOffset ?? 0);
+  const normalized: AppPublicSettings = {
+    hijriOffset:
+      Number.isInteger(rawOffset) && rawOffset >= -2 && rawOffset <= 2
+        ? rawOffset
+        : 0,
+    calculationMethod: 5,
+  };
+  memoryAppSettings = normalized;
+  return normalized;
+}
+
+function saveAppSettingsStore(next: AppPublicSettings): void {
+  memoryAppSettings = next;
+  writeJsonStore('app-settings.json', next);
+}
+
+async function loadPersistedAppSettings(
+  sb: SupabaseClient | null
+): Promise<AppPublicSettings> {
+  if (sb) {
+    try {
+      const { data, error } = await sb
+        .from('app_settings')
+        .select('value')
+        .eq('key', 'calendar')
+        .maybeSingle();
+      if (!error && data?.value && typeof data.value === 'object') {
+        const val = data.value as Record<string, unknown>;
+        const offset = Number(val.hijriOffset ?? 0);
+        return {
+          hijriOffset:
+            Number.isInteger(offset) && offset >= -2 && offset <= 2 ? offset : 0,
+          calculationMethod: 5,
+        };
+      }
+    } catch {
+      // Fall back to file/memory store if app_settings table is not created yet
+    }
+  }
+  return getAppSettingsStore();
+}
+
+async function resolveQuranUserIdentifier(
+  req: Request,
+  sb: SupabaseClient | null
+): Promise<string | null> {
+  const header = req.headers.authorization || '';
+  if (header.startsWith('Bearer ')) {
+    const token = header.slice('Bearer '.length).trim();
+    if (token) {
+      const verified = verifySessionToken(token);
+      if (verified) {
+        return verified.role === 'admin'
+          ? 'passcode-admin'
+          : verified.sub || verified.email || 'member';
+      }
+      if (sb) {
+        try {
+          const { data, error } = await sb.auth.getUser(token);
+          if (!error && data.user) {
+            return data.user.id;
+          }
+        } catch {
+          // Ignore invalid Supabase token
+        }
+      }
+    }
+  }
+  return null;
 }
 
 function getEnvPasscode(): string {
@@ -331,15 +492,40 @@ function verifySessionToken(
   }
 }
 
-function requireAdmin(req: Request, res: Response, next: NextFunction): void {
+async function isAuthorizedAdminToken(token: string): Promise<boolean> {
+  const verified = verifySessionToken(token);
+  if (verified && verified.role === 'admin') {
+    return true;
+  }
+  const sb = getSupabaseAdminClient();
+  if (!sb) return false;
+  try {
+    const { data: userData, error } = await sb.auth.getUser(token);
+    if (error || !userData.user) return false;
+    const { data: profile } = await sb
+      .from('profiles')
+      .select('role')
+      .eq('id', userData.user.id)
+      .maybeSingle();
+    return profile?.role === 'admin';
+  } catch {
+    return false;
+  }
+}
+
+async function requireAdmin(
+  req: Request,
+  res: Response,
+  next: NextFunction
+): Promise<void> {
   const header = req.headers.authorization || '';
   if (!header.startsWith('Bearer ')) {
     res.status(401).json({ error: 'مطلوب تسجيل دخول الأدمن أولاً.' });
     return;
   }
   const token = header.slice('Bearer '.length).trim();
-  const verified = verifySessionToken(token);
-  if (!verified || verified.role !== 'admin') {
+  const ok = await isAuthorizedAdminToken(token);
+  if (!ok) {
     res.status(401).json({ error: 'انتهت صلاحية جلسة الأدمن أو الرمز غير صالح.' });
     return;
   }
@@ -1033,5 +1219,1311 @@ export function createApiRouter(): express.Router {
     }
   );
 
+  // ============================================================================
+  // Web Push Subscriptions & Preferences (Public / Device Endpoints)
+  // ============================================================================
+
+  router.get('/push/vapid-public-key', (_req: Request, res: Response) => {
+    const vapid = getVapidConfig();
+    res.json({
+      configured: vapid.configured,
+      publicKey: vapid.publicKey,
+    });
+  });
+
+  router.post('/push/subscribe', async (req: Request, res: Response) => {
+    const obj = (req.body || {}) as Record<string, unknown>;
+    const sub = obj.subscription as
+      | { endpoint?: unknown; keys?: { p256dh?: unknown; auth?: unknown } }
+      | undefined;
+
+    if (!sub || !isValidPushEndpoint(sub.endpoint)) {
+      res.status(400).json({ error: 'بيانات اشتراك الإشعارات غير صالحة.' });
+      return;
+    }
+
+    const p256dh =
+      typeof sub.keys?.p256dh === 'string' ? sub.keys.p256dh.trim() : '';
+    const auth = typeof sub.keys?.auth === 'string' ? sub.keys.auth.trim() : '';
+    if (!p256dh || !auth || p256dh.length > 500 || auth.length > 500) {
+      res.status(400).json({ error: 'مفاتيح التشفير الخاصة بالجهاز غير مكتملة.' });
+      return;
+    }
+
+    const preferences = normalizePreferences(obj.preferences);
+    const userIdentifier =
+      typeof obj.userIdentifier === 'string' && obj.userIdentifier.trim()
+        ? obj.userIdentifier.trim().slice(0, 120)
+        : null;
+    const deviceLabel =
+      typeof obj.deviceLabel === 'string' && obj.deviceLabel.trim()
+        ? obj.deviceLabel.trim().slice(0, 120)
+        : null;
+    const oldEndpoint = isValidPushEndpoint(obj.oldEndpoint)
+      ? obj.oldEndpoint
+      : null;
+    const userAgent = String(req.headers['user-agent'] || '').slice(0, 300) || null;
+
+    const sb = getSupabaseAdminClient();
+    if (sb) {
+      if (oldEndpoint && oldEndpoint !== sub.endpoint) {
+        await sb
+          .from('push_subscriptions')
+          .update({ is_active: false })
+          .eq('endpoint', oldEndpoint);
+      }
+
+      const { error } = await sb.from('push_subscriptions').upsert(
+        {
+          endpoint: sub.endpoint,
+          p256dh,
+          auth,
+          user_identifier: userIdentifier,
+          device_label: deviceLabel,
+          user_agent: userAgent,
+          is_active: true,
+          preferences,
+        },
+        { onConflict: 'endpoint' }
+      );
+
+      if (error) {
+        res.status(500).json({
+          error: `تعذر حفظ اشتراك الجهاز في Supabase: ${error.message}`,
+        });
+        return;
+      }
+
+      res.status(201).json({ ok: true, isActive: true, preferences });
+      return;
+    }
+
+    const store = getPushStore();
+    const now = new Date().toISOString();
+    let updatedSubs = store.subscriptions.map((item) =>
+      oldEndpoint && item.endpoint === oldEndpoint && item.endpoint !== sub.endpoint
+        ? { ...item, is_active: false, updated_at: now }
+        : item
+    );
+
+    const existingIdx = updatedSubs.findIndex((item) => item.endpoint === sub.endpoint);
+    if (existingIdx >= 0) {
+      updatedSubs[existingIdx] = {
+        ...updatedSubs[existingIdx],
+        p256dh,
+        auth,
+        user_identifier: userIdentifier ?? updatedSubs[existingIdx].user_identifier,
+        device_label: deviceLabel ?? updatedSubs[existingIdx].device_label,
+        user_agent: userAgent,
+        is_active: true,
+        preferences,
+        updated_at: now,
+      };
+    } else {
+      const created: StoredPushSubscription = {
+        id: crypto.randomUUID(),
+        endpoint: sub.endpoint,
+        p256dh,
+        auth,
+        user_identifier: userIdentifier,
+        device_label: deviceLabel,
+        user_agent: userAgent,
+        is_active: true,
+        preferences,
+        created_at: now,
+        updated_at: now,
+      };
+      updatedSubs = [created, ...updatedSubs];
+    }
+
+    savePushStore({ ...store, subscriptions: updatedSubs });
+    res.status(201).json({ ok: true, isActive: true, preferences });
+  });
+
+  router.post('/push/unsubscribe', async (req: Request, res: Response) => {
+    const obj = (req.body || {}) as Record<string, unknown>;
+    if (!isValidPushEndpoint(obj.endpoint)) {
+      res.status(400).json({ error: 'معرّف الاشتراك غير صالح.' });
+      return;
+    }
+
+    const sb = getSupabaseAdminClient();
+    if (sb) {
+      const { error } = await sb
+        .from('push_subscriptions')
+        .update({ is_active: false })
+        .eq('endpoint', obj.endpoint);
+      if (error) {
+        res.status(500).json({ error: error.message });
+        return;
+      }
+      res.json({ ok: true, isActive: false });
+      return;
+    }
+
+    const store = getPushStore();
+    savePushStore({
+      ...store,
+      subscriptions: store.subscriptions.map((s) =>
+        s.endpoint === obj.endpoint
+          ? { ...s, is_active: false, updated_at: new Date().toISOString() }
+          : s
+      ),
+    });
+    res.json({ ok: true, isActive: false });
+  });
+
+  router.post('/push/preferences', async (req: Request, res: Response) => {
+    const obj = (req.body || {}) as Record<string, unknown>;
+    if (!isValidPushEndpoint(obj.endpoint)) {
+      res.status(400).json({ error: 'يرجى تفعيل اشتراك الجهاز أولاً.' });
+      return;
+    }
+
+    const preferences = normalizePreferences(obj.preferences);
+    const hasIsActive = typeof obj.isActive === 'boolean';
+    const sb = getSupabaseAdminClient();
+
+    if (sb) {
+      const patch: Record<string, unknown> = { preferences };
+      if (hasIsActive) patch.is_active = obj.isActive;
+      const { error } = await sb
+        .from('push_subscriptions')
+        .update(patch)
+        .eq('endpoint', obj.endpoint);
+      if (error) {
+        res.status(500).json({ error: error.message });
+        return;
+      }
+      res.json({
+        ok: true,
+        isActive: hasIsActive ? Boolean(obj.isActive) : true,
+        preferences,
+      });
+      return;
+    }
+
+    const store = getPushStore();
+    savePushStore({
+      ...store,
+      subscriptions: store.subscriptions.map((s) =>
+        s.endpoint === obj.endpoint
+          ? {
+              ...s,
+              preferences,
+              is_active: hasIsActive ? Boolean(obj.isActive) : s.is_active,
+              updated_at: new Date().toISOString(),
+            }
+          : s
+      ),
+    });
+    res.json({
+      ok: true,
+      isActive: hasIsActive ? Boolean(obj.isActive) : true,
+      preferences,
+    });
+  });
+
+  router.post('/push/subscription-status', async (req: Request, res: Response) => {
+    const obj = (req.body || {}) as Record<string, unknown>;
+    if (!isValidPushEndpoint(obj.endpoint)) {
+      res.json({
+        subscribed: false,
+        isActive: false,
+        preferences: DEFAULT_PUSH_PREFERENCES,
+      });
+      return;
+    }
+
+    const sb = getSupabaseAdminClient();
+    if (sb) {
+      const { data } = await sb
+        .from('push_subscriptions')
+        .select('is_active, preferences')
+        .eq('endpoint', obj.endpoint)
+        .maybeSingle();
+
+      if (!data) {
+        res.json({
+          subscribed: false,
+          isActive: false,
+          preferences: DEFAULT_PUSH_PREFERENCES,
+        });
+        return;
+      }
+      res.json({
+        subscribed: true,
+        isActive: Boolean(data.is_active),
+        preferences: normalizePreferences(data.preferences),
+      });
+      return;
+    }
+
+    const store = getPushStore();
+    const found = store.subscriptions.find((s) => s.endpoint === obj.endpoint);
+    if (!found) {
+      res.json({
+        subscribed: false,
+        isActive: false,
+        preferences: DEFAULT_PUSH_PREFERENCES,
+      });
+      return;
+    }
+    res.json({
+      subscribed: true,
+      isActive: found.is_active,
+      preferences: normalizePreferences(found.preferences),
+    });
+  });
+
+  // ============================================================================
+  // Admin Web Push & Daily Reminders Management
+  // ============================================================================
+
+  async function ensureSupabaseReminders(sb: SupabaseClient): Promise<StoredDailyReminder[]> {
+    const { data: existing, error } = await sb
+      .from('daily_reminders')
+      .select('*')
+      .order('send_time', { ascending: true });
+    if (error) {
+      throw new Error(error.message);
+    }
+    if (existing && existing.length > 0) {
+      return existing as StoredDailyReminder[];
+    }
+    const seedRows = DEFAULT_DAILY_REMINDERS.map((r) => ({
+      reminder_key: r.reminder_key,
+      reminder_type: r.reminder_type,
+      title: r.title,
+      message: r.message,
+      target_url: r.target_url,
+      send_time: r.send_time,
+      timezone: r.timezone,
+      is_enabled: r.is_enabled,
+    }));
+    const { data: inserted } = await sb
+      .from('daily_reminders')
+      .upsert(seedRows, { onConflict: 'reminder_key' })
+      .select('*')
+      .order('send_time', { ascending: true });
+    return (inserted as StoredDailyReminder[]) || [];
+  }
+
+  router.get('/admin/push/overview', requireAdmin, async (_req: Request, res: Response) => {
+    const vapid = getVapidConfig();
+    const sb = getSupabaseAdminClient();
+
+    if (sb) {
+      try {
+        const [totalSubRes, activeSubRes, logsRes, reminders] = await Promise.all([
+          sb
+            .from('push_subscriptions')
+            .select('id', { count: 'exact', head: true }),
+          sb
+            .from('push_subscriptions')
+            .select('id', { count: 'exact', head: true })
+            .eq('is_active', true),
+          sb
+            .from('push_logs')
+            .select('*')
+            .order('created_at', { ascending: false })
+            .limit(40),
+          ensureSupabaseReminders(sb),
+        ]);
+
+        if (totalSubRes.error || activeSubRes.error || logsRes.error) {
+          throw new Error(
+            (totalSubRes.error || activeSubRes.error || logsRes.error)?.message
+          );
+        }
+
+        res.json({
+          vapidConfigured: vapid.configured,
+          subscribersCount: totalSubRes.count ?? 0,
+          activeSubscribersCount: activeSubRes.count ?? 0,
+          logs: (logsRes.data || []) as StoredPushLog[],
+          reminders,
+          source: 'supabase',
+        });
+        return;
+      } catch (err: unknown) {
+        const message =
+          err instanceof Error
+            ? err.message
+            : 'تعذر قراءة جداول الإشعارات من Supabase.';
+        res.status(500).json({ error: message });
+        return;
+      }
+    }
+
+    const store = getPushStore();
+    res.json({
+      vapidConfigured: vapid.configured,
+      subscribersCount: store.subscriptions.length,
+      activeSubscribersCount: store.subscriptions.filter((s) => s.is_active).length,
+      logs: store.logs.slice(0, 40),
+      reminders: store.reminders,
+      source: 'server-store',
+    });
+  });
+
+  router.post('/admin/push/send', requireAdmin, async (req: Request, res: Response) => {
+    const obj = (req.body || {}) as Record<string, unknown>;
+    const title = typeof obj.title === 'string' ? obj.title.trim() : '';
+    const body = typeof obj.body === 'string' ? obj.body.trim() : '';
+    const url = sanitizeTargetUrl(obj.url);
+    const alsoSaveInAppNotice = obj.alsoSaveInAppNotice !== false;
+
+    if (!title || title.length > 160 || !body || body.length > 1000) {
+      res.status(400).json({
+        error: 'يرجى كتابة عنوان الإشعار (حتى 160 حرفاً) ونص الإشعار (حتى 1000 حرف).',
+      });
+      return;
+    }
+
+    const sb = getSupabaseAdminClient();
+    try {
+      const result = await dispatchWebPushNotifications({
+        sb,
+        getLocalStore: getPushStore,
+        saveLocalStore: savePushStore,
+        title,
+        body,
+        url,
+        reminderKey: 'instant',
+        reminderTypeLabel: 'إشعار فوري',
+        alsoSaveInAppNotice,
+        onSaveLocalNotice: (nTitle, nBody) => {
+          const contentStore = getContentStore();
+          saveContentStore({
+            ...contentStore,
+            notices: [
+              {
+                id: crypto.randomUUID(),
+                title: nTitle,
+                body: nBody,
+                created_at: new Date().toISOString(),
+              },
+              ...contentStore.notices,
+            ],
+          });
+        },
+      });
+      res.status(201).json(result);
+    } catch (err: unknown) {
+      const message =
+        err instanceof Error ? err.message : 'تعذر إرسال الإشعارات الفورية.';
+      res.status(400).json({ error: message });
+    }
+  });
+
+  router.put('/admin/reminders/:id', requireAdmin, async (req: Request, res: Response) => {
+    const id = String(req.params.id || '').trim();
+    if (!id || id.length > 100) {
+      res.status(400).json({ error: 'معرف التذكير غير صالح.' });
+      return;
+    }
+
+    const obj = (req.body || {}) as Record<string, unknown>;
+    const title = typeof obj.title === 'string' ? obj.title.trim() : '';
+    const message = typeof obj.message === 'string' ? obj.message.trim() : '';
+    const sendTimeRaw =
+      typeof obj.send_time === 'string' ? obj.send_time.trim() : '06:00';
+    const timezone =
+      typeof obj.timezone === 'string' && obj.timezone.trim()
+        ? obj.timezone.trim().slice(0, 80)
+        : 'Africa/Cairo';
+    const isEnabled =
+      typeof obj.is_enabled === 'boolean' ? obj.is_enabled : true;
+    const targetUrl = sanitizeTargetUrl(obj.target_url);
+
+    if (!title || title.length > 160 || !message || message.length > 1000) {
+      res.status(400).json({
+        error: 'يرجى إدخال عنوان ورسالة التذكير اليومي بشكل صحيح.',
+      });
+      return;
+    }
+
+    if (!/^\d{2}:\d{2}$/.test(sendTimeRaw)) {
+      res.status(400).json({ error: 'صيغة وقت الإرسال يجب أن تكون HH:MM.' });
+      return;
+    }
+
+    const sb = getSupabaseAdminClient();
+    if (sb) {
+      const { data, error } = await sb
+        .from('daily_reminders')
+        .update({
+          title,
+          message,
+          send_time: sendTimeRaw,
+          timezone,
+          is_enabled: isEnabled,
+          target_url: targetUrl,
+        })
+        .eq('id', id)
+        .select('*')
+        .single();
+
+      if (error) {
+        res.status(500).json({ error: error.message });
+        return;
+      }
+      res.json({ reminder: data });
+      return;
+    }
+
+    const store = getPushStore();
+    const idx = store.reminders.findIndex((r) => r.id === id);
+    if (idx === -1) {
+      res.status(404).json({ error: 'التذكير غير موجود.' });
+      return;
+    }
+    store.reminders[idx] = {
+      ...store.reminders[idx],
+      title,
+      message,
+      send_time: sendTimeRaw,
+      timezone,
+      is_enabled: isEnabled,
+      target_url: targetUrl,
+      updated_at: new Date().toISOString(),
+    };
+    savePushStore(store);
+    res.json({ reminder: store.reminders[idx] });
+  });
+
+  router.post(
+    '/admin/reminders/:id/test',
+    requireAdmin,
+    async (req: Request, res: Response) => {
+      const id = String(req.params.id || '').trim();
+      if (!id || id.length > 100) {
+        res.status(400).json({ error: 'معرف التذكير غير صالح.' });
+        return;
+      }
+
+      const sb = getSupabaseAdminClient();
+      let reminder: StoredDailyReminder | null = null;
+
+      if (sb) {
+        const { data, error } = await sb
+          .from('daily_reminders')
+          .select('*')
+          .eq('id', id)
+          .maybeSingle();
+        if (error) {
+          res.status(500).json({ error: error.message });
+          return;
+        }
+        reminder = (data as StoredDailyReminder | null) ?? null;
+      } else {
+        const store = getPushStore();
+        reminder = store.reminders.find((r) => r.id === id) ?? null;
+      }
+
+      if (!reminder) {
+        res.status(404).json({ error: 'التذكير غير موجود.' });
+        return;
+      }
+
+      try {
+        const result = await dispatchWebPushNotifications({
+          sb,
+          getLocalStore: getPushStore,
+          saveLocalStore: savePushStore,
+          title: reminder.title,
+          body: reminder.message,
+          url: sanitizeTargetUrl(reminder.target_url),
+          reminderKey: reminder.reminder_key as DailyReminderType,
+          reminderTypeLabel: reminder.reminder_type,
+        });
+        res.json(result);
+      } catch (err: unknown) {
+        const msg =
+          err instanceof Error ? err.message : 'تعذر إرسال التذكير التجريبي.';
+        res.status(400).json({ error: msg });
+      }
+    }
+  );
+
+  // ============================================================================
+  // Scheduled Cron Endpoint for Automated Daily Reminders
+  // ============================================================================
+
+  async function handleCronDailyReminders(req: Request, res: Response): Promise<void> {
+    const cronSecret = (process.env.CRON_SECRET || '').trim();
+    const authHeader = req.headers.authorization || '';
+    const bearerToken = authHeader.startsWith('Bearer ')
+      ? authHeader.slice('Bearer '.length).trim()
+      : '';
+
+    const isAdminCaller = bearerToken
+      ? await isAuthorizedAdminToken(bearerToken)
+      : false;
+    const isCronSecretValid = Boolean(
+      cronSecret && bearerToken && timingSafeTextMatch(bearerToken, cronSecret)
+    );
+    const isVercelCronHeader = Boolean(req.headers['x-vercel-cron']);
+
+    if (cronSecret) {
+      if (!isCronSecretValid && !isAdminCaller) {
+        res.status(401).json({ error: 'غير مصرح بتشغيل مهمة التذكير.' });
+        return;
+      }
+    } else if (!isVercelCronHeader && !isAdminCaller) {
+      res.status(401).json({
+        error: 'يرجى ضبط CRON_SECRET في متغيرات البيئة أو التسجيل كأدمن.',
+      });
+      return;
+    }
+
+    const vapid = getVapidConfig();
+    if (!vapid.configured) {
+      res.status(400).json({
+        error: 'مفاتيح VAPID غير مضبوطة على الخادم بعد.',
+      });
+      return;
+    }
+
+    const forceAllEnabled = req.query.force === '1';
+    const sb = getSupabaseAdminClient();
+    let reminders: StoredDailyReminder[] = [];
+
+    if (sb) {
+      try {
+        reminders = await ensureSupabaseReminders(sb);
+      } catch (err: unknown) {
+        res.status(500).json({
+          error: err instanceof Error ? err.message : 'تعذر قراءة التذكيرات.',
+        });
+        return;
+      }
+    } else {
+      reminders = getPushStore().reminders;
+    }
+
+    const dispatched: Array<{
+      key: string;
+      type: string;
+      sentCount: number;
+      failedCount: number;
+    }> = [];
+    const skipped: Array<{ key: string; reason: string }> = [];
+
+    for (const reminder of reminders) {
+      if (!reminder.is_enabled) {
+        skipped.push({ key: reminder.reminder_key, reason: 'disabled' });
+        continue;
+      }
+
+      const { dateStr, minutesSinceMidnight } = getDateAndTimeInTimezone(
+        reminder.timezone || 'Africa/Cairo'
+      );
+      if (reminder.last_sent_date === dateStr) {
+        skipped.push({ key: reminder.reminder_key, reason: 'already_sent_today' });
+        continue;
+      }
+
+      const targetMinutes = parseTimeToMinutes(reminder.send_time);
+      if (!forceAllEnabled && minutesSinceMidnight < targetMinutes) {
+        skipped.push({ key: reminder.reminder_key, reason: 'not_due_yet' });
+        continue;
+      }
+
+      try {
+        const result = await dispatchWebPushNotifications({
+          sb,
+          getLocalStore: getPushStore,
+          saveLocalStore: savePushStore,
+          title: reminder.title,
+          body: reminder.message,
+          url: sanitizeTargetUrl(reminder.target_url),
+          reminderKey: reminder.reminder_key,
+          reminderTypeLabel: reminder.reminder_type,
+        });
+
+        if (sb) {
+          await sb
+            .from('daily_reminders')
+            .update({ last_sent_date: dateStr })
+            .eq('id', reminder.id);
+        } else {
+          const store = getPushStore();
+          savePushStore({
+            ...store,
+            reminders: store.reminders.map((r) =>
+              r.id === reminder.id
+                ? { ...r, last_sent_date: dateStr, updated_at: new Date().toISOString() }
+                : r
+            ),
+          });
+        }
+
+        dispatched.push({
+          key: reminder.reminder_key,
+          type: reminder.reminder_type,
+          sentCount: result.sentCount,
+          failedCount: result.failedCount,
+        });
+      } catch (err: unknown) {
+        skipped.push({
+          key: reminder.reminder_key,
+          reason: err instanceof Error ? err.message : 'dispatch_error',
+        });
+      }
+    }
+
+    res.json({
+      ok: true,
+      checkedAt: new Date().toISOString(),
+      dispatched,
+      skipped,
+    });
+  }
+
+  router.get('/cron/daily-reminders', handleCronDailyReminders);
+  router.post('/cron/daily-reminders', handleCronDailyReminders);
+
+  // ============================================================================
+  // Holy Quran Routes (Authentic Uthmani Text, Tafsir, Search & User Persistence)
+  // ============================================================================
+
+  router.get('/quran/meta', async (_req: Request, res: Response) => {
+    try {
+      const meta = await getQuranMeta();
+      res.json(meta);
+    } catch (err: unknown) {
+      res.status(502).json({
+        error:
+          err instanceof Error
+            ? `تعذر تحميل فهرس القرآن الكريم: ${err.message}`
+            : 'تعذر تحميل فهرس القرآن الكريم حالياً.',
+      });
+    }
+  });
+
+  router.get('/quran/read', async (req: Request, res: Response) => {
+    const rawMode = String(req.query.mode || 'surah');
+    const value = Number(req.query.value || 1);
+    const withTranslation =
+      req.query.withTranslation === '1' || req.query.withTranslation === 'true';
+
+    const mode =
+      rawMode === 'surah' ||
+      rawMode === 'page' ||
+      rawMode === 'juz' ||
+      rawMode === 'hizbQuarter'
+        ? rawMode
+        : null;
+
+    if (!mode || !Number.isInteger(value)) {
+      res.status(400).json({ error: 'معاملات قراءة المصحف غير صالحة.' });
+      return;
+    }
+
+    const maxByMode: Record<typeof mode, number> = {
+      surah: 114,
+      page: 604,
+      juz: 30,
+      hizbQuarter: 240,
+    };
+
+    if (value < 1 || value > maxByMode[mode]) {
+      res.status(400).json({ error: 'رقم السورة أو الصفحة أو الجزء خارج النطاق الصحيح.' });
+      return;
+    }
+
+    try {
+      const payload = await readQuranSegment({ mode, value, withTranslation });
+      res.json(payload);
+    } catch (err: unknown) {
+      res.status(502).json({
+        error:
+          err instanceof Error
+            ? `تعذر تحميل النص القرآني: ${err.message}`
+            : 'تعذر تحميل النص القرآني حالياً.',
+      });
+    }
+  });
+
+  router.get('/quran/tafsir', async (req: Request, res: Response) => {
+    const surah = Number(req.query.surah || 0);
+    const ayah = Number(req.query.ayah || 0);
+    const rawEdition = String(req.query.edition || 'muyassar');
+    const withTranslation =
+      req.query.withTranslation === '1' || req.query.withTranslation === 'true';
+
+    if (
+      !Number.isInteger(surah) ||
+      surah < 1 ||
+      surah > 114 ||
+      !Number.isInteger(ayah) ||
+      ayah < 1
+    ) {
+      res.status(400).json({ error: 'رقم السورة أو الآية غير صالح.' });
+      return;
+    }
+
+    const edition: TafsirEditionId =
+      rawEdition === 'muyassar' ||
+      rawEdition === 'saadi' ||
+      rawEdition === 'ibn-kathir' ||
+      rawEdition === 'tabari' ||
+      rawEdition === 'qurtubi'
+        ? rawEdition
+        : 'muyassar';
+
+    try {
+      const result = await getAyahTafsir({
+        surah,
+        ayah,
+        edition,
+        withTranslation,
+      });
+      res.json(result);
+    } catch (err: unknown) {
+      res.status(502).json({
+        error:
+          err instanceof Error
+            ? `تعذر تحميل التفسير: ${err.message}`
+            : 'تعذر تحميل التفسير حالياً.',
+      });
+    }
+  });
+
+  router.get('/quran/search', async (req: Request, res: Response) => {
+    const q = typeof req.query.q === 'string' ? req.query.q.trim() : '';
+    if (q.length < 2) {
+      res.json({ count: 0, matches: [] });
+      return;
+    }
+    try {
+      const result = await searchQuranText(q);
+      res.json(result);
+    } catch (err: unknown) {
+      res.status(502).json({
+        error:
+          err instanceof Error
+            ? `تعذر البحث في القرآن الكريم: ${err.message}`
+            : 'تعذر البحث في القرآن الكريم حالياً.',
+      });
+    }
+  });
+
+  router.get('/quran/user-data', async (req: Request, res: Response) => {
+    const sb = getSupabaseAdminClient();
+    const userIdentifier = await resolveQuranUserIdentifier(req, sb);
+    if (!userIdentifier) {
+      res.status(401).json({ error: 'يرجى تسجيل الدخول للوصول إلى محفوظات القرآن.' });
+      return;
+    }
+
+    if (sb) {
+      try {
+        const sbData = await loadQuranUserDataFromSupabase(sb, userIdentifier);
+        if (sbData) {
+          res.json({ ...sbData, source: 'supabase' });
+          return;
+        }
+      } catch {
+        // Fall back to server store if Supabase Quran tables aren't migrated yet
+      }
+    }
+
+    const store = getQuranUsersStore();
+    const bucket = getOrInitUserBucket(store, userIdentifier);
+    res.json({ ...bucket, source: 'server-store' });
+  });
+
+  router.put('/quran/progress', async (req: Request, res: Response) => {
+    const sb = getSupabaseAdminClient();
+    const userIdentifier = await resolveQuranUserIdentifier(req, sb);
+    if (!userIdentifier) {
+      res.status(401).json({ error: 'يرجى تسجيل الدخول لحفظ موضع القراءة.' });
+      return;
+    }
+
+    const body = (req.body || {}) as Record<string, unknown>;
+    const surahNumber = Number(body.surah_number);
+    const ayahNumber = Number(body.ayah_number);
+    const pageNumber = Number(body.page_number || 1);
+    const juzNumber = Number(body.juz_number || 1);
+    const hizbQuarter = Number(body.hizb_quarter || 1);
+    const surahName =
+      typeof body.surah_name === 'string' ? body.surah_name.trim().slice(0, 100) : '';
+    const preview =
+      typeof body.ayah_text_preview === 'string'
+        ? body.ayah_text_preview.trim().slice(0, 140)
+        : null;
+
+    if (
+      !Number.isInteger(surahNumber) ||
+      surahNumber < 1 ||
+      surahNumber > 114 ||
+      !Number.isInteger(ayahNumber) ||
+      ayahNumber < 1 ||
+      !surahName
+    ) {
+      res.status(400).json({ error: 'بيانات موضع القراءة غير مكتملة.' });
+      return;
+    }
+
+    const record = {
+      surah_number: surahNumber,
+      surah_name: surahName,
+      ayah_number: ayahNumber,
+      page_number: Math.max(1, Math.min(604, Math.round(pageNumber) || 1)),
+      juz_number: Math.max(1, Math.min(30, Math.round(juzNumber) || 1)),
+      hizb_quarter: Math.max(1, Math.min(240, Math.round(hizbQuarter) || 1)),
+      ayah_text_preview: preview,
+      updated_at: new Date().toISOString(),
+    };
+
+    if (sb) {
+      try {
+        const { error } = await sb.from('quran_reading_progress').upsert(
+          {
+            user_identifier: userIdentifier,
+            ...record,
+          },
+          { onConflict: 'user_identifier' }
+        );
+        if (!error) {
+          res.json({ ok: true, progress: record, source: 'supabase' });
+          return;
+        }
+      } catch {
+        // Fall back to server store
+      }
+    }
+
+    const store = getQuranUsersStore();
+    const bucket = getOrInitUserBucket(store, userIdentifier);
+    store.users[userIdentifier] = { ...bucket, progress: record };
+    saveQuranUsersStore(store);
+    res.json({ ok: true, progress: record, source: 'server-store' });
+  });
+
+  router.post('/quran/bookmarks', async (req: Request, res: Response) => {
+    const sb = getSupabaseAdminClient();
+    const userIdentifier = await resolveQuranUserIdentifier(req, sb);
+    if (!userIdentifier) {
+      res.status(401).json({ error: 'يرجى تسجيل الدخول لإضافة علامة مرجعية.' });
+      return;
+    }
+
+    const body = (req.body || {}) as Record<string, unknown>;
+    const surahNumber = Number(body.surah_number);
+    const ayahNumber = Number(body.ayah_number);
+    const pageNumber = Number(body.page_number || 1);
+    const juzNumber = Number(body.juz_number || 1);
+    const surahName =
+      typeof body.surah_name === 'string' ? body.surah_name.trim().slice(0, 100) : '';
+    const ayahText =
+      typeof body.ayah_text === 'string' ? body.ayah_text.trim().slice(0, 2000) : '';
+    const note =
+      typeof body.note === 'string' && body.note.trim()
+        ? body.note.trim().slice(0, 400)
+        : null;
+
+    if (
+      !Number.isInteger(surahNumber) ||
+      surahNumber < 1 ||
+      surahNumber > 114 ||
+      !Number.isInteger(ayahNumber) ||
+      ayahNumber < 1 ||
+      !surahName ||
+      !ayahText
+    ) {
+      res.status(400).json({ error: 'بيانات العلامة المرجعية غير مكتملة.' });
+      return;
+    }
+
+    const record = {
+      id: makeBookmarkOrFavoriteId(),
+      surah_number: surahNumber,
+      surah_name: surahName,
+      ayah_number: ayahNumber,
+      page_number: Math.max(1, Math.min(604, Math.round(pageNumber) || 1)),
+      juz_number: Math.max(1, Math.min(30, Math.round(juzNumber) || 1)),
+      ayah_text: ayahText,
+      note,
+      created_at: new Date().toISOString(),
+    };
+
+    if (sb) {
+      try {
+        const { data, error } = await sb
+          .from('quran_bookmarks')
+          .upsert(
+            {
+              user_identifier: userIdentifier,
+              surah_number: record.surah_number,
+              surah_name: record.surah_name,
+              ayah_number: record.ayah_number,
+              page_number: record.page_number,
+              juz_number: record.juz_number,
+              ayah_text: record.ayah_text,
+              note: record.note,
+            },
+            { onConflict: 'user_identifier,surah_number,ayah_number' }
+          )
+          .select('*')
+          .single();
+        if (!error && data) {
+          res.json({ ok: true, bookmark: data, source: 'supabase' });
+          return;
+        }
+      } catch {
+        // Fall back to server store
+      }
+    }
+
+    const store = getQuranUsersStore();
+    const bucket = getOrInitUserBucket(store, userIdentifier);
+    const filtered = bucket.bookmarks.filter(
+      (b) => !(b.surah_number === surahNumber && b.ayah_number === ayahNumber)
+    );
+    store.users[userIdentifier] = {
+      ...bucket,
+      bookmarks: [record, ...filtered],
+    };
+    saveQuranUsersStore(store);
+    res.json({ ok: true, bookmark: record, source: 'server-store' });
+  });
+
+  router.delete(
+    '/quran/bookmarks/:surah/:ayah',
+    async (req: Request, res: Response) => {
+      const sb = getSupabaseAdminClient();
+      const userIdentifier = await resolveQuranUserIdentifier(req, sb);
+      if (!userIdentifier) {
+        res.status(401).json({ error: 'يرجى تسجيل الدخول.' });
+        return;
+      }
+
+      const surah = Number(req.params.surah);
+      const ayah = Number(req.params.ayah);
+      if (!Number.isInteger(surah) || !Number.isInteger(ayah)) {
+        res.status(400).json({ error: 'معرف الآية غير صالح.' });
+        return;
+      }
+
+      if (sb) {
+        try {
+          const { error } = await sb
+            .from('quran_bookmarks')
+            .delete()
+            .eq('user_identifier', userIdentifier)
+            .eq('surah_number', surah)
+            .eq('ayah_number', ayah);
+          if (!error) {
+            res.json({ ok: true, source: 'supabase' });
+            return;
+          }
+        } catch {
+          // Fall back to server store
+        }
+      }
+
+      const store = getQuranUsersStore();
+      const bucket = getOrInitUserBucket(store, userIdentifier);
+      store.users[userIdentifier] = {
+        ...bucket,
+        bookmarks: bucket.bookmarks.filter(
+          (b) => !(b.surah_number === surah && b.ayah_number === ayah)
+        ),
+      };
+      saveQuranUsersStore(store);
+      res.json({ ok: true, source: 'server-store' });
+    }
+  );
+
+  router.post('/quran/favorites', async (req: Request, res: Response) => {
+    const sb = getSupabaseAdminClient();
+    const userIdentifier = await resolveQuranUserIdentifier(req, sb);
+    if (!userIdentifier) {
+      res.status(401).json({ error: 'يرجى تسجيل الدخول لإضافة الآية للمفضلة.' });
+      return;
+    }
+
+    const body = (req.body || {}) as Record<string, unknown>;
+    const surahNumber = Number(body.surah_number);
+    const ayahNumber = Number(body.ayah_number);
+    const pageNumber = Number(body.page_number || 1);
+    const juzNumber = Number(body.juz_number || 1);
+    const surahName =
+      typeof body.surah_name === 'string' ? body.surah_name.trim().slice(0, 100) : '';
+    const ayahText =
+      typeof body.ayah_text === 'string' ? body.ayah_text.trim().slice(0, 2000) : '';
+
+    if (
+      !Number.isInteger(surahNumber) ||
+      surahNumber < 1 ||
+      surahNumber > 114 ||
+      !Number.isInteger(ayahNumber) ||
+      ayahNumber < 1 ||
+      !surahName ||
+      !ayahText
+    ) {
+      res.status(400).json({ error: 'بيانات الآية غير مكتملة.' });
+      return;
+    }
+
+    const record = {
+      id: makeBookmarkOrFavoriteId(),
+      surah_number: surahNumber,
+      surah_name: surahName,
+      ayah_number: ayahNumber,
+      page_number: Math.max(1, Math.min(604, Math.round(pageNumber) || 1)),
+      juz_number: Math.max(1, Math.min(30, Math.round(juzNumber) || 1)),
+      ayah_text: ayahText,
+      created_at: new Date().toISOString(),
+    };
+
+    if (sb) {
+      try {
+        const { data, error } = await sb
+          .from('quran_favorites')
+          .upsert(
+            {
+              user_identifier: userIdentifier,
+              surah_number: record.surah_number,
+              surah_name: record.surah_name,
+              ayah_number: record.ayah_number,
+              page_number: record.page_number,
+              juz_number: record.juz_number,
+              ayah_text: record.ayah_text,
+            },
+            { onConflict: 'user_identifier,surah_number,ayah_number' }
+          )
+          .select('*')
+          .single();
+        if (!error && data) {
+          res.json({ ok: true, favorite: data, source: 'supabase' });
+          return;
+        }
+      } catch {
+        // Fall back to server store
+      }
+    }
+
+    const store = getQuranUsersStore();
+    const bucket = getOrInitUserBucket(store, userIdentifier);
+    const filtered = bucket.favorites.filter(
+      (f) => !(f.surah_number === surahNumber && f.ayah_number === ayahNumber)
+    );
+    store.users[userIdentifier] = {
+      ...bucket,
+      favorites: [record, ...filtered],
+    };
+    saveQuranUsersStore(store);
+    res.json({ ok: true, favorite: record, source: 'server-store' });
+  });
+
+  router.delete(
+    '/quran/favorites/:surah/:ayah',
+    async (req: Request, res: Response) => {
+      const sb = getSupabaseAdminClient();
+      const userIdentifier = await resolveQuranUserIdentifier(req, sb);
+      if (!userIdentifier) {
+        res.status(401).json({ error: 'يرجى تسجيل الدخول.' });
+        return;
+      }
+
+      const surah = Number(req.params.surah);
+      const ayah = Number(req.params.ayah);
+      if (!Number.isInteger(surah) || !Number.isInteger(ayah)) {
+        res.status(400).json({ error: 'معرف الآية غير صالح.' });
+        return;
+      }
+
+      if (sb) {
+        try {
+          const { error } = await sb
+            .from('quran_favorites')
+            .delete()
+            .eq('user_identifier', userIdentifier)
+            .eq('surah_number', surah)
+            .eq('ayah_number', ayah);
+          if (!error) {
+            res.json({ ok: true, source: 'supabase' });
+            return;
+          }
+        } catch {
+          // Fall back to server store
+        }
+      }
+
+      const store = getQuranUsersStore();
+      const bucket = getOrInitUserBucket(store, userIdentifier);
+      store.users[userIdentifier] = {
+        ...bucket,
+        favorites: bucket.favorites.filter(
+          (f) => !(f.surah_number === surah && f.ayah_number === ayah)
+        ),
+      };
+      saveQuranUsersStore(store);
+      res.json({ ok: true, source: 'server-store' });
+    }
+  );
+
+  router.put('/quran/settings', async (req: Request, res: Response) => {
+    const sb = getSupabaseAdminClient();
+    const userIdentifier = await resolveQuranUserIdentifier(req, sb);
+    if (!userIdentifier) {
+      res.status(401).json({ error: 'يرجى تسجيل الدخول لحفظ إعدادات القراءة.' });
+      return;
+    }
+
+    const store = getQuranUsersStore();
+    const bucket = getOrInitUserBucket(store, userIdentifier);
+    const merged = normalizeQuranSettings({
+      ...(bucket.settings || DEFAULT_QURAN_SETTINGS_RECORD),
+      ...(req.body && typeof req.body === 'object' ? req.body : {}),
+    });
+
+    if (sb) {
+      try {
+        const { error } = await sb.from('quran_user_settings').upsert(
+          {
+            user_identifier: userIdentifier,
+            ...merged,
+          },
+          { onConflict: 'user_identifier' }
+        );
+        if (!error) {
+          res.json({ ok: true, settings: merged, source: 'supabase' });
+          return;
+        }
+      } catch {
+        // Fall back to server store
+      }
+    }
+
+    store.users[userIdentifier] = {
+      ...bucket,
+      settings: merged,
+    };
+    saveQuranUsersStore(store);
+    res.json({ ok: true, settings: merged, source: 'server-store' });
+  });
+
+  // ============================================================================
+  // Prayer Times, Hijri/Gregorian Dates & Admin Calendar Offset Routes
+  // ============================================================================
+
+  router.get('/prayer-times/cities', (_req: Request, res: Response) => {
+    res.json({ cities: EGYPT_AND_HARAMAIN_CITIES });
+  });
+
+  router.get('/app-settings/public', async (_req: Request, res: Response) => {
+    const sb = getSupabaseAdminClient();
+    const settings = await loadPersistedAppSettings(sb);
+    res.json(settings);
+  });
+
+  router.put(
+    '/admin/app-settings',
+    requireAdmin,
+    async (req: Request, res: Response) => {
+      const body = (req.body || {}) as Record<string, unknown>;
+      const rawOffset = Number(body.hijriOffset);
+      if (!Number.isInteger(rawOffset) || rawOffset < -2 || rawOffset > 2) {
+        res.status(400).json({
+          error: 'فرق التاريخ الهجري يجب أن يكون بين -2 و +2 يوم.',
+        });
+        return;
+      }
+
+      const next: AppPublicSettings = {
+        hijriOffset: rawOffset,
+        calculationMethod: 5,
+      };
+
+      const sb = getSupabaseAdminClient();
+      if (sb) {
+        try {
+          const { error } = await sb.from('app_settings').upsert(
+            {
+              key: 'calendar',
+              value: next,
+            },
+            { onConflict: 'key' }
+          );
+          if (!error) {
+            saveAppSettingsStore(next);
+            res.json({ ok: true, settings: next, source: 'supabase' });
+            return;
+          }
+        } catch {
+          // Fall back to server store if app_settings table isn't migrated yet
+        }
+      }
+
+      saveAppSettingsStore(next);
+      res.json({ ok: true, settings: next, source: 'server-store' });
+    }
+  );
+
+  router.get('/prayer-times', async (req: Request, res: Response) => {
+    const cityKey =
+      typeof req.query.cityKey === 'string' ? req.query.cityKey.trim() : '';
+    const customCityName =
+      typeof req.query.cityName === 'string' ? req.query.cityName.trim() : '';
+    const rawLat = req.query.lat !== undefined ? Number(req.query.lat) : null;
+    const rawLon = req.query.lon !== undefined ? Number(req.query.lon) : null;
+
+    let lat = 30.0444;
+    let lon = 31.2357;
+    let cityName = 'القاهرة، مصر';
+
+    if (cityKey) {
+      const matched = EGYPT_AND_HARAMAIN_CITIES.find((c) => c.key === cityKey);
+      if (matched) {
+        lat = matched.lat;
+        lon = matched.lon;
+        cityName = `${matched.name}، ${matched.country}`;
+      }
+    } else if (
+      rawLat !== null &&
+      rawLon !== null &&
+      Number.isFinite(rawLat) &&
+      Number.isFinite(rawLon) &&
+      rawLat >= -90 &&
+      rawLat <= 90 &&
+      rawLon >= -180 &&
+      rawLon <= 180
+    ) {
+      lat = rawLat;
+      lon = rawLon;
+      cityName =
+        customCityName || (await reverseGeocodeCityName(lat, lon));
+    }
+
+    const sb = getSupabaseAdminClient();
+    const appSettings = await loadPersistedAppSettings(sb);
+
+    try {
+      const payload = await fetchPrayerTimesAndDates({
+        lat,
+        lon,
+        cityName,
+        hijriOffset: appSettings.hijriOffset,
+        method: appSettings.calculationMethod,
+      });
+      res.json(payload);
+    } catch (err: unknown) {
+      res.status(502).json({
+        error:
+          err instanceof Error
+            ? `تعذر جلب مواقيت الصلاة الحقيقية: ${err.message}`
+            : 'تعذر جلب مواقيت الصلاة حالياً.',
+      });
+    }
+  });
+
   return router;
 }
+

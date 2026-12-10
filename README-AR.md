@@ -34,5 +34,15 @@ npm run dev
    - `VITE_SUPABASE_ANON_KEY`
    - `SUPABASE_SERVICE_ROLE_KEY`
    - `ADMIN_PASSCODE`
-4. اضغط **Deploy** (ملف `vercel.json` و`api/index.ts` مهيئان تلقائياً للعمل مع الواجهة والخادم).
-5. بعد النشر، أضف رابط Vercel في **Supabase > Authentication > URL Configuration**.
+   - `VAPID_PUBLIC_KEY` و `VITE_VAPID_PUBLIC_KEY` (نفس المفتاح العام)
+   - `VAPID_PRIVATE_KEY` (سري على الخادم فقط)
+   - `VAPID_SUBJECT` (مثل `mailto:admin@yourdomain.com`)
+   - `CRON_SECRET` (نص عشوائي لحماية مسار `/api/cron/daily-reminders`)
+4. لتوليد مفاتيح VAPID مرة واحدة من جهازك:
+   ```bash
+   npx web-push generate-vapid-keys
+   ```
+5. اضغط **Deploy** (ملف `vercel.json` و`api/index.ts` مهيئان تلقائياً للعمل مع الواجهة والخادم وCron التذكيرات اليومية).
+6. ملاحظة مهمة حول جدول Cron في `vercel.json`: الجدولة الحالية `0 5 * * *` (مرة يومياً) متوافقة مع خطة Vercel المجانية (Hobby). إذا كنت على خطة **Vercel Pro** وتريد تشغيل التذكيرات بدقة كل 15 دقيقة حسب الوقت المحدد لكل تذكير، غيّر `schedule` في `vercel.json` إلى `*/15 * * * *`.
+7. بعد النشر، أضف رابط Vercel في **Supabase > Authentication > URL Configuration**.
+
