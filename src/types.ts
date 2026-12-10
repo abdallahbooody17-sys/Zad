@@ -37,6 +37,20 @@ export type Notice = {
   isSample?: boolean;
 };
 
+export const CONTENT_CATEGORIES: ContentCategory[] = [
+  'أدعية',
+  'أذكار',
+  'آيات قرآنية',
+  'أحاديث',
+  'قصص الأنبياء',
+  'خواطر إيمانية',
+];
+
+export const CATEGORIES: Array<'الكل' | ContentCategory> = [
+  'الكل',
+  ...CONTENT_CATEGORIES,
+];
+
 export type AppTab =
   | 'الرئيسية'
   | 'المكتبة'

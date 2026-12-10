@@ -21,18 +21,14 @@ import { AdminDashboard } from './components/AdminDashboard';
 import { AuthScreen } from './components/AuthScreen';
 import { PostCard } from './components/PostCard';
 import { PostReaderModal } from './components/PostReaderModal';
+import { isSupabaseConfigured, supabase } from './lib/supabase';
 import {
   CATEGORIES,
-  INITIAL_NOTICES,
-  INITIAL_POSTS,
-} from './data/initialContent';
-import { isSupabaseConfigured, supabase } from './lib/supabase';
-import type {
-  AppTab,
-  ContentCategory,
-  Notice,
-  Post,
-  Profile,
+  type AppTab,
+  type ContentCategory,
+  type Notice,
+  type Post,
+  type Profile,
 } from './types';
 
 const TASBIH_PHRASES = [
@@ -54,7 +50,7 @@ export default function App() {
   const [memberToken, setMemberToken] = useState<string | null>(null);
   const [isDemoMember, setIsDemoMember] = useState(false);
 
-  const [posts, setPosts] = useState<Post[]>(INITIAL_POSTS);
+  const [posts, setPosts] = useState<Post[]>([]);
   const [hasDatabasePosts, setHasDatabasePosts] = useState(false);
   const [notices, setNotices] = useState<Notice[]>([]);
 
@@ -143,13 +139,8 @@ export default function App() {
               notices?: Notice[];
             };
             const list = payload.posts ?? [];
-            if (list.length > 0) {
-              setPosts(list);
-              setHasDatabasePosts(true);
-            } else {
-              setPosts(INITIAL_POSTS);
-              setHasDatabasePosts(false);
-            }
+            setPosts(list);
+            setHasDatabasePosts(list.length > 0);
             setNotices(payload.notices ?? []);
             return;
           }
@@ -175,7 +166,7 @@ export default function App() {
           setPosts(postsData as Post[]);
           setHasDatabasePosts(true);
         } else {
-          setPosts(INITIAL_POSTS);
+          setPosts([]);
           setHasDatabasePosts(false);
         }
 
@@ -194,20 +185,16 @@ export default function App() {
             notices?: Notice[];
           };
           const list = payload.posts ?? [];
-          setPosts(list.length > 0 ? list : INITIAL_POSTS);
+          setPosts(list);
           setHasDatabasePosts(list.length > 0);
-          setNotices(
-            payload.notices && payload.notices.length > 0
-              ? payload.notices
-              : INITIAL_NOTICES
-          );
+          setNotices(payload.notices ?? []);
           return;
         }
       } catch {
-        // Fallback to starter content
+        // Keep empty list on network error
       }
-      setPosts(INITIAL_POSTS);
-      setNotices(INITIAL_NOTICES);
+      setPosts([]);
+      setNotices([]);
     },
     [adminToken, showToast]
   );
@@ -625,19 +612,27 @@ export default function App() {
     }
 
     if (!supabase) return;
-    const rows = INITIAL_POSTS.map(({ title, body, category: cat, reference }) => ({
-      title,
-      body,
-      category: cat,
-      reference: reference ?? null,
-      is_published: true,
-    }));
-    const { error } = await supabase.from('posts').insert(rows);
-    if (error) {
-      showToast('تعذر استيراد المحتوى المبدئي: ' + error.message);
-    } else {
-      await loadContent();
-      showToast('تم حفظ المحتوى المبدئي في قاعدة البيانات.');
+    try {
+      const contentRes = await fetch('/api/content');
+      const data = (await contentRes.json()) as { posts?: Post[] };
+      const starter = data.posts ?? [];
+      if (starter.length === 0) return;
+      const rows = starter.map(({ title, body, category: cat, reference }) => ({
+        title,
+        body,
+        category: cat,
+        reference: reference ?? null,
+        is_published: true,
+      }));
+      const { error } = await supabase.from('posts').insert(rows);
+      if (error) {
+        showToast('تعذر استيراد المحتوى المبدئي: ' + error.message);
+      } else {
+        await loadContent();
+        showToast('تم حفظ المحتوى المبدئي في قاعدة البيانات.');
+      }
+    } catch {
+      showToast('تعذر استيراد المحتوى المبدئي.');
     }
   }
 

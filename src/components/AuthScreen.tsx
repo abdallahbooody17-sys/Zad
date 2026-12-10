@@ -12,7 +12,6 @@ import {
   Sparkles,
   UserRound,
 } from 'lucide-react';
-import { isSupabaseConfigured, supabase } from '../lib/supabase';
 import type { Profile, UserRole } from '../types';
 
 interface AuthScreenProps {
@@ -30,20 +29,8 @@ interface AdminStatus {
   mode: 'env' | 'claimed' | 'unclaimed';
 }
 
-function normalizePhone(raw: string): string {
-  const converted = raw
-    .replace(/[٠-٩]/g, (d) => String(d.charCodeAt(0) - 0x0660))
-    .replace(/[۰-۹]/g, (d) => String(d.charCodeAt(0) - 0x06f0));
-  return converted.replace(/[\s\-().]/g, '').trim();
-}
-
-function isValidPhone(phone: string): boolean {
-  return /^\+?\d{8,15}$/.test(phone);
-}
-
-function phoneToInternalEmail(phone: string): string {
-  const digits = phone.replace(/\D/g, '');
-  return `p${digits}@phone.zadalmuslim.app`;
+function isValidEgyptianPhone(phone: string): boolean {
+  return /^(010|011|012|015)\d{8}$/.test(phone);
 }
 
 export const AuthScreen: React.FC<AuthScreenProps> = ({
@@ -53,6 +40,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
 }) => {
   const [authMode, setAuthMode] = useState<'login' | 'signup'>('login');
   const [authType, setAuthType] = useState<UserRole>('member');
+  const [fullName, setFullName] = useState('');
   const [phone, setPhone] = useState('');
   const [password, setPassword] = useState('');
   const [adminPasscode, setAdminPasscode] = useState('');
@@ -61,9 +49,6 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
   const [adminStatus, setAdminStatus] = useState<AdminStatus | null>(null);
   const [loadingStatus, setLoadingStatus] = useState(false);
   const [busy, setBusy] = useState(false);
-  const [quickAction, setQuickAction] = useState<'register' | 'login' | null>(
-    null
-  );
   const [statusMessage, setStatusMessage] = useState<{
     text: string;
     tone: 'info' | 'error' | 'success';
@@ -89,130 +74,35 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
     };
   }, [authType]);
 
-  async function registerLocalMember(normalizedPhone: string, rawPassword: string) {
-    const res = await fetch('/api/member/register', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        phone: normalizedPhone,
-        password: rawPassword,
-      }),
-    });
-    const payload = (await res.json().catch(() => ({}))) as {
-      token?: string;
-      user?: Profile;
-      error?: string;
-      code?: string;
-    };
-
-    if (!res.ok || !payload.token || !payload.user) {
-      if (payload.code === 'PHONE_EXISTS') {
-        setQuickAction('login');
-        setStatusMessage({
-          text: 'رقم الهاتف مسجل بالفعل. يمكنك تسجيل الدخول مباشرة بكلمة المرور.',
-          tone: 'info',
-        });
-      } else {
-        setStatusMessage({
-          text: payload.error || 'تعذر إنشاء الحساب.',
-          tone: 'error',
-        });
-      }
-      return;
-    }
-
-    setQuickAction(null);
-    onMemberAuthenticated(
-      {
-        id: payload.user.id,
-        email: payload.user.email,
-        phone: payload.user.phone ?? normalizedPhone,
-      },
-      payload.user,
-      payload.token
-    );
-  }
-
-  async function loginLocalMember(normalizedPhone: string, rawPassword: string) {
-    const res = await fetch('/api/member/login', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ phone: normalizedPhone, password: rawPassword }),
-    });
-
-    const payload = (await res.json().catch(() => ({}))) as {
-      token?: string;
-      user?: Profile;
-      error?: string;
-      code?: string;
-    };
-
-    if (!res.ok || !payload.token || !payload.user) {
-      if (payload.code === 'USER_NOT_FOUND') {
-        setQuickAction('register');
-        setStatusMessage({
-          text: 'رقم الهاتف غير مسجل بعد. اضغط بالأسفل لإنشاء الحساب والدخول فوراً.',
-          tone: 'info',
-        });
-      } else {
-        setStatusMessage({
-          text: payload.error || 'تعذر تسجيل الدخول.',
-          tone: 'error',
-        });
-      }
-      return;
-    }
-
-    setQuickAction(null);
-    onMemberAuthenticated(
-      {
-        id: payload.user.id,
-        email: payload.user.email,
-        phone: payload.user.phone ?? normalizedPhone,
-      },
-      payload.user,
-      payload.token
-    );
-  }
-
-  async function handleQuickAction() {
-    const normalizedPhone = normalizePhone(phone);
-    if (!isValidPhone(normalizedPhone)) {
+  function handlePhoneChange(raw: string) {
+    // Allow strictly English ASCII digits, max 11 digits
+    const clean = raw.replace(/[^0-9]/g, '').slice(0, 11);
+    setPhone(clean);
+    if (/[٠-٩۰-۹]/.test(raw)) {
       setStatusMessage({
-        text: 'يرجى إدخال رقم هاتف صحيح (من 8 إلى 15 رقماً).',
-        tone: 'error',
+        text: 'يرجى كتابة رقم الهاتف بالأرقام الإنجليزية (0-9) فقط.',
+        tone: 'info',
       });
-      return;
-    }
-    if (password.length < 6) {
-      setStatusMessage({
-        text: 'يجب أن تتكون كلمة المرور من 6 أحرف على الأقل.',
-        tone: 'error',
-      });
-      return;
-    }
-
-    setBusy(true);
-    setStatusMessage(null);
-    try {
-      if (quickAction === 'register') {
-        await registerLocalMember(normalizedPhone, password);
-      } else if (quickAction === 'login') {
-        await loginLocalMember(normalizedPhone, password);
-      }
-    } finally {
-      setBusy(false);
+    } else if (statusMessage) {
+      setStatusMessage(null);
     }
   }
 
   async function handleMemberSubmit(e: React.FormEvent) {
     e.preventDefault();
-    setQuickAction(null);
+    const cleanPhone = phone.trim();
 
-    const normalizedPhone = normalizePhone(phone);
-    if (!isValidPhone(normalizedPhone)) {
+    if (authMode === 'signup' && fullName.trim().length < 2) {
       setStatusMessage({
-        text: 'يرجى إدخال رقم هاتف صحيح (من 8 إلى 15 رقماً).',
+        text: 'يرجى كتابة اسمك (حرفين على الأقل).',
+        tone: 'error',
+      });
+      return;
+    }
+
+    if (!isValidEgyptianPhone(cleanPhone)) {
+      setStatusMessage({
+        text: 'أدخل رقم هاتف من 11 رقماً بالإنجليزية يبدأ بـ 010 أو 011 أو 012 أو 015.',
         tone: 'error',
       });
       return;
@@ -238,168 +128,70 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
     setStatusMessage(null);
 
     try {
-      if (!isSupabaseConfigured || !supabase) {
-        if (authMode === 'signup') {
-          await registerLocalMember(normalizedPhone, password);
-        } else {
-          await loginLocalMember(normalizedPhone, password);
-        }
-        return;
-      }
+      const endpoint =
+        authMode === 'signup' ? '/api/member/register' : '/api/member/login';
 
-      const isEndpointError = (msg?: string) => {
-        if (!msg) return false;
-        const lower = msg.toLowerCase();
-        return (
-          lower.includes('invalid path') ||
-          lower.includes('failed to fetch') ||
-          lower.includes('networkerror') ||
-          lower.includes('unexpected token') ||
-          lower.includes('invalid api key')
-        );
+      const body =
+        authMode === 'signup'
+          ? {
+              fullName: fullName.trim(),
+              phone: cleanPhone,
+              password,
+            }
+          : {
+              phone: cleanPhone,
+              password,
+            };
+
+      const res = await fetch(endpoint, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      });
+
+      const payload = (await res.json().catch(() => ({}))) as {
+        token?: string;
+        user?: Profile;
+        error?: string;
+        code?: string;
       };
 
-      const internalEmail = phoneToInternalEmail(normalizedPhone);
-
-      if (authMode === 'signup') {
-        const { data, error } = await supabase.auth.signUp({
-          email: internalEmail,
-          password,
-          options: {
-            data: {
-              phone: normalizedPhone,
-            },
-          },
-        });
-
-        if (error) {
-          if (isEndpointError(error.message)) {
-            await registerLocalMember(normalizedPhone, password);
-            return;
-          }
-          if (error.message.toLowerCase().includes('already registered')) {
-            setQuickAction('login');
-            setStatusMessage({
-              text: 'رقم الهاتف مسجل بالفعل. يمكنك تسجيل الدخول مباشرة.',
-              tone: 'info',
-            });
-            setAuthMode('login');
-          } else {
-            setStatusMessage({ text: error.message, tone: 'error' });
-          }
-          return;
-        }
-
-        if (data.session && data.user) {
-          const { data: profileData } = await supabase
-            .from('profiles')
-            .select('id, email, phone, full_name, role')
-            .eq('id', data.user.id)
-            .maybeSingle();
-
-          onMemberAuthenticated(
-            {
-              id: data.user.id,
-              email: data.user.email ?? internalEmail,
-              phone: normalizedPhone,
-            },
-            (profileData as Profile | null) ?? {
-              id: data.user.id,
-              email: data.user.email ?? internalEmail,
-              phone: normalizedPhone,
-              full_name: null,
-              role: 'member',
-            },
-            null
-          );
-          return;
-        }
-
-        const instantRes = await fetch('/api/member/supabase-signup', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            phone: normalizedPhone,
-            password,
-          }),
-        });
-
-        if (instantRes.ok) {
-          const { data: loginData } = await supabase.auth.signInWithPassword({
-            email: internalEmail,
-            password,
-          });
-          if (loginData.user) {
-            onMemberAuthenticated(
-              {
-                id: loginData.user.id,
-                email: loginData.user.email ?? internalEmail,
-                phone: normalizedPhone,
-              },
-              {
-                id: loginData.user.id,
-                email: loginData.user.email ?? internalEmail,
-                phone: normalizedPhone,
-                full_name: null,
-                role: 'member',
-              },
-              null
-            );
-            return;
-          }
-        }
-
-        // Fallback to server-backed member registration if Supabase requires email confirmation and service key is absent
-        await registerLocalMember(normalizedPhone, password);
-        return;
-      } else {
-        const { data, error } = await supabase.auth.signInWithPassword({
-          email: internalEmail,
-          password,
-        });
-
-        if (error || !data.user) {
-          if (isEndpointError(error?.message)) {
-            await loginLocalMember(normalizedPhone, password);
-            return;
-          }
+      if (!res.ok || !payload.token || !payload.user) {
+        if (payload.code === 'USER_NOT_FOUND') {
+          setAuthMode('signup');
           setStatusMessage({
-            text: 'رقم الهاتف أو كلمة المرور غير صحيحة. إذا لم تنشئ حساباً بعد، اختر «أنشئ حساباً».',
+            text: 'هذا الرقم غير مسجل بعد. اكتب اسمك واضغط «إنشاء الحساب والدخول» لتدخل فوراً.',
+            tone: 'info',
+          });
+        } else if (payload.code === 'PHONE_EXISTS') {
+          setAuthMode('login');
+          setStatusMessage({
+            text: 'رقم الهاتف مسجل بالفعل. اضغط «تسجيل الدخول» بكلمة المرور.',
+            tone: 'info',
+          });
+        } else {
+          setStatusMessage({
+            text: payload.error || 'تعذر إتمام العملية، حاول مرة أخرى.',
             tone: 'error',
           });
-          return;
         }
-
-        const { data: profileData } = await supabase
-          .from('profiles')
-          .select('id, email, phone, full_name, role')
-          .eq('id', data.user.id)
-          .maybeSingle();
-
-        onMemberAuthenticated(
-          {
-            id: data.user.id,
-            email: data.user.email ?? internalEmail,
-            phone:
-              (profileData as Profile | null)?.phone || normalizedPhone,
-          },
-          (profileData as Profile | null) ?? null,
-          null
-        );
+        return;
       }
+
+      onMemberAuthenticated(
+        {
+          id: payload.user.id,
+          email: payload.user.email,
+          phone: payload.user.phone ?? cleanPhone,
+        },
+        payload.user,
+        payload.token
+      );
     } catch {
-      try {
-        if (authMode === 'signup') {
-          await registerLocalMember(normalizedPhone, password);
-        } else {
-          await loginLocalMember(normalizedPhone, password);
-        }
-      } catch {
-        setStatusMessage({
-          text: 'تعذر الاتصال بالخادم، يرجى المحاولة مرة أخرى.',
-          tone: 'error',
-        });
-      }
+      setStatusMessage({
+        text: 'تعذر الاتصال بالخادم، يرجى المحاولة مرة أخرى.',
+        tone: 'error',
+      });
     } finally {
       setBusy(false);
     }
@@ -493,7 +285,9 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
               ? isFirstRunSetup
                 ? 'عيّن رمز المرور الخاص بالإدارة للمرة الأولى لحماية لوحة التحكم.'
                 : 'أدخل رمز المرور المخصص لإدارة المحتوى والإشعارات.'
-              : 'سجّل برقم هاتفك وكلمة المرور للدخول مباشرة.'}
+              : authMode === 'login'
+              ? 'سجّل الدخول برقم الهاتف (11 رقماً) وكلمة المرور.'
+              : 'أدخل اسمك ورقم هاتفك وكلمة المرور للدخول فوراً بدون كود تفعيل.'}
           </p>
 
           <div
@@ -508,7 +302,6 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
               onClick={() => {
                 setAuthType('member');
                 setStatusMessage(null);
-                setQuickAction(null);
               }}
               className={`min-h-[44px] rounded-[10px] flex items-center justify-center gap-1.5 text-[12px] font-medium transition-colors whitespace-nowrap ${
                 authType === 'member'
@@ -527,7 +320,6 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
               onClick={() => {
                 setAuthType('admin');
                 setStatusMessage(null);
-                setQuickAction(null);
               }}
               className={`min-h-[44px] rounded-[10px] flex items-center justify-center gap-1.5 text-[12px] font-medium transition-colors whitespace-nowrap ${
                 authType === 'admin'
@@ -608,8 +400,22 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
           ) : (
             <>
               <form onSubmit={handleMemberSubmit} className="space-y-3.5">
+                {authMode === 'signup' && (
+                  <label className="block text-[11px] text-[#c9d1cb]">
+                    <span className="block mb-1.5">الاسم</span>
+                    <input
+                      type="text"
+                      required
+                      value={fullName}
+                      onChange={(e) => setFullName(e.target.value)}
+                      placeholder="اكتب اسمك الكريم"
+                      className="w-full min-h-[46px] bg-[#080d0b] border border-[#26342c] rounded-[12px] px-3.5 text-[13px] text-[#f1f2ec] placeholder:text-[#5c6b62] focus:outline-none focus:border-[#55c69a]"
+                    />
+                  </label>
+                )}
+
                 <label className="block text-[11px] text-[#c9d1cb]">
-                  <span className="block mb-1.5">رقم الهاتف</span>
+                  <span className="block mb-1.5">رقم الهاتف (11 رقماً بالإنجليزية)</span>
                   <div className="relative">
                     <span className="absolute right-3.5 top-1/2 -translate-y-1/2 text-[#55c69a]">
                       <Phone size={15} />
@@ -617,17 +423,21 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                     <input
                       type="tel"
                       dir="ltr"
-                      inputMode="tel"
+                      inputMode="numeric"
+                      maxLength={11}
                       autoComplete="tel"
                       value={phone}
-                      onChange={(e) => {
-                        setPhone(e.target.value);
-                        setQuickAction(null);
-                      }}
+                      onChange={(e) => handlePhoneChange(e.target.value)}
                       placeholder="01012345678"
-                      className="w-full min-h-[46px] bg-[#080d0b] border border-[#26342c] rounded-[12px] pl-3.5 pr-10 text-[13px] text-[#f1f2ec] placeholder:text-[#5c6b62] focus:outline-none focus:border-[#55c69a]"
+                      className="w-full min-h-[46px] bg-[#080d0b] border border-[#26342c] rounded-[12px] pl-12 pr-10 text-[13px] tracking-wider text-[#f1f2ec] placeholder:text-[#5c6b62] focus:outline-none focus:border-[#55c69a]"
                     />
+                    <span className="absolute left-3 top-1/2 -translate-y-1/2 text-[10px] text-[#75857c] tabular-nums">
+                      {phone.length}/11
+                    </span>
                   </div>
+                  <small className="block text-[10px] text-[#7b8b82] mt-1">
+                    يبدأ بـ 010 أو 011 أو 012 أو 015
+                  </small>
                 </label>
 
                 <label className="block text-[11px] text-[#c9d1cb]">
@@ -664,27 +474,13 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                 >
                   {busy && <LoaderCircle size={17} className="animate-spin" />}
                   <span>
-                    {authMode === 'login' ? 'تسجيل الدخول' : 'إنشاء الحساب'}
+                    {authMode === 'login'
+                      ? 'تسجيل الدخول'
+                      : 'إنشاء الحساب والدخول'}
                   </span>
                   <ChevronLeft size={18} />
                 </button>
               </form>
-
-              {quickAction && (
-                <button
-                  type="button"
-                  disabled={busy}
-                  onClick={handleQuickAction}
-                  className="w-full min-h-[46px] mt-3 rounded-[12px] border border-[#32664b] bg-[#163125] text-[#a5e1bd] text-[12px] font-bold flex items-center justify-center gap-2"
-                >
-                  <span>
-                    {quickAction === 'register'
-                      ? 'إنشاء حساب جديد بهذا الرقم والدخول فوراً'
-                      : 'تسجيل الدخول بهذا الرقم فوراً'}
-                  </span>
-                  <ChevronLeft size={16} />
-                </button>
-              )}
 
               <p className="text-center text-[12px] text-[#93a098] mt-4">
                 {authMode === 'login' ? 'ليس لديك حساب؟' : 'لديك حساب بالفعل؟'}{' '}
@@ -693,7 +489,6 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                   onClick={() => {
                     setAuthMode(authMode === 'login' ? 'signup' : 'login');
                     setStatusMessage(null);
-                    setQuickAction(null);
                   }}
                   className="text-[#55c69a] font-bold hover:underline px-1 py-1"
                 >
@@ -701,18 +496,16 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                 </button>
               </p>
 
-              {!isSupabaseConfigured && (
-                <div className="mt-4 pt-3.5 border-t border-[#1e2a23]">
-                  <button
-                    type="button"
-                    onClick={onDemoMemberLogin}
-                    className="w-full min-h-[44px] rounded-[11px] border border-[#2a3b32] bg-[#131b18] text-[#9eb0a5] text-[11px] font-medium flex items-center justify-center gap-1.5 hover:text-[#f1f2ec]"
-                  >
-                    <UserRound size={14} />
-                    <span>تصفح كزائر بدون حساب</span>
-                  </button>
-                </div>
-              )}
+              <div className="mt-4 pt-3.5 border-t border-[#1e2a23]">
+                <button
+                  type="button"
+                  onClick={onDemoMemberLogin}
+                  className="w-full min-h-[44px] rounded-[11px] border border-[#2a3b32] bg-[#131b18] text-[#9eb0a5] text-[11px] font-medium flex items-center justify-center gap-1.5 hover:text-[#f1f2ec]"
+                >
+                  <UserRound size={14} />
+                  <span>تصفح كزائر بدون حساب</span>
+                </button>
+              </div>
             </>
           )}
 

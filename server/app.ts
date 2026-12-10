@@ -60,19 +60,15 @@ export interface StoredMember {
 
 function normalizePhone(raw: unknown): string {
   if (typeof raw !== 'string') return '';
-  const converted = raw
-    .replace(/[٠-٩]/g, (d) => String(d.charCodeAt(0) - 0x0660))
-    .replace(/[۰-۹]/g, (d) => String(d.charCodeAt(0) - 0x06f0));
-  return converted.replace(/[\s\-().]/g, '').trim();
+  return raw.replace(/\s+/g, '').trim();
 }
 
 function isValidPhone(phone: string): boolean {
-  return /^\+?\d{8,15}$/.test(phone);
+  return /^(010|011|012|015)\d{8}$/.test(phone);
 }
 
 function phoneToInternalEmail(phone: string): string {
-  const digits = phone.replace(/\D/g, '');
-  return `p${digits}@phone.zadalmuslim.app`;
+  return `p${phone}@phone.zadalmuslim.app`;
 }
 
 interface MembersStore {
@@ -561,7 +557,7 @@ export function createApiRouter(): express.Router {
     res.json({ valid: true });
   });
 
-  // Member registration by phone + password (always role = 'member', scrypt password hashing)
+  // Member registration by name + 11-digit phone + password (always role = 'member')
   router.post('/member/register', (req: Request, res: Response) => {
     const obj = (req.body || {}) as Record<string, unknown>;
     const phone = normalizePhone(obj.phone);
@@ -569,10 +565,15 @@ export function createApiRouter(): express.Router {
     const fullName =
       typeof obj.fullName === 'string' ? obj.fullName.trim().slice(0, 100) : '';
 
+    if (fullName.length < 2) {
+      res.status(400).json({ error: 'يرجى إدخال اسمك (حرفين على الأقل).' });
+      return;
+    }
     if (!isValidPhone(phone)) {
-      res
-        .status(400)
-        .json({ error: 'يرجى إدخال رقم هاتف صحيح (من 8 إلى 15 رقماً).' });
+      res.status(400).json({
+        error:
+          'يرجى إدخال رقم هاتف مكون من 11 رقماً بالإنجليزية يبدأ بـ 010 أو 011 أو 012 أو 015.',
+      });
       return;
     }
     if (password.length < 6 || password.length > 128) {
@@ -614,22 +615,23 @@ export function createApiRouter(): express.Router {
         id: created.id,
         phone: created.phone,
         email: created.phone,
-        full_name: created.full_name || null,
+        full_name: created.full_name,
         role: 'member',
       },
     });
   });
 
-  // Member login by phone + password
+  // Member login by 11-digit phone + password
   router.post('/member/login', (req: Request, res: Response) => {
     const obj = (req.body || {}) as Record<string, unknown>;
     const phone = normalizePhone(obj.phone);
     const password = typeof obj.password === 'string' ? obj.password : '';
 
     if (!isValidPhone(phone)) {
-      res
-        .status(400)
-        .json({ error: 'يرجى إدخال رقم هاتف صحيح (من 8 إلى 15 رقماً).' });
+      res.status(400).json({
+        error:
+          'يرجى إدخال رقم هاتف مكون من 11 رقماً بالإنجليزية يبدأ بـ 010 أو 011 أو 012 أو 015.',
+      });
       return;
     }
     if (!password) {
@@ -641,7 +643,7 @@ export function createApiRouter(): express.Router {
     const member = store.members.find((m) => m.phone === phone);
     if (!member) {
       res.status(404).json({
-        error: 'رقم الهاتف غير مسجل بعد.',
+        error: 'رقم الهاتف غير مسجل بعد. اختر «أنشئ حساباً» وأدخل اسمك للدخول فوراً.',
         code: 'USER_NOT_FOUND',
       });
       return;

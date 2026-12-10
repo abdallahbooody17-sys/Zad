@@ -12,8 +12,13 @@ import {
   ShieldCheck,
   Trash2,
 } from 'lucide-react';
-import { CATEGORIES, CONTENT_CATEGORIES } from '../data/initialContent';
-import type { ContentCategory, Notice, Post } from '../types';
+import {
+  CATEGORIES,
+  CONTENT_CATEGORIES,
+  type ContentCategory,
+  type Notice,
+  type Post,
+} from '../types';
 
 interface AdminDashboardProps {
   posts: Post[];
