@@ -147,12 +147,25 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
         body: JSON.stringify(body),
       });
 
-      const payload = (await res.json().catch(() => ({}))) as {
+      const rawText = await res.text();
+      let payload: {
         token?: string;
         user?: Profile;
         error?: string;
         code?: string;
-      };
+      } = {};
+      let parsedAsJson = false;
+      if (rawText) {
+        try {
+          const parsed = JSON.parse(rawText) as unknown;
+          if (parsed && typeof parsed === 'object') {
+            payload = parsed as typeof payload;
+            parsedAsJson = true;
+          }
+        } catch {
+          parsedAsJson = false;
+        }
+      }
 
       if (!res.ok || !payload.token || !payload.user) {
         if (payload.code === 'USER_NOT_FOUND') {
@@ -167,16 +180,26 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
             text: 'رقم الهاتف مسجل بالفعل. اضغط «تسجيل الدخول» بكلمة المرور.',
             tone: 'info',
           });
+        } else if (payload.error) {
+          setStatusMessage({
+            text: payload.error,
+            tone: 'error',
+          });
+        } else if (!parsedAsJson) {
+          setStatusMessage({
+            text: `تعذر إتمام الطلب من الخادم (رمز ${res.status}). تأكد من اتصال المنصة بالخادم وحاول مرة أخرى.`,
+            tone: 'error',
+          });
         } else {
           setStatusMessage({
-            text: payload.error || 'تعذر إتمام العملية، حاول مرة أخرى.',
+            text: 'تعذر إتمام العملية، حاول مرة أخرى.',
             tone: 'error',
           });
         }
         return;
       }
 
-      onMemberAuthenticated(
+      await onMemberAuthenticated(
         {
           id: payload.user.id,
           email: payload.user.email,
@@ -397,6 +420,37 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
             </>
           ) : (
             <>
+              <div className="grid grid-cols-2 p-1 bg-[#080d0b] border border-[#1d2822] rounded-[12px] mb-3.5">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setAuthMode('login');
+                    setStatusMessage(null);
+                  }}
+                  className={`min-h-[38px] rounded-[9px] text-[11px] font-semibold transition-colors ${
+                    authMode === 'login'
+                      ? 'bg-[#173226] text-[#9de6c0] shadow-[inset_0_0_0_1px_#2d5944]'
+                      : 'text-[#89978f] hover:text-[#d1dad4]'
+                  }`}
+                >
+                  تسجيل الدخول
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setAuthMode('signup');
+                    setStatusMessage(null);
+                  }}
+                  className={`min-h-[38px] rounded-[9px] text-[11px] font-semibold transition-colors ${
+                    authMode === 'signup'
+                      ? 'bg-[#173226] text-[#9de6c0] shadow-[inset_0_0_0_1px_#2d5944]'
+                      : 'text-[#89978f] hover:text-[#d1dad4]'
+                  }`}
+                >
+                  إنشاء حساب جديد
+                </button>
+              </div>
+
               <form onSubmit={handleMemberSubmit} className="space-y-3.5">
                 {authMode === 'signup' && (
                   <label className="block text-[11px] text-[#c9d1cb]">

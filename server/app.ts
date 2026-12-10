@@ -96,7 +96,7 @@ export interface StoredMember {
 
 function normalizePhone(raw: unknown): string {
   if (typeof raw !== 'string') return '';
-  return raw.replace(/\s+/g, '').trim();
+  return raw.replace(/[\s\-()]+/g, '').trim();
 }
 
 function isValidPhone(phone: string): boolean {
@@ -264,9 +264,20 @@ function saveAuthStore(next: AdminAuthStore): void {
 }
 
 function getMembersStore(): MembersStore {
-  const loaded = readJsonStore<MembersStore>('members-store.json', memoryMembersStore);
-  memoryMembersStore = loaded;
-  return loaded;
+  const loaded = readJsonStore<Partial<MembersStore>>(
+    'members-store.json',
+    memoryMembersStore
+  );
+  const normalized: MembersStore = {
+    members: Array.isArray(loaded?.members)
+      ? loaded.members.filter(
+          (m): m is StoredMember =>
+            Boolean(m && typeof m === 'object' && typeof m.phone === 'string')
+        )
+      : [],
+  };
+  memoryMembersStore = normalized;
+  return normalized;
 }
 
 function saveMembersStore(next: MembersStore): void {
@@ -416,12 +427,17 @@ function timingSafeTextMatch(a: string, b: string): boolean {
 }
 
 function verifyScryptHash(secret: string, storedHash: string): boolean {
-  const [salt, keyHex] = storedHash.split(':');
-  if (!salt || !keyHex) return false;
-  const keyBuf = Buffer.from(keyHex, 'hex');
-  const derived = crypto.scryptSync(secret, salt, 64);
-  if (keyBuf.length !== derived.length) return false;
-  return crypto.timingSafeEqual(keyBuf, derived);
+  if (typeof secret !== 'string' || typeof storedHash !== 'string') return false;
+  try {
+    const [salt, keyHex] = storedHash.split(':');
+    if (!salt || !keyHex || keyHex.length % 2 !== 0) return false;
+    const keyBuf = Buffer.from(keyHex, 'hex');
+    const derived = crypto.scryptSync(secret, salt, 64);
+    if (keyBuf.length !== derived.length) return false;
+    return crypto.timingSafeEqual(keyBuf, derived);
+  } catch {
+    return false;
+  }
 }
 
 function verifyAdminPasscode(passcode: string): boolean {
@@ -592,6 +608,29 @@ function getSupabaseAdminClient(): SupabaseClient | null {
   });
 }
 
+function getSupabaseAuthClient(): SupabaseClient | null {
+  const url = normalizeSupabaseUrl(
+    process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL
+  );
+  const key = (
+    process.env.SUPABASE_ANON_KEY ||
+    process.env.VITE_SUPABASE_ANON_KEY ||
+    process.env.SUPABASE_SERVICE_ROLE_KEY ||
+    ''
+  ).trim();
+  if (
+    !url ||
+    !key ||
+    key.includes('YOUR_SUPABASE') ||
+    key.includes('MY_')
+  ) {
+    return null;
+  }
+  return createClient(url, key, {
+    auth: { persistSession: false, autoRefreshToken: false },
+  });
+}
+
 function validatePostBody(raw: unknown): {
   title: string;
   body: string;
@@ -744,118 +783,227 @@ export function createApiRouter(): express.Router {
   });
 
   // Member registration by name + 11-digit phone + password (always role = 'member')
-  router.post('/member/register', (req: Request, res: Response) => {
-    const obj = (req.body || {}) as Record<string, unknown>;
-    const phone = normalizePhone(obj.phone);
-    const password = typeof obj.password === 'string' ? obj.password : '';
-    const fullName =
-      typeof obj.fullName === 'string' ? obj.fullName.trim().slice(0, 100) : '';
+  router.post('/member/register', async (req: Request, res: Response) => {
+    try {
+      const obj = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<
+        string,
+        unknown
+      >;
+      const phone = normalizePhone(obj.phone);
+      const password = typeof obj.password === 'string' ? obj.password : '';
+      const fullName =
+        typeof obj.fullName === 'string' ? obj.fullName.trim().slice(0, 100) : '';
 
-    if (fullName.length < 2) {
-      res.status(400).json({ error: 'يرجى إدخال اسمك (حرفين على الأقل).' });
-      return;
-    }
-    if (!isValidPhone(phone)) {
-      res.status(400).json({
-        error:
-          'يرجى إدخال رقم هاتف مكون من 11 رقماً بالإنجليزية يبدأ بـ 010 أو 011 أو 012 أو 015.',
-      });
-      return;
-    }
-    if (password.length < 6 || password.length > 128) {
-      res
-        .status(400)
-        .json({ error: 'يجب أن تتكون كلمة المرور من 6 أحرف على الأقل.' });
-      return;
-    }
+      if (fullName.length < 2) {
+        res.status(400).json({ error: 'يرجى إدخال اسمك (حرفين على الأقل).' });
+        return;
+      }
+      if (!isValidPhone(phone)) {
+        res.status(400).json({
+          error:
+            'يرجى إدخال رقم هاتف مكون من 11 رقماً بالإنجليزية يبدأ بـ 010 أو 011 أو 012 أو 015.',
+        });
+        return;
+      }
+      if (password.length < 6 || password.length > 128) {
+        res
+          .status(400)
+          .json({ error: 'يجب أن تتكون كلمة المرور من 6 أحرف على الأقل.' });
+        return;
+      }
 
-    const store = getMembersStore();
-    if (store.members.some((m) => m.phone === phone)) {
-      res.status(409).json({
-        error: 'رقم الهاتف مسجل بالفعل. سجّل الدخول مباشرة.',
-        code: 'PHONE_EXISTS',
-      });
-      return;
-    }
+      const store = getMembersStore();
+      if (store.members.some((m) => m.phone === phone)) {
+        res.status(409).json({
+          error: 'رقم الهاتف مسجل بالفعل. سجّل الدخول مباشرة.',
+          code: 'PHONE_EXISTS',
+        });
+        return;
+      }
 
-    const created: StoredMember = {
-      id: crypto.randomUUID(),
-      phone,
-      email: phone,
-      full_name: fullName,
-      role: 'member',
-      passwordHash: hashSecret(password),
-      created_at: new Date().toISOString(),
-    };
+      let memberId: string = crypto.randomUUID();
 
-    saveMembersStore({ members: [created, ...store.members] });
-    const token = signSessionToken({
-      role: 'member',
-      sub: created.id,
-      email: created.phone,
-    });
+      // Sync with Supabase Auth when configured so accounts persist across container/serverless restarts
+      const sbAdmin = getSupabaseAdminClient();
+      if (sbAdmin) {
+        try {
+          const { data: createdSb, error: sbErr } = await sbAdmin.auth.admin.createUser({
+            email: phoneToInternalEmail(phone),
+            password,
+            email_confirm: true,
+            user_metadata: { phone, full_name: fullName },
+          });
+          if (sbErr) {
+            const msg = sbErr.message.toLowerCase();
+            if (msg.includes('already') || msg.includes('registered') || msg.includes('exists')) {
+              res.status(409).json({
+                error: 'رقم الهاتف مسجل بالفعل. سجّل الدخول مباشرة.',
+                code: 'PHONE_EXISTS',
+              });
+              return;
+            }
+          } else if (createdSb.user?.id) {
+            memberId = createdSb.user.id;
+          }
+        } catch {
+          // Proceed with local store even if Supabase admin call fails
+        }
+      }
 
-    res.status(201).json({
-      token,
-      user: {
-        id: created.id,
-        phone: created.phone,
-        email: created.phone,
-        full_name: created.full_name,
+      const created: StoredMember = {
+        id: memberId,
+        phone,
+        email: phone,
+        full_name: fullName,
         role: 'member',
-      },
-    });
+        passwordHash: hashSecret(password),
+        created_at: new Date().toISOString(),
+      };
+
+      saveMembersStore({
+        members: [created, ...store.members.filter((m) => m.phone !== phone)],
+      });
+      const token = signSessionToken({
+        role: 'member',
+        sub: created.id,
+        email: created.phone,
+      });
+
+      res.status(201).json({
+        token,
+        user: {
+          id: created.id,
+          phone: created.phone,
+          email: created.phone,
+          full_name: created.full_name,
+          role: 'member',
+        },
+      });
+    } catch {
+      res.status(500).json({
+        error: 'حدث خطأ داخلي أثناء إنشاء الحساب، يرجى المحاولة مرة أخرى.',
+      });
+    }
   });
 
   // Member login by 11-digit phone + password
-  router.post('/member/login', (req: Request, res: Response) => {
-    const obj = (req.body || {}) as Record<string, unknown>;
-    const phone = normalizePhone(obj.phone);
-    const password = typeof obj.password === 'string' ? obj.password : '';
+  router.post('/member/login', async (req: Request, res: Response) => {
+    try {
+      const obj = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<
+        string,
+        unknown
+      >;
+      const phone = normalizePhone(obj.phone);
+      const password = typeof obj.password === 'string' ? obj.password : '';
 
-    if (!isValidPhone(phone)) {
-      res.status(400).json({
-        error:
-          'يرجى إدخال رقم هاتف مكون من 11 رقماً بالإنجليزية يبدأ بـ 010 أو 011 أو 012 أو 015.',
-      });
-      return;
-    }
-    if (!password) {
-      res.status(400).json({ error: 'يرجى إدخال كلمة المرور.' });
-      return;
-    }
+      if (!isValidPhone(phone)) {
+        res.status(400).json({
+          error:
+            'يرجى إدخال رقم هاتف مكون من 11 رقماً بالإنجليزية يبدأ بـ 010 أو 011 أو 012 أو 015.',
+        });
+        return;
+      }
+      if (!password) {
+        res.status(400).json({ error: 'يرجى إدخال كلمة المرور.' });
+        return;
+      }
 
-    const store = getMembersStore();
-    const member = store.members.find((m) => m.phone === phone);
-    if (!member) {
-      res.status(404).json({
-        error: 'رقم الهاتف غير مسجل بعد. اختر «أنشئ حساباً» وأدخل اسمك للدخول فوراً.',
-        code: 'USER_NOT_FOUND',
-      });
-      return;
-    }
+      const store = getMembersStore();
+      let member = store.members.find((m) => m.phone === phone);
 
-    if (!verifyScryptHash(password, member.passwordHash)) {
-      res.status(401).json({ error: 'كلمة المرور غير صحيحة.' });
-      return;
-    }
+      if (!member) {
+        // Check Supabase Auth if available (for accounts created prior to a cold start/restart)
+        const sbAuth = getSupabaseAuthClient();
+        if (sbAuth) {
+          try {
+            const { data: signInData, error: signInErr } =
+              await sbAuth.auth.signInWithPassword({
+                email: phoneToInternalEmail(phone),
+                password,
+              });
+            if (!signInErr && signInData.user) {
+              const meta = (signInData.user.user_metadata || {}) as Record<
+                string,
+                unknown
+              >;
+              const syncedMember: StoredMember = {
+                id: signInData.user.id,
+                phone,
+                email: phone,
+                full_name:
+                  typeof meta.full_name === 'string' ? meta.full_name : '',
+                role: 'member',
+                passwordHash: hashSecret(password),
+                created_at:
+                  signInData.user.created_at || new Date().toISOString(),
+              };
+              saveMembersStore({
+                members: [
+                  syncedMember,
+                  ...store.members.filter((m) => m.phone !== phone),
+                ],
+              });
+              member = syncedMember;
+            } else if (
+              signInErr &&
+              signInErr.message.toLowerCase().includes('invalid login')
+            ) {
+              // Check if user exists in Supabase Auth so we distinguish wrong password vs unregistered
+              const sbAdmin = getSupabaseAdminClient();
+              if (sbAdmin) {
+                const { data: listData } = await sbAdmin.auth.admin.listUsers({
+                  page: 1,
+                  perPage: 1000,
+                });
+                const existsInSb = listData?.users?.some(
+                  (u) => u.email === phoneToInternalEmail(phone)
+                );
+                if (existsInSb) {
+                  res.status(401).json({ error: 'كلمة المرور غير صحيحة.' });
+                  return;
+                }
+              }
+            }
+          } catch {
+            // Fall through to USER_NOT_FOUND
+          }
+        }
+      }
 
-    const token = signSessionToken({
-      role: 'member',
-      sub: member.id,
-      email: member.phone,
-    });
+      if (!member) {
+        res.status(404).json({
+          error: 'رقم الهاتف غير مسجل بعد. اختر «إنشاء حساب جديد» وأدخل اسمك للدخول فوراً.',
+          code: 'USER_NOT_FOUND',
+        });
+        return;
+      }
 
-    res.json({
-      token,
-      user: {
-        id: member.id,
-        phone: member.phone,
-        email: member.phone,
-        full_name: member.full_name || null,
+      if (!verifyScryptHash(password, member.passwordHash)) {
+        res.status(401).json({ error: 'كلمة المرور غير صحيحة.' });
+        return;
+      }
+
+      const token = signSessionToken({
         role: 'member',
-      },
-    });
+        sub: member.id,
+        email: member.phone,
+      });
+
+      res.json({
+        token,
+        user: {
+          id: member.id,
+          phone: member.phone,
+          email: member.phone,
+          full_name: member.full_name || null,
+          role: 'member',
+        },
+      });
+    } catch {
+      res.status(500).json({
+        error: 'حدث خطأ داخلي أثناء تسجيل الدخول، يرجى المحاولة مرة أخرى.',
+      });
+    }
   });
 
   // Member profile update (name only; role cannot be changed)
@@ -2523,6 +2671,28 @@ export function createApiRouter(): express.Router {
       });
     }
   });
+
+  // Always return JSON for unmatched API routes or parser/server errors (never HTML)
+  router.use((_req: Request, res: Response) => {
+    res.status(404).json({ error: 'نقطة الاتصال المطلوبة غير موجودة.' });
+  });
+
+  router.use(
+    (err: unknown, _req: Request, res: Response, _next: NextFunction) => {
+      if (
+        err &&
+        typeof err === 'object' &&
+        'type' in err &&
+        (err as { type?: string }).type === 'entity.parse.failed'
+      ) {
+        res.status(400).json({ error: 'صيغة البيانات المرسلة غير صالحة.' });
+        return;
+      }
+      res.status(500).json({
+        error: 'حدث خطأ في الخادم أثناء معالجة الطلب، يرجى المحاولة مرة أخرى.',
+      });
+    }
+  );
 
   return router;
 }
