@@ -17,9 +17,19 @@ interface QuranIndexViewProps {
     value: number,
     highlightAyah?: { surahNumber: number; ayahNumber: number }
   ) => void;
+  onLocateAndOpenPage: (params: {
+    mode?: 'surah' | 'juz' | 'hizbQuarter' | 'ayah';
+    value?: number;
+    surah?: number;
+    ayah?: number;
+  }) => void;
 }
 
-export function QuranIndexView({ meta, onOpenSegment }: QuranIndexViewProps) {
+export function QuranIndexView({
+  meta,
+  onOpenSegment,
+  onLocateAndOpenPage,
+}: QuranIndexViewProps) {
   const [subTab, setSubTab] = useState<IndexSubTab>('surahs');
   const [surahQuery, setSurahQuery] = useState('');
   const [revelationFilter, setRevelationFilter] =
@@ -91,7 +101,7 @@ export function QuranIndexView({ meta, onOpenSegment }: QuranIndexViewProps) {
       );
       return;
     }
-    onOpenSegment('surah', sNum, { surahNumber: sNum, ayahNumber: aNum });
+    onLocateAndOpenPage({ mode: 'ayah', surah: sNum, ayah: aNum });
   }
 
   function handleDirectPageJump(e: React.FormEvent) {
@@ -190,7 +200,7 @@ export function QuranIndexView({ meta, onOpenSegment }: QuranIndexViewProps) {
               <button
                 key={s.number}
                 type="button"
-                onClick={() => onOpenSegment('surah', s.number)}
+                onClick={() => onLocateAndOpenPage({ mode: 'surah', value: s.number })}
                 className="w-full text-right rounded-[16px] border border-[#1f2b25] bg-gradient-to-l from-[#121915] to-[#0d1210] hover:border-[#c9ad72]/60 px-3.5 py-3 flex items-center justify-between gap-3 transition-colors"
               >
                 <div className="flex items-center gap-3 min-w-0">
@@ -225,7 +235,7 @@ export function QuranIndexView({ meta, onOpenSegment }: QuranIndexViewProps) {
               <button
                 key={j.number}
                 type="button"
-                onClick={() => onOpenSegment('juz', j.number)}
+                onClick={() => onLocateAndOpenPage({ mode: 'juz', value: j.number })}
                 className="w-full text-right rounded-[16px] border border-[#1f2b25] bg-[#101613] hover:border-[#c9ad72]/60 px-3.5 py-3 flex items-center justify-between gap-3 transition-colors"
               >
                 <div className="flex items-center gap-3 min-w-0">
@@ -284,7 +294,9 @@ export function QuranIndexView({ meta, onOpenSegment }: QuranIndexViewProps) {
                       <button
                         key={q.number}
                         type="button"
-                        onClick={() => onOpenSegment('hizbQuarter', q.number)}
+                        onClick={() =>
+                          onLocateAndOpenPage({ mode: 'hizbQuarter', value: q.number })
+                        }
                         className="min-h-[44px] text-right rounded-[11px] border border-[#223029] bg-[#141c18] hover:border-[#c9ad72]/60 px-2.5 py-2 transition-colors"
                       >
                         <span className="block text-[11px] font-semibold text-[#e6ece8]">

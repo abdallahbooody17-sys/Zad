@@ -9,6 +9,7 @@ import {
   Camera,
   Check,
   ChevronLeft,
+  ChevronRight,
   Flame,
   Heart,
   House,
@@ -54,6 +55,13 @@ const TASBIH_PHRASES = [
   'اللهم صلِّ وسلم على نبينا محمد',
 ];
 
+const LIBRARY_PAGE_SIZE = 6;
+
+const ARABIC_DIGITS = ['٠', '١', '٢', '٣', '٤', '٥', '٦', '٧', '٨', '٩'];
+function toArDigits(n: number): string {
+  return String(n).replace(/\d/g, (d) => ARABIC_DIGITS[Number(d)] ?? d);
+}
+
 export default function App() {
   const [sessionUser, setSessionUser] = useState<{
     id: string;
@@ -72,6 +80,7 @@ export default function App() {
   const [tab, setTab] = useState<AppTab>('الرئيسية');
   const [category, setCategory] = useState<string>('الكل');
   const [query, setQuery] = useState('');
+  const [libraryPage, setLibraryPage] = useState(1);
 
   const [favorites, setFavorites] = useState<string[]>([]);
   const [readNoticeIds, setReadNoticeIds] = useState<string[]>([]);
@@ -579,6 +588,28 @@ export default function App() {
     });
   }, [publishedPosts, category, query, tab, favorites]);
 
+  const categoryCounts = useMemo(() => {
+    const counts: Record<string, number> = { الكل: publishedPosts.length };
+    for (const p of publishedPosts) {
+      counts[p.category] = (counts[p.category] || 0) + 1;
+    }
+    return counts;
+  }, [publishedPosts]);
+
+  const totalLibraryPages = Math.max(
+    1,
+    Math.ceil(visiblePosts.length / LIBRARY_PAGE_SIZE)
+  );
+  const safeLibraryPage = Math.min(libraryPage, totalLibraryPages);
+  const pagedLibraryPosts = useMemo(() => {
+    const start = (safeLibraryPage - 1) * LIBRARY_PAGE_SIZE;
+    return visiblePosts.slice(start, start + LIBRARY_PAGE_SIZE);
+  }, [visiblePosts, safeLibraryPage]);
+
+  useEffect(() => {
+    setLibraryPage(1);
+  }, [category, query]);
+
   const favoritePosts = useMemo(
     () => publishedPosts.filter((p) => favorites.includes(p.id)),
     [publishedPosts, favorites]
@@ -600,7 +631,10 @@ export default function App() {
   }
 
   async function copyPost(post: Post) {
-    const text = `${post.title}\n\n${post.body}${
+    const cleanBody = post.body
+      .replace(/(?:^|\n)===\s*([^\n]+?)\s*===\s*(?:\n|$)/g, '\n\n$1\n')
+      .trim();
+    const text = `${post.title}\n\n${cleanBody}${
       post.reference ? `\n\n(${post.reference})` : ''
     }`;
     try {
@@ -1309,28 +1343,28 @@ export default function App() {
   const quickCards = [
     {
       title: 'القرآن الكريم',
-      sub: 'المصحف والتفسير',
+      sub: 'قراءة صفحات المصحف والتفسير',
       category: 'آيات قرآنية',
       targetTab: 'القرآن' as AppTab,
       icon: <BookText size={18} />,
     },
     {
       title: 'الأذكار',
-      sub: 'حصّن يومك',
+      sub: 'أذكار الصباح والمساء والنوم',
       category: 'أذكار',
       targetTab: 'المكتبة' as AppTab,
       icon: <Sparkles size={18} />,
     },
     {
       title: 'الأدعية',
-      sub: 'دعاء من القلب',
+      sub: 'أدعية صحيحة لكل حال',
       category: 'أدعية',
       targetTab: 'المكتبة' as AppTab,
       icon: <Heart size={18} />,
     },
     {
       title: 'قصص الأنبياء',
-      sub: 'عبر ونور',
+      sub: '٢٥ قصة كاملة × ٥٠ صفحة',
       category: 'قصص الأنبياء',
       targetTab: 'المكتبة' as AppTab,
       icon: <BookMarked size={18} />,
@@ -1488,6 +1522,7 @@ export default function App() {
                         setTab('القرآن');
                       } else {
                         setCategory(item.category);
+                        setLibraryPage(1);
                         setTab(item.targetTab);
                       }
                     }}
@@ -1662,14 +1697,14 @@ export default function App() {
               <div className="flex items-end justify-between">
                 <div>
                   <span className="text-[11px] text-[#55c69a] font-semibold">
-                    محتوى ينتظرك
+                    مكتبة شاملة ومنظمة
                   </span>
                   <h1 className="text-[20px] font-bold text-[#f1f2ec] mt-0.5">
                     المكتبة الإيمانية
                   </h1>
                 </div>
                 <span className="text-[11px] text-[#93a098] tabular-nums">
-                  {visiblePosts.length} منشور
+                  {toArDigits(visiblePosts.length)} محتوى
                 </span>
               </div>
 
@@ -1678,7 +1713,7 @@ export default function App() {
                 <input
                   value={query}
                   onChange={(e) => setQuery(e.target.value)}
-                  placeholder="ابحث عن دعاء، ذكر، آية، حديث، أو قصة..."
+                  placeholder="ابحث عن قصة نبي، دعاء، ذكر، أو حديث..."
                   className="flex-1 min-w-0 bg-transparent text-[12px] text-[#f1f2ec] placeholder:text-[#65756c] focus:outline-none"
                 />
                 {query && (
@@ -1694,24 +1729,30 @@ export default function App() {
               </div>
 
               <div className="flex gap-1.5 overflow-x-auto no-scrollbar pb-1">
-                {CATEGORIES.map((c) => (
-                  <button
-                    key={c}
-                    type="button"
-                    onClick={() => setCategory(c)}
-                    className={`min-h-[40px] px-3.5 rounded-full text-[11px] font-medium whitespace-nowrap border transition-colors ${
-                      category === c
-                        ? 'bg-[#1b3c2d] border-[#32664b] text-[#a5e1bd]'
-                        : 'bg-[#101613] border-[#202c26] text-[#93a098] hover:text-[#e3ebe5]'
-                    }`}
-                  >
-                    {c}
-                  </button>
-                ))}
+                {CATEGORIES.map((c) => {
+                  const count = categoryCounts[c] ?? 0;
+                  return (
+                    <button
+                      key={c}
+                      type="button"
+                      onClick={() => {
+                        setCategory(c);
+                        setLibraryPage(1);
+                      }}
+                      className={`min-h-[40px] px-3.5 rounded-full text-[11px] font-medium whitespace-nowrap border transition-colors ${
+                        category === c
+                          ? 'bg-[#1b3c2d] border-[#32664b] text-[#a5e1bd]'
+                          : 'bg-[#101613] border-[#202c26] text-[#93a098] hover:text-[#e3ebe5]'
+                      }`}
+                    >
+                      {c} ({toArDigits(count)})
+                    </button>
+                  );
+                })}
               </div>
 
               <div className="space-y-3">
-                {visiblePosts.map((post) => (
+                {pagedLibraryPosts.map((post) => (
                   <PostCard
                     key={post.id}
                     post={post}
@@ -1734,6 +1775,67 @@ export default function App() {
                   </div>
                 )}
               </div>
+
+              {totalLibraryPages > 1 && (
+                <div className="rounded-[18px] border border-[#1e2a23] bg-[#0d1310] p-3 space-y-2.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <button
+                      type="button"
+                      disabled={safeLibraryPage <= 1}
+                      onClick={() => {
+                        setLibraryPage((p) => Math.max(1, p - 1));
+                        window.scrollTo({ top: 0, behavior: 'smooth' });
+                      }}
+                      className="min-h-[42px] px-3.5 rounded-[11px] border border-[#24332b] bg-[#121a16] text-[#e4ece7] text-[12px] font-bold flex items-center gap-1 disabled:opacity-40 whitespace-nowrap"
+                    >
+                      <ChevronRight size={15} />
+                      <span>الصفحة السابقة</span>
+                    </button>
+
+                    <span className="text-[11px] font-bold text-[#c9ad72] tabular-nums whitespace-nowrap">
+                      صفحة {toArDigits(safeLibraryPage)} من {toArDigits(totalLibraryPages)}
+                    </span>
+
+                    <button
+                      type="button"
+                      disabled={safeLibraryPage >= totalLibraryPages}
+                      onClick={() => {
+                        setLibraryPage((p) => Math.min(totalLibraryPages, p + 1));
+                        window.scrollTo({ top: 0, behavior: 'smooth' });
+                      }}
+                      className="min-h-[42px] px-3.5 rounded-[11px] border border-[#4c3e24] bg-[#1e1910] text-[#f0d89d] text-[12px] font-bold flex items-center gap-1 disabled:opacity-40 whitespace-nowrap"
+                    >
+                      <span>الصفحة التالية</span>
+                      <ChevronLeft size={15} />
+                    </button>
+                  </div>
+
+                  <div className="flex items-center justify-center gap-1.5 flex-wrap">
+                    {Array.from({ length: totalLibraryPages }, (_, i) => i + 1).map(
+                      (pageNum) => {
+                        const active = pageNum === safeLibraryPage;
+                        return (
+                          <button
+                            key={pageNum}
+                            type="button"
+                            onClick={() => {
+                              setLibraryPage(pageNum);
+                              window.scrollTo({ top: 0, behavior: 'smooth' });
+                            }}
+                            className={`min-w-[36px] min-h-[36px] px-2 rounded-[10px] text-[11px] font-bold border transition-colors tabular-nums ${
+                              active
+                                ? 'bg-[#2a2315] border-[#c9ad72] text-[#f4dfb0]'
+                                : 'bg-[#101613] border-[#202c26] text-[#8ea095] hover:text-[#e4ece7]'
+                            }`}
+                          >
+                            {toArDigits(pageNum)}
+                          </button>
+                        );
+                      }
+                    )}
+                  </div>
+                </div>
+              )}
             </section>
           )}
 

@@ -334,6 +334,7 @@ export interface QuranReadingProgress {
 
 export interface QuranBookmark {
   id: string;
+  title?: string | null;
   surah_number: number;
   surah_name: string;
   ayah_number: number;
@@ -380,6 +381,7 @@ export interface QuranSearchMatch {
   surahNumber: number;
   surahName: string;
   revelationType?: QuranRevelationType;
+  page?: number;
 }
 
 export const JUZ_NAMES: string[] = [

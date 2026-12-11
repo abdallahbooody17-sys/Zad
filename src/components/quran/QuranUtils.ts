@@ -21,6 +21,30 @@ export function normalizeArabicSearchInput(raw: string): string {
     .trim();
 }
 
+export const BISMILLAH_UTHMANI = 'بِسْمِ ٱللَّهِ ٱلرَّحْمَٰنِ ٱلرَّحِيمِ';
+
+const LEADING_BISMILLAH_REGEX =
+  /^\uFEFF?\s*بِسْمِ\s+[ٱا]للَّهِ\s+[ٱا]لرَّحْمَٰنِ\s+[ٱا]لرَّحِيمِ\s*/;
+
+/**
+ * Strips the prepended Bismillah returned by AlQuran Cloud on Ayah 1 of Surahs 2..114
+ * (except Surah 1 Al-Fatihah where Bismillah IS Ayah 1, and Surah 9 At-Tawbah).
+ */
+export function splitInlineBismillah(
+  text: string,
+  surahNumber: number,
+  numberInSurah: number
+): { hasBannerBismillah: boolean; displayText: string } {
+  if (numberInSurah !== 1 || surahNumber === 1 || surahNumber === 9) {
+    return { hasBannerBismillah: false, displayText: text };
+  }
+  const stripped = text.replace(LEADING_BISMILLAH_REGEX, '').trim();
+  return {
+    hasBannerBismillah: true,
+    displayText: stripped || text,
+  };
+}
+
 export interface ReadingThemePalette {
   id: QuranReadingTheme;
   label: string;

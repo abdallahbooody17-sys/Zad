@@ -375,10 +375,11 @@ create trigger trg_quran_progress_updated_at
 before update on public.quran_reading_progress
 for each row execute procedure public.set_post_updated_at();
 
--- جدول العلامات المرجعية للآيات
+-- جدول العلامات المرجعية للآيات والصفحات
 create table if not exists public.quran_bookmarks (
   id uuid primary key default gen_random_uuid(),
   user_identifier text not null,
+  title text,
   surah_number integer not null check (surah_number between 1 and 114),
   surah_name text not null,
   ayah_number integer not null check (ayah_number >= 1),
@@ -386,9 +387,11 @@ create table if not exists public.quran_bookmarks (
   juz_number integer not null default 1 check (juz_number between 1 and 30),
   ayah_text text not null,
   note text,
-  created_at timestamptz not null default now(),
-  unique (user_identifier, surah_number, ayah_number)
+  created_at timestamptz not null default now()
 );
+
+alter table public.quran_bookmarks add column if not exists title text;
+alter table public.quran_bookmarks drop constraint if exists quran_bookmarks_user_identifier_surah_number_ayah_number_key;
 
 create index if not exists idx_quran_bookmarks_user
   on public.quran_bookmarks (user_identifier, created_at desc);
@@ -414,7 +417,7 @@ create index if not exists idx_quran_favorites_user
 create table if not exists public.quran_user_settings (
   id uuid primary key default gen_random_uuid(),
   user_identifier text not null unique,
-  font_size integer not null default 26 check (font_size between 18 and 42),
+  font_size integer not null default 22 check (font_size between 16 and 40),
   reading_theme text not null default 'obsidian' check (reading_theme in ('obsidian', 'emerald-night', 'warm-sepia')),
   view_mode text not null default 'mushaf' check (view_mode in ('mushaf', 'ayah')),
   show_translation boolean not null default false,

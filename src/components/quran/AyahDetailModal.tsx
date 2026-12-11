@@ -36,6 +36,7 @@ interface AyahDetailModalProps {
   preferredTafsir: TafsirEditionId;
   showTranslation: boolean;
   isFavorite: boolean;
+  existingTitle?: string | null;
   existingNote?: string | null;
   isBookmarked: boolean;
   isPlayingThisAyah: boolean;
@@ -44,7 +45,10 @@ interface AyahDetailModalProps {
   onChangeTafsirEdition: (edition: TafsirEditionId) => void;
   onTogglePlayAyah: (ayah: QuranAyah) => void;
   onToggleFavorite: (ayah: QuranAyah) => Promise<void>;
-  onSaveBookmark: (ayah: QuranAyah, note?: string) => Promise<void>;
+  onSaveBookmark: (
+    ayah: QuranAyah,
+    options: { title?: string; note?: string }
+  ) => Promise<void>;
   onRemoveBookmark: (ayah: QuranAyah) => Promise<void>;
   onMarkLastRead: (ayah: QuranAyah) => Promise<void>;
   onNotifyToast: (msg: string) => void;
@@ -55,6 +59,7 @@ export function AyahDetailModal({
   preferredTafsir,
   showTranslation,
   isFavorite,
+  existingTitle,
   existingNote,
   isBookmarked,
   isPlayingThisAyah,
@@ -74,6 +79,7 @@ export function AyahDetailModal({
   const [tafsirError, setTafsirError] = useState<string | null>(null);
 
   const [bookmarkNoteOpen, setBookmarkNoteOpen] = useState(false);
+  const [titleInput, setTitleInput] = useState('');
   const [noteInput, setNoteInput] = useState('');
   const [copied, setCopied] = useState(false);
 
@@ -83,9 +89,15 @@ export function AyahDetailModal({
 
   useEffect(() => {
     if (!ayah) return;
+    setTitleInput(
+      existingTitle ||
+        `صفحة ${toArabicDigits(ayah.page)} — ${ayah.surahName} (آية ${toArabicDigits(
+          ayah.numberInSurah
+        )})`
+    );
     setNoteInput(existingNote || '');
     setBookmarkNoteOpen(false);
-  }, [ayah, existingNote]);
+  }, [ayah, existingTitle, existingNote]);
 
   useEffect(() => {
     if (!ayah) return;
@@ -262,7 +274,7 @@ export function AyahDetailModal({
             }`}
           >
             <Bookmark size={14} fill={isBookmarked ? 'currentColor' : 'none'} />
-            <span>{isBookmarked ? 'معلّمة' : 'علامة'}</span>
+            <span>{isBookmarked ? 'علامة جديدة' : 'إضافة علامة'}</span>
           </button>
 
           <button
@@ -293,29 +305,46 @@ export function AyahDetailModal({
           </button>
         </div>
 
-        {/* Bookmark Note Drawer */}
+        {/* Bookmark Drawer */}
         {bookmarkNoteOpen && (
           <div className="rounded-[16px] border border-[#3e331e] bg-[#15130d] p-3.5 space-y-2.5">
-            <label className="block text-[11px] font-semibold text-[#d6be86]">
-              ملاحظة أو تدبر للعلامة المرجعية (اختياري)
-            </label>
-            <input
-              value={noteInput}
-              onChange={(e) => setNoteInput(e.target.value)}
-              placeholder="مثال: وقف عندها في ورد الفجر..."
-              maxLength={300}
-              className="w-full h-11 px-3 rounded-[10px] border border-[#2f291c] bg-[#0e0d09] text-[12px] text-[#f1f2ec] placeholder:text-[#6f6653] focus:outline-none focus:border-[#c9ad72]"
-            />
+            <div>
+              <label className="block text-[11px] font-semibold text-[#d6be86] mb-1">
+                اسم العلامة المرجعية
+              </label>
+              <input
+                value={titleInput}
+                onChange={(e) => setTitleInput(e.target.value)}
+                placeholder="مثال: ورد التلاوة — صفحة ٤٢"
+                maxLength={100}
+                className="w-full h-11 px-3 rounded-[10px] border border-[#2f291c] bg-[#0e0d09] text-[12px] text-[#f1f2ec] placeholder:text-[#6f6653] focus:outline-none focus:border-[#c9ad72]"
+              />
+            </div>
+            <div>
+              <label className="block text-[11px] font-semibold text-[#d6be86] mb-1">
+                ملاحظة أو تدبر (اختياري)
+              </label>
+              <input
+                value={noteInput}
+                onChange={(e) => setNoteInput(e.target.value)}
+                placeholder="مثال: وقف عندها في ورد الفجر..."
+                maxLength={300}
+                className="w-full h-11 px-3 rounded-[10px] border border-[#2f291c] bg-[#0e0d09] text-[12px] text-[#f1f2ec] placeholder:text-[#6f6653] focus:outline-none focus:border-[#c9ad72]"
+              />
+            </div>
             <div className="flex items-center gap-2">
               <button
                 type="button"
                 onClick={async () => {
-                  await onSaveBookmark(ayah, noteInput);
+                  await onSaveBookmark(ayah, {
+                    title: titleInput,
+                    note: noteInput,
+                  });
                   setBookmarkNoteOpen(false);
                 }}
                 className="flex-1 min-h-[42px] rounded-[10px] bg-gradient-to-l from-[#247656] to-[#3ca77a] text-white text-[12px] font-bold"
               >
-                {isBookmarked ? 'تحديث العلامة' : 'حفظ العلامة المرجعية'}
+                حفظ العلامة المرجعية
               </button>
               {isBookmarked && (
                 <button
@@ -326,7 +355,7 @@ export function AyahDetailModal({
                   }}
                   className="min-h-[42px] px-3 rounded-[10px] border border-[#4a2629] bg-[#1e1214] text-[#ea8d8d] text-[11px] font-semibold"
                 >
-                  إزالة
+                  حذف علامات الآية
                 </button>
               )}
             </div>

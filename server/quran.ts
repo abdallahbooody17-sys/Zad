@@ -21,6 +21,7 @@ export interface QuranReadingProgressRecord {
 
 export interface QuranBookmarkRecord {
   id: string;
+  title?: string | null;
   surah_number: number;
   surah_name: string;
   ayah_number: number;
@@ -360,6 +361,103 @@ export async function readQuranSegment(params: {
   return payload;
 }
 
+export interface LocatedQuranPosition {
+  page: number;
+  surahNumber: number;
+  surahName: string;
+  ayahNumber: number;
+  juz: number;
+  hizbQuarter: number;
+}
+
+export async function locateQuranPage(params: {
+  mode?: 'surah' | 'juz' | 'hizbQuarter' | 'ayah';
+  value?: number;
+  surah?: number;
+  ayah?: number;
+}): Promise<LocatedQuranPosition> {
+  const mode = params.mode || 'ayah';
+  if (mode === 'juz' && params.value) {
+    const cacheKey = `quran:locate:juz:${params.value}`;
+    const cached = getCached<LocatedQuranPosition>(cacheKey);
+    if (cached) return cached;
+
+    const seg = (await readQuranSegment({
+      mode: 'juz',
+      value: params.value,
+      withTranslation: false,
+    })) as { ayahs: Array<{ page: number; surahNumber: number; surahName: string; numberInSurah: number; juz: number; hizbQuarter: number }> };
+    const first = seg.ayahs[0];
+    if (!first) throw new Error('تعذر تحديد صفحة الجزء.');
+    const loc: LocatedQuranPosition = {
+      page: first.page,
+      surahNumber: first.surahNumber,
+      surahName: first.surahName,
+      ayahNumber: first.numberInSurah,
+      juz: first.juz,
+      hizbQuarter: first.hizbQuarter,
+    };
+    setCached(cacheKey, loc, 1000 * 60 * 60 * 24);
+    return loc;
+  }
+
+  if (mode === 'hizbQuarter' && params.value) {
+    const cacheKey = `quran:locate:hq:${params.value}`;
+    const cached = getCached<LocatedQuranPosition>(cacheKey);
+    if (cached) return cached;
+
+    const seg = (await readQuranSegment({
+      mode: 'hizbQuarter',
+      value: params.value,
+      withTranslation: false,
+    })) as { ayahs: Array<{ page: number; surahNumber: number; surahName: string; numberInSurah: number; juz: number; hizbQuarter: number }> };
+    const first = seg.ayahs[0];
+    if (!first) throw new Error('تعذر تحديد صفحة الحزب.');
+    const loc: LocatedQuranPosition = {
+      page: first.page,
+      surahNumber: first.surahNumber,
+      surahName: first.surahName,
+      ayahNumber: first.numberInSurah,
+      juz: first.juz,
+      hizbQuarter: first.hizbQuarter,
+    };
+    setCached(cacheKey, loc, 1000 * 60 * 60 * 24);
+    return loc;
+  }
+
+  const surahNum = Math.max(1, Math.min(114, params.surah || params.value || 1));
+  const ayahNum = Math.max(1, params.ayah || 1);
+  const cacheKey = `quran:locate:ayah:${surahNum}:${ayahNum}`;
+  const cached = getCached<LocatedQuranPosition>(cacheKey);
+  if (cached) return cached;
+
+  const raw = await fetchJsonWithTimeout<{
+    data?: {
+      page?: number;
+      numberInSurah?: number;
+      juz?: number;
+      hizbQuarter?: number;
+      surah?: { number?: number; name?: string };
+    };
+  }>(`https://api.alquran.cloud/v1/ayah/${surahNum}:${ayahNum}/quran-uthmani`);
+
+  const d = raw.data;
+  if (!d || typeof d.page !== 'number') {
+    throw new Error('تعذر تحديد رقم الصفحة لهذه الآية.');
+  }
+
+  const loc: LocatedQuranPosition = {
+    page: Math.max(1, Math.min(604, d.page)),
+    surahNumber: d.surah?.number ?? surahNum,
+    surahName: d.surah?.name ?? '',
+    ayahNumber: d.numberInSurah ?? ayahNum,
+    juz: d.juz ?? 1,
+    hizbQuarter: d.hizbQuarter ?? 1,
+  };
+  setCached(cacheKey, loc, 1000 * 60 * 60 * 24);
+  return loc;
+}
+
 export async function getAyahTafsir(params: {
   surah: number;
   ayah: number;
@@ -617,12 +715,58 @@ export async function loadQuranUserDataFromSupabase(
     return null;
   }
 
+  const bookmarks = ((bmRes.data as QuranBookmarkRecord[]) ?? []).map((bm) => {
+    const unpacked = unpackBookmarkTitleAndNote(bm.title, bm.note);
+    return {
+      ...bm,
+      title: unpacked.title,
+      note: unpacked.note,
+    };
+  });
+
   return {
     progress: (progRes.data as QuranReadingProgressRecord | null) ?? null,
-    bookmarks: (bmRes.data as QuranBookmarkRecord[]) ?? [],
+    bookmarks,
     favorites: (favRes.data as QuranFavoriteRecord[]) ?? [],
     settings: normalizeQuranSettings(setRes.data),
   };
+}
+
+const TITLE_TAG_PREFIX = '[[title:';
+const TITLE_TAG_SEP = ']]';
+
+export function packBookmarkTitleNoteFallback(
+  title: string | null,
+  note: string | null
+): string | null {
+  if (!title) return note;
+  const cleanTitle = title.replace(/\]\]/g, '').trim();
+  if (!cleanTitle) return note;
+  return note ? `${TITLE_TAG_PREFIX}${cleanTitle}${TITLE_TAG_SEP}\n${note}` : `${TITLE_TAG_PREFIX}${cleanTitle}${TITLE_TAG_SEP}`;
+}
+
+export function unpackBookmarkTitleAndNote(
+  rawTitle: string | null | undefined,
+  rawNote: string | null | undefined
+): { title: string | null; note: string | null } {
+  const noteStr = typeof rawNote === 'string' ? rawNote : null;
+  if (rawTitle && rawTitle.trim()) {
+    return { title: rawTitle.trim(), note: noteStr };
+  }
+  if (noteStr && noteStr.startsWith(TITLE_TAG_PREFIX)) {
+    const endIdx = noteStr.indexOf(TITLE_TAG_SEP);
+    if (endIdx !== -1) {
+      const extractedTitle = noteStr
+        .slice(TITLE_TAG_PREFIX.length, endIdx)
+        .trim();
+      const restNote = noteStr.slice(endIdx + TITLE_TAG_SEP.length).trim();
+      return {
+        title: extractedTitle || null,
+        note: restNote || null,
+      };
+    }
+  }
+  return { title: null, note: noteStr };
 }
 
 export function makeBookmarkOrFavoriteId(): string {

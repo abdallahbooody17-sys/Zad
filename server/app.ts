@@ -25,13 +25,17 @@ import {
   getOrInitUserBucket,
   getQuranMeta,
   loadQuranUserDataFromSupabase,
+  locateQuranPage,
   makeBookmarkOrFavoriteId,
   normalizeQuranSettings,
+  packBookmarkTitleNoteFallback,
   readQuranSegment,
   searchQuranText,
+  unpackBookmarkTitleAndNote,
   type QuranUsersStore,
   type TafsirEditionId,
 } from './quran.ts';
+import { DEFAULT_NOTICES, DEFAULT_POSTS } from './defaultContent.ts';
 import {
   DEFAULT_APP_PUBLIC_SETTINGS,
   EGYPT_AND_HARAMAIN_CITIES,
@@ -150,78 +154,6 @@ function deriveSessionSecret(): string {
 
 const SESSION_SECRET = deriveSessionSecret();
 
-const DEFAULT_POSTS: StoredPost[] = [
-  {
-    id: 'starter-1',
-    title: 'دعاء راحة القلب وانشراح الصدر',
-    body: 'اللهم إني أسألك راحةً في القلب، وسكينةً في النفس، وطمأنينةً لا تزول، وقرباً منك يا أرحم الراحمين. اللهم اهدِ قلوبنا وسدّد خطانا واجعل القرآن ربيع قلوبنا ونور صدورنا.',
-    category: 'أدعية',
-    reference: 'أدعية مأثورة',
-    is_published: true,
-    created_at: new Date().toISOString(),
-    updated_at: new Date().toISOString(),
-  },
-  {
-    id: 'starter-2',
-    title: 'ألا بذكر الله تطمئن القلوب',
-    body: '﴿ الَّذِينَ آمَنُوا وَتَطْمَئِنُّ قُلُوبُهُم بِذِكْرِ اللَّهِ ۗ أَلَا بِذِكْرِ اللَّهِ تَطْمَئِنُّ الْقُلُوبُ ﴾',
-    category: 'آيات قرآنية',
-    reference: 'سورة الرعد — الآية ٢٨',
-    is_published: true,
-    created_at: new Date().toISOString(),
-    updated_at: new Date().toISOString(),
-  },
-  {
-    id: 'starter-3',
-    title: 'سيد الاستغفار',
-    body: 'اللهم أنت ربي لا إله إلا أنت، خلقتني وأنا عبدك، وأنا على عهدك ووعدك ما استطعت، أعوذ بك من شر ما صنعت، أبوء لك بنعمتك عليّ، وأبوء بذنبي فاغفر لي فإنه لا يغفر الذنوب إلا أنت.',
-    category: 'أذكار',
-    reference: 'صحيح البخاري',
-    is_published: true,
-    created_at: new Date().toISOString(),
-    updated_at: new Date().toISOString(),
-  },
-  {
-    id: 'starter-4',
-    title: 'أحب الأعمال إلى الله أدومها',
-    body: 'قال رسول الله ﷺ: «أَحَبُّ الأَعْمَالِ إِلَى اللَّهِ تَعَالَى أَدْوَمُهَا وَإِنْ قَلَّ».',
-    category: 'أحاديث',
-    reference: 'متفق عليه — رواه البخاري ومسلم',
-    is_published: true,
-    created_at: new Date().toISOString(),
-    updated_at: new Date().toISOString(),
-  },
-  {
-    id: 'starter-5',
-    title: 'من قصة نبي الله يونس عليه السلام في الظلمات',
-    body: 'حين ابتلع الحوت نبي الله يونس عليه السلام في ظلمات البحر والليل والبطن، لم ينقطع أمله بالله، بل نادى من أعماق قلبه: ﴿ لَّا إِلَٰهَ إِلَّا أَنتَ سُبْحَانَكَ إِنِّي كُنتُ مِنَ الظَّالِمِينَ ﴾. فاستجاب الله له ونجّاه من الغمّ، ليعلمنا أن التوحيد والاعتراف والتسبيح مفاتيح الفرج مهما اشتدت الكروب.',
-    category: 'قصص الأنبياء',
-    reference: 'سورة الأنبياء — عبرة قرآنية',
-    is_published: true,
-    created_at: new Date().toISOString(),
-    updated_at: new Date().toISOString(),
-  },
-  {
-    id: 'starter-6',
-    title: 'السكينة تبدأ بالرضا',
-    body: 'كلما سار العبد إلى ربه بقلبٍ راضٍ بما قسمه الله له، أبدله الله سعةً في الصدر وبركةً في الوقت ونوراً في البصيرة لا يشتريه مال الدنيا.',
-    category: 'خواطر إيمانية',
-    reference: 'تأملات يومية',
-    is_published: true,
-    created_at: new Date().toISOString(),
-    updated_at: new Date().toISOString(),
-  },
-];
-
-const DEFAULT_NOTICES: StoredNotice[] = [
-  {
-    id: 'notice-starter-1',
-    title: 'مرحباً بك في منصة زاد المسلم',
-    body: 'تذكّر وردك اليومي من أذكار الصباح والمساء، واحفظ ما يلامس قلبك في المفضلة للعودة إليه في أي وقت.',
-    created_at: new Date().toISOString(),
-  },
-];
-
 let memoryAuthStore: AdminAuthStore = { passcodeHash: null };
 let memoryMembersStore: MembersStore = { members: [] };
 let memoryContentStore: ContentStore = {
@@ -325,8 +257,40 @@ function saveMembersStore(next: MembersStore): void {
 
 function getContentStore(): ContentStore {
   const loaded = readJsonStore<ContentStore>('content-store.json', memoryContentStore);
-  memoryContentStore = loaded;
-  return loaded;
+  const existing = Array.isArray(loaded.posts) ? loaded.posts : [];
+  const defaultById = new Map(DEFAULT_POSTS.map((p) => [p.id, p]));
+  const defaultByTitle = new Map(DEFAULT_POSTS.map((p) => [p.title, p]));
+
+  // Upgrade any built-in starter entries to the latest expanded 50-page version
+  const upgradedExisting = existing.map((item) => {
+    const updatedStarter = defaultById.get(item.id) || defaultByTitle.get(item.title);
+    if (updatedStarter && updatedStarter.body.length >= item.body.length) {
+      return {
+        ...item,
+        title: updatedStarter.title,
+        body: updatedStarter.body,
+        reference: updatedStarter.reference,
+      };
+    }
+    return item;
+  });
+
+  const existingIds = new Set(upgradedExisting.map((p) => p.id));
+  const existingTitles = new Set(upgradedExisting.map((p) => p.title));
+  const missingDefaults = DEFAULT_POSTS.filter(
+    (p) => !existingIds.has(p.id) && !existingTitles.has(p.title)
+  );
+  const mergedPosts = [...upgradedExisting, ...missingDefaults];
+
+  const normalized: ContentStore = {
+    posts: mergedPosts,
+    notices:
+      Array.isArray(loaded.notices) && loaded.notices.length > 0
+        ? loaded.notices
+        : [...DEFAULT_NOTICES],
+  };
+  memoryContentStore = normalized;
+  return normalized;
 }
 
 function saveContentStore(next: ContentStore): void {
@@ -996,14 +960,61 @@ export function createApiRouter(): express.Router {
         if (!pErr && !nErr) {
           const dbPosts = posts ?? [];
           const dbNotices = notices ?? [];
+          let resolvedPosts = dbPosts;
+          if (dbPosts.length === 0) {
+            resolvedPosts = DEFAULT_POSTS.map((p) => ({ ...p, isSample: true }));
+          } else {
+            const defaultById = new Map(DEFAULT_POSTS.map((p) => [p.id, p]));
+            const defaultByTitle = new Map(DEFAULT_POSTS.map((p) => [p.title, p]));
+            const upgradedDbPosts = dbPosts.map((p) => {
+              const starter =
+                defaultById.get(String(p.id || '')) ||
+                defaultByTitle.get(String(p.title || ''));
+              if (
+                starter &&
+                starter.category === 'قصص الأنبياء' &&
+                !String(p.body || '').includes('=== الصفحة ٥٠') &&
+                starter.body.length > String(p.body || '').length
+              ) {
+                return {
+                  ...p,
+                  title: starter.title,
+                  body: starter.body,
+                  reference: starter.reference,
+                  isSample: true,
+                };
+              }
+              return p;
+            });
+
+            const fiftyPageProphets = upgradedDbPosts.filter(
+              (p) =>
+                p.category === 'قصص الأنبياء' &&
+                String(p.body || '').includes('=== الصفحة ٥٠')
+            ).length;
+            const duaCount = upgradedDbPosts.filter(
+              (p) => p.category === 'أدعية'
+            ).length;
+            if (fiftyPageProphets < 25 || duaCount < 8) {
+              const existingIds = new Set(
+                upgradedDbPosts.map((p) => String(p.id || ''))
+              );
+              const existingTitles = new Set(
+                upgradedDbPosts.map((p) => String(p.title || ''))
+              );
+              const curatedExtras = DEFAULT_POSTS.filter(
+                (p) => !existingIds.has(p.id) && !existingTitles.has(p.title)
+              ).map((p) => ({ ...p, isSample: true }));
+              resolvedPosts = [...upgradedDbPosts, ...curatedExtras];
+            } else {
+              resolvedPosts = upgradedDbPosts;
+            }
+          }
           res.json({
             source: 'supabase',
             hasDatabasePosts: dbPosts.length > 0,
-            posts:
-              dbPosts.length > 0
-                ? dbPosts
-                : DEFAULT_POSTS.map((p) => ({ ...p, isSample: true })),
-            notices: dbNotices,
+            posts: resolvedPosts,
+            notices: dbNotices.length > 0 ? dbNotices : DEFAULT_NOTICES,
           });
           return;
         }
@@ -2023,14 +2034,18 @@ export function createApiRouter(): express.Router {
     res.status(201).json({ post: createdPost, broadcast });
   });
 
-  // Admin: seed starter posts into Supabase
+  // Admin: seed starter posts into Supabase (inserts only missing curated items)
   router.post(
     '/admin/posts/seed',
     requireAdmin,
     async (_req: Request, res: Response) => {
       const sb = getSupabaseAdminClient();
       if (sb) {
-        const rows = DEFAULT_POSTS.map(
+        const { data: existingRows } = await sb.from('posts').select('title');
+        const existingTitles = new Set(
+          (existingRows || []).map((r) => String((r as { title?: string }).title || ''))
+        );
+        const rows = DEFAULT_POSTS.filter((p) => !existingTitles.has(p.title)).map(
           ({ title, body, category, reference, is_published }) => ({
             title,
             body,
@@ -2039,20 +2054,24 @@ export function createApiRouter(): express.Router {
             is_published,
           })
         );
-        const { error } = await sb.from('posts').insert(rows);
-        if (error) {
-          res.status(500).json({ error: error.message });
-          return;
+        if (rows.length > 0) {
+          const { error } = await sb.from('posts').insert(rows);
+          if (error) {
+            res.status(500).json({ error: error.message });
+            return;
+          }
         }
-        res.status(201).json({ ok: true });
+        res.status(201).json({ ok: true, inserted: rows.length });
         return;
       }
 
       const store = getContentStore();
-      if (store.posts.length === 0) {
-        saveContentStore({ ...store, posts: [...DEFAULT_POSTS] });
+      const existingTitles = new Set(store.posts.map((p) => p.title));
+      const missing = DEFAULT_POSTS.filter((p) => !existingTitles.has(p.title));
+      if (missing.length > 0) {
+        saveContentStore({ ...store, posts: [...store.posts, ...missing] });
       }
-      res.status(201).json({ ok: true });
+      res.status(201).json({ ok: true, inserted: missing.length });
     }
   );
 
@@ -2984,6 +3003,32 @@ export function createApiRouter(): express.Router {
     }
   });
 
+  router.get('/quran/locate', async (req: Request, res: Response) => {
+    const rawMode = String(req.query.mode || 'ayah');
+    const mode =
+      rawMode === 'surah' ||
+      rawMode === 'juz' ||
+      rawMode === 'hizbQuarter' ||
+      rawMode === 'ayah'
+        ? rawMode
+        : 'ayah';
+    const value = req.query.value !== undefined ? Number(req.query.value) : undefined;
+    const surah = req.query.surah !== undefined ? Number(req.query.surah) : undefined;
+    const ayah = req.query.ayah !== undefined ? Number(req.query.ayah) : undefined;
+
+    try {
+      const located = await locateQuranPage({ mode, value, surah, ayah });
+      res.json(located);
+    } catch (err: unknown) {
+      res.status(502).json({
+        error:
+          err instanceof Error
+            ? `تعذر تحديد موضع الصفحة: ${err.message}`
+            : 'تعذر تحديد موضع الصفحة.',
+      });
+    }
+  });
+
   router.get('/quran/tafsir', async (req: Request, res: Response) => {
     const surah = Number(req.query.surah || 0);
     const ayah = Number(req.query.ayah || 0);
@@ -3056,11 +3101,24 @@ export function createApiRouter(): express.Router {
       return;
     }
 
+    const store = getQuranUsersStore();
+    const bucket = getOrInitUserBucket(store, userIdentifier);
+
     if (sb) {
       try {
         const sbData = await loadQuranUserDataFromSupabase(sb, userIdentifier);
         if (sbData) {
-          res.json({ ...sbData, source: 'supabase' });
+          const seenIds = new Set(sbData.bookmarks.map((b) => b.id));
+          const extraBookmarks = bucket.bookmarks.filter((b) => !seenIds.has(b.id));
+          const mergedBookmarks = [...extraBookmarks, ...sbData.bookmarks].sort(
+            (a, b) =>
+              new Date(b.created_at).getTime() - new Date(a.created_at).getTime()
+          );
+          res.json({
+            ...sbData,
+            bookmarks: mergedBookmarks,
+            source: 'supabase',
+          });
           return;
         }
       } catch {
@@ -3068,8 +3126,6 @@ export function createApiRouter(): express.Router {
       }
     }
 
-    const store = getQuranUsersStore();
-    const bucket = getOrInitUserBucket(store, userIdentifier);
     res.json({ ...bucket, source: 'server-store' });
   });
 
@@ -3159,6 +3215,10 @@ export function createApiRouter(): express.Router {
       typeof body.surah_name === 'string' ? body.surah_name.trim().slice(0, 100) : '';
     const ayahText =
       typeof body.ayah_text === 'string' ? body.ayah_text.trim().slice(0, 2000) : '';
+    const title =
+      typeof body.title === 'string' && body.title.trim()
+        ? body.title.trim().slice(0, 120)
+        : null;
     const note =
       typeof body.note === 'string' && body.note.trim()
         ? body.note.trim().slice(0, 400)
@@ -3179,6 +3239,7 @@ export function createApiRouter(): express.Router {
 
     const record = {
       id: makeBookmarkOrFavoriteId(),
+      title,
       surah_number: surahNumber,
       surah_name: surahName,
       ayah_number: ayahNumber,
@@ -3193,42 +3254,229 @@ export function createApiRouter(): express.Router {
       try {
         const { data, error } = await sb
           .from('quran_bookmarks')
-          .upsert(
-            {
-              user_identifier: userIdentifier,
-              surah_number: record.surah_number,
-              surah_name: record.surah_name,
-              ayah_number: record.ayah_number,
-              page_number: record.page_number,
-              juz_number: record.juz_number,
-              ayah_text: record.ayah_text,
-              note: record.note,
-            },
-            { onConflict: 'user_identifier,surah_number,ayah_number' }
-          )
+          .insert({
+            id: record.id,
+            user_identifier: userIdentifier,
+            title: record.title,
+            surah_number: record.surah_number,
+            surah_name: record.surah_name,
+            ayah_number: record.ayah_number,
+            page_number: record.page_number,
+            juz_number: record.juz_number,
+            ayah_text: record.ayah_text,
+            note: record.note,
+          })
           .select('*')
           .single();
         if (!error && data) {
-          res.json({ ok: true, bookmark: data, source: 'supabase' });
+          const unpacked = unpackBookmarkTitleAndNote(
+            (data as { title?: string | null }).title,
+            (data as { note?: string | null }).note
+          );
+          res.json({
+            ok: true,
+            bookmark: { ...data, title: unpacked.title ?? record.title, note: unpacked.note },
+            source: 'supabase',
+          });
+          return;
+        }
+
+        // Fallback if remote Supabase table hasn't been migrated with `title` column yet
+        const packedNote = packBookmarkTitleNoteFallback(record.title, record.note);
+        const { data: fallbackData, error: fallbackErr } = await sb
+          .from('quran_bookmarks')
+          .insert({
+            id: record.id,
+            user_identifier: userIdentifier,
+            surah_number: record.surah_number,
+            surah_name: record.surah_name,
+            ayah_number: record.ayah_number,
+            page_number: record.page_number,
+            juz_number: record.juz_number,
+            ayah_text: record.ayah_text,
+            note: packedNote,
+          })
+          .select('*')
+          .single();
+        if (!fallbackErr && fallbackData) {
+          const unpacked = unpackBookmarkTitleAndNote(null, (fallbackData as { note?: string | null }).note);
+          res.json({
+            ok: true,
+            bookmark: { ...fallbackData, title: unpacked.title ?? record.title, note: unpacked.note },
+            source: 'supabase',
+          });
           return;
         }
       } catch {
-        // Fall back to server store
+        // Fall back to server store seamlessly
       }
     }
 
     const store = getQuranUsersStore();
     const bucket = getOrInitUserBucket(store, userIdentifier);
-    const filtered = bucket.bookmarks.filter(
-      (b) => !(b.surah_number === surahNumber && b.ayah_number === ayahNumber)
-    );
     store.users[userIdentifier] = {
       ...bucket,
-      bookmarks: [record, ...filtered],
+      bookmarks: [record, ...bucket.bookmarks],
     };
     saveQuranUsersStore(store);
     res.json({ ok: true, bookmark: record, source: 'server-store' });
   });
+
+  router.patch('/quran/bookmarks/:id', async (req: Request, res: Response) => {
+    const sb = getSupabaseAdminClient();
+    const userIdentifier = await resolveQuranUserIdentifier(req, sb);
+    if (!userIdentifier) {
+      res.status(401).json({ error: 'يرجى تسجيل الدخول.' });
+      return;
+    }
+
+    const bookmarkId = String(req.params.id || '').trim();
+    if (!bookmarkId || bookmarkId.length > 100) {
+      res.status(400).json({ error: 'معرف العلامة المرجعية غير صالح.' });
+      return;
+    }
+
+    const body = (req.body || {}) as Record<string, unknown>;
+    const hasTitle = Object.prototype.hasOwnProperty.call(body, 'title');
+    const hasNote = Object.prototype.hasOwnProperty.call(body, 'note');
+    const nextTitle =
+      hasTitle && typeof body.title === 'string' && body.title.trim()
+        ? body.title.trim().slice(0, 120)
+        : hasTitle
+        ? null
+        : undefined;
+    const nextNote =
+      hasNote && typeof body.note === 'string' && body.note.trim()
+        ? body.note.trim().slice(0, 400)
+        : hasNote
+        ? null
+        : undefined;
+
+    if (sb) {
+      try {
+        const { data: existing } = await sb
+          .from('quran_bookmarks')
+          .select('*')
+          .eq('id', bookmarkId)
+          .eq('user_identifier', userIdentifier)
+          .maybeSingle();
+
+        if (existing) {
+          const unpacked = unpackBookmarkTitleAndNote(
+            (existing as { title?: string | null }).title,
+            (existing as { note?: string | null }).note
+          );
+          const mergedTitle = nextTitle !== undefined ? nextTitle : unpacked.title;
+          const mergedNote = nextNote !== undefined ? nextNote : unpacked.note;
+
+          const { data: updated, error: updErr } = await sb
+            .from('quran_bookmarks')
+            .update({ title: mergedTitle, note: mergedNote })
+            .eq('id', bookmarkId)
+            .eq('user_identifier', userIdentifier)
+            .select('*')
+            .single();
+
+          if (!updErr && updated) {
+            res.json({
+              ok: true,
+              bookmark: { ...updated, title: mergedTitle, note: mergedNote },
+              source: 'supabase',
+            });
+            return;
+          }
+
+          const packed = packBookmarkTitleNoteFallback(mergedTitle, mergedNote);
+          const { data: fbUpdated, error: fbErr } = await sb
+            .from('quran_bookmarks')
+            .update({ note: packed })
+            .eq('id', bookmarkId)
+            .eq('user_identifier', userIdentifier)
+            .select('*')
+            .single();
+
+          if (!fbErr && fbUpdated) {
+            res.json({
+              ok: true,
+              bookmark: { ...fbUpdated, title: mergedTitle, note: mergedNote },
+              source: 'supabase',
+            });
+            return;
+          }
+        }
+      } catch {
+        // Fall through to server store
+      }
+    }
+
+    const store = getQuranUsersStore();
+    const bucket = getOrInitUserBucket(store, userIdentifier);
+    let updatedItem = null;
+    const nextBookmarks = bucket.bookmarks.map((b) => {
+      if (b.id !== bookmarkId) return b;
+      updatedItem = {
+        ...b,
+        title: nextTitle !== undefined ? nextTitle : b.title ?? null,
+        note: nextNote !== undefined ? nextNote : b.note ?? null,
+      };
+      return updatedItem;
+    });
+
+    if (!updatedItem) {
+      res.status(404).json({ error: 'العلامة المرجعية غير موجودة.' });
+      return;
+    }
+
+    store.users[userIdentifier] = { ...bucket, bookmarks: nextBookmarks };
+    saveQuranUsersStore(store);
+    res.json({ ok: true, bookmark: updatedItem, source: 'server-store' });
+  });
+
+  router.delete(
+    '/quran/bookmarks/id/:id',
+    async (req: Request, res: Response) => {
+      const sb = getSupabaseAdminClient();
+      const userIdentifier = await resolveQuranUserIdentifier(req, sb);
+      if (!userIdentifier) {
+        res.status(401).json({ error: 'يرجى تسجيل الدخول.' });
+        return;
+      }
+
+      const bookmarkId = String(req.params.id || '').trim();
+      if (!bookmarkId || bookmarkId.length > 100) {
+        res.status(400).json({ error: 'معرف العلامة المرجعية غير صالح.' });
+        return;
+      }
+
+      let deletedInSupabase = false;
+      if (sb) {
+        try {
+          const { error } = await sb
+            .from('quran_bookmarks')
+            .delete()
+            .eq('user_identifier', userIdentifier)
+            .eq('id', bookmarkId);
+          if (!error) {
+            deletedInSupabase = true;
+          }
+        } catch {
+          // Fall back to server store
+        }
+      }
+
+      const store = getQuranUsersStore();
+      const bucket = getOrInitUserBucket(store, userIdentifier);
+      store.users[userIdentifier] = {
+        ...bucket,
+        bookmarks: bucket.bookmarks.filter((b) => b.id !== bookmarkId),
+      };
+      saveQuranUsersStore(store);
+      res.json({
+        ok: true,
+        source: deletedInSupabase ? 'supabase' : 'server-store',
+      });
+    }
+  );
 
   router.delete(
     '/quran/bookmarks/:surah/:ayah',
@@ -3247,6 +3495,7 @@ export function createApiRouter(): express.Router {
         return;
       }
 
+      let deletedInSupabase = false;
       if (sb) {
         try {
           const { error } = await sb
@@ -3256,8 +3505,7 @@ export function createApiRouter(): express.Router {
             .eq('surah_number', surah)
             .eq('ayah_number', ayah);
           if (!error) {
-            res.json({ ok: true, source: 'supabase' });
-            return;
+            deletedInSupabase = true;
           }
         } catch {
           // Fall back to server store
@@ -3273,7 +3521,10 @@ export function createApiRouter(): express.Router {
         ),
       };
       saveQuranUsersStore(store);
-      res.json({ ok: true, source: 'server-store' });
+      res.json({
+        ok: true,
+        source: deletedInSupabase ? 'supabase' : 'server-store',
+      });
     }
   );
 

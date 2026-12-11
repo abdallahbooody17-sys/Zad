@@ -19,6 +19,15 @@ export interface QuranSegmentResponse {
   ayahs: QuranAyah[];
 }
 
+export interface LocatedQuranPage {
+  page: number;
+  surahNumber: number;
+  surahName: string;
+  ayahNumber: number;
+  juz: number;
+  hizbQuarter: number;
+}
+
 interface LocalQuranUserState {
   progress: QuranReadingProgress | null;
   bookmarks: QuranBookmark[];
@@ -30,6 +39,13 @@ const META_STORAGE_KEY = 'zad_quran_meta_v1';
 
 function ayahKey(surahNumber: number, ayahNumber: number): string {
   return `${surahNumber}:${ayahNumber}`;
+}
+
+function generateTempId(prefix: string): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return `${prefix}-${crypto.randomUUID()}`;
+  }
+  return `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 9)}`;
 }
 
 export function useQuranData(
@@ -72,8 +88,10 @@ export function useQuranData(
       settings: { ...DEFAULT_QURAN_SETTINGS },
     };
   });
+  const [userDataLoaded, setUserDataLoaded] = useState(false);
 
   const segmentCacheRef = useRef<Map<string, QuranSegmentResponse>>(new Map());
+  const locateCacheRef = useRef<Map<string, LocatedQuranPage>>(new Map());
 
   const persistLocalUserState = useCallback(
     (next: LocalQuranUserState) => {
@@ -90,7 +108,9 @@ export function useQuranData(
     setMetaLoading(true);
     setMetaError(null);
     try {
-      const res = await fetch('/api/quran/meta');
+      const res = await fetch('/api/quran/meta', {
+        credentials: 'same-origin',
+      });
       if (!res.ok) {
         const err = (await res.json().catch(() => ({}))) as { error?: string };
         throw new Error(err.error || 'تعذر تحميل فهرس القرآن الكريم.');
@@ -118,22 +138,43 @@ export function useQuranData(
   const loadUserData = useCallback(async () => {
     try {
       const headers = await getAuthHeaders();
-      const res = await fetch('/api/quran/user-data', { headers });
-      if (!res.ok) return;
-      const data = (await res.json()) as Partial<LocalQuranUserState>;
-      const next: LocalQuranUserState = {
-        progress: data.progress ?? null,
-        bookmarks: Array.isArray(data.bookmarks) ? data.bookmarks : [],
-        favorites: Array.isArray(data.favorites) ? data.favorites : [],
-        settings: {
-          ...DEFAULT_QURAN_SETTINGS,
-          ...(data.settings || {}),
+      const res = await fetch('/api/quran/user-data', {
+        credentials: 'same-origin',
+        cache: 'no-store',
+        headers: {
+          'X-Requested-With': 'XMLHttpRequest',
+          ...headers,
         },
-      };
-      setUserState(next);
-      persistLocalUserState(next);
+      });
+      if (!res.ok) {
+        setUserDataLoaded(true);
+        return;
+      }
+      const data = (await res.json()) as Partial<LocalQuranUserState>;
+      setUserState((prev) => {
+        const serverBookmarks = Array.isArray(data.bookmarks) ? data.bookmarks : [];
+        const serverIds = new Set(serverBookmarks.map((b) => b.id));
+        const pendingLocal = prev.bookmarks.filter(
+          (b) => b.id.startsWith('local-') && !serverIds.has(b.id)
+        );
+        const mergedBookmarks = [...pendingLocal, ...serverBookmarks];
+
+        const next: LocalQuranUserState = {
+          progress: data.progress ?? prev.progress ?? null,
+          bookmarks: mergedBookmarks,
+          favorites: Array.isArray(data.favorites) ? data.favorites : prev.favorites,
+          settings: {
+            ...DEFAULT_QURAN_SETTINGS,
+            ...(data.settings || prev.settings || {}),
+          },
+        };
+        persistLocalUserState(next);
+        return next;
+      });
     } catch {
       // Keep local cache if offline
+    } finally {
+      setUserDataLoaded(true);
     }
   }, [getAuthHeaders, persistLocalUserState]);
 
@@ -160,19 +201,53 @@ export function useQuranData(
       const res = await fetch(
         `/api/quran/read?mode=${encodeURIComponent(mode)}&value=${value}&withTranslation=${
           withTranslation ? '1' : '0'
-        }`
+        }`,
+        { credentials: 'same-origin' }
       );
       if (!res.ok) {
         const err = (await res.json().catch(() => ({}))) as { error?: string };
         throw new Error(err.error || 'تعذر تحميل الآيات الكريمة.');
       }
       const data = (await res.json()) as QuranSegmentResponse;
-      if (segmentCacheRef.current.size > 40) {
+      if (segmentCacheRef.current.size > 60) {
         const first = segmentCacheRef.current.keys().next().value;
         if (first) segmentCacheRef.current.delete(first);
       }
       segmentCacheRef.current.set(cacheKey, data);
       return data;
+    },
+    []
+  );
+
+  const locatePage = useCallback(
+    async (params: {
+      mode?: 'surah' | 'juz' | 'hizbQuarter' | 'ayah';
+      value?: number;
+      surah?: number;
+      ayah?: number;
+    }): Promise<LocatedQuranPage> => {
+      const cacheKey = `${params.mode || 'ayah'}:${params.value || ''}:${
+        params.surah || ''
+      }:${params.ayah || ''}`;
+      const hit = locateCacheRef.current.get(cacheKey);
+      if (hit) return hit;
+
+      const qs = new URLSearchParams();
+      if (params.mode) qs.set('mode', params.mode);
+      if (params.value !== undefined) qs.set('value', String(params.value));
+      if (params.surah !== undefined) qs.set('surah', String(params.surah));
+      if (params.ayah !== undefined) qs.set('ayah', String(params.ayah));
+
+      const res = await fetch(`/api/quran/locate?${qs.toString()}`, {
+        credentials: 'same-origin',
+      });
+      if (!res.ok) {
+        const err = (await res.json().catch(() => ({}))) as { error?: string };
+        throw new Error(err.error || 'تعذر تحديد موضع الصفحة.');
+      }
+      const located = (await res.json()) as LocatedQuranPage;
+      locateCacheRef.current.set(cacheKey, located);
+      return located;
     },
     []
   );
@@ -200,7 +275,12 @@ export function useQuranData(
         const headers = await getAuthHeaders();
         await fetch('/api/quran/progress', {
           method: 'PUT',
-          headers: { 'Content-Type': 'application/json', ...headers },
+          credentials: 'same-origin',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Requested-With': 'XMLHttpRequest',
+            ...headers,
+          },
           body: JSON.stringify(nextProgress),
         });
       } catch {
@@ -210,65 +290,32 @@ export function useQuranData(
     [getAuthHeaders, persistLocalUserState]
   );
 
-  const toggleBookmark = useCallback(
-    async (ayah: QuranAyah, note?: string): Promise<'added' | 'removed'> => {
-      const exists = userState.bookmarks.some(
-        (b) =>
-          b.surah_number === ayah.surahNumber &&
-          b.ayah_number === ayah.numberInSurah
-      );
-
-      if (exists && note === undefined) {
-        setUserState((prev) => {
-          const next = {
-            ...prev,
-            bookmarks: prev.bookmarks.filter(
-              (b) =>
-                !(
-                  b.surah_number === ayah.surahNumber &&
-                  b.ayah_number === ayah.numberInSurah
-                )
-            ),
-          };
-          persistLocalUserState(next);
-          return next;
-        });
-
-        try {
-          const headers = await getAuthHeaders();
-          await fetch(
-            `/api/quran/bookmarks/${ayah.surahNumber}/${ayah.numberInSurah}`,
-            { method: 'DELETE', headers }
-          );
-        } catch {
-          // Offline-safe
-        }
-        return 'removed';
-      }
+  const addBookmark = useCallback(
+    async (
+      ayah: QuranAyah,
+      options?: { title?: string; note?: string }
+    ): Promise<QuranBookmark> => {
+      const tempId = generateTempId('local-bm');
+      const trimmedTitle = options?.title?.trim() || null;
+      const trimmedNote = options?.note?.trim() || null;
 
       const optimisticBookmark: QuranBookmark = {
-        id: `bm-${ayah.surahNumber}-${ayah.numberInSurah}`,
+        id: tempId,
+        title: trimmedTitle,
         surah_number: ayah.surahNumber,
         surah_name: ayah.surahName,
         ayah_number: ayah.numberInSurah,
         page_number: ayah.page,
         juz_number: ayah.juz,
         ayah_text: ayah.text,
-        note: note?.trim() ? note.trim() : null,
+        note: trimmedNote,
         created_at: new Date().toISOString(),
       };
 
       setUserState((prev) => {
-        const filtered = prev.bookmarks.filter(
-          (b) =>
-            !(
-              b.surah_number === ayah.surahNumber &&
-              b.ayah_number === ayah.numberInSurah
-            )
-        );
         const next = {
           ...prev,
-          bookmarks: [optimisticBookmark, ...filtered],
+          bookmarks: [optimisticBookmark, ...prev.bookmarks],
         };
         persistLocalUserState(next);
         return next;
@@ -276,17 +323,144 @@ export function useQuranData(
 
       try {
         const headers = await getAuthHeaders();
-        await fetch('/api/quran/bookmarks', {
+        const res = await fetch('/api/quran/bookmarks', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json', ...headers },
+          credentials: 'same-origin',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Requested-With': 'XMLHttpRequest',
+            ...headers,
+          },
           body: JSON.stringify(optimisticBookmark),
+        });
+
+        if (res.ok) {
+          const data = (await res.json()) as { bookmark?: QuranBookmark };
+          if (data.bookmark) {
+            const saved = data.bookmark;
+            setUserState((prev) => {
+              const next = {
+                ...prev,
+                bookmarks: prev.bookmarks.map((b) =>
+                  b.id === tempId ? saved : b
+                ),
+              };
+              persistLocalUserState(next);
+              return next;
+            });
+            return saved;
+          }
+        }
+      } catch {
+        // Offline-safe: retained in localStorage with local- prefix so loadUserData keeps it
+      }
+      return optimisticBookmark;
+    },
+    [getAuthHeaders, persistLocalUserState]
+  );
+
+  const updateBookmark = useCallback(
+    async (
+      id: string,
+      patch: { title?: string | null; note?: string | null }
+    ) => {
+      setUserState((prev) => {
+        const next = {
+          ...prev,
+          bookmarks: prev.bookmarks.map((b) =>
+            b.id === id
+              ? {
+                  ...b,
+                  title: patch.title !== undefined ? patch.title : b.title,
+                  note: patch.note !== undefined ? patch.note : b.note,
+                }
+              : b
+          ),
+        };
+        persistLocalUserState(next);
+        return next;
+      });
+
+      if (id.startsWith('local-')) return;
+
+      try {
+        const headers = await getAuthHeaders();
+        await fetch(`/api/quran/bookmarks/${encodeURIComponent(id)}`, {
+          method: 'PATCH',
+          credentials: 'same-origin',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Requested-With': 'XMLHttpRequest',
+            ...headers,
+          },
+          body: JSON.stringify(patch),
         });
       } catch {
         // Offline-safe
       }
+    },
+    [getAuthHeaders, persistLocalUserState]
+  );
+
+  const removeBookmarkById = useCallback(
+    async (id: string) => {
+      setUserState((prev) => {
+        const next = {
+          ...prev,
+          bookmarks: prev.bookmarks.filter((b) => b.id !== id),
+        };
+        persistLocalUserState(next);
+        return next;
+      });
+
+      if (id.startsWith('local-')) return;
+
+      try {
+        const headers = await getAuthHeaders();
+        await fetch(`/api/quran/bookmarks/id/${encodeURIComponent(id)}`, {
+          method: 'DELETE',
+          credentials: 'same-origin',
+          headers: {
+            'X-Requested-With': 'XMLHttpRequest',
+            ...headers,
+          },
+        });
+      } catch {
+        // Offline-safe
+      }
+    },
+    [getAuthHeaders, persistLocalUserState]
+  );
+
+  const toggleBookmark = useCallback(
+    async (
+      ayah: QuranAyah,
+      note?: string,
+      title?: string
+    ): Promise<'added' | 'removed'> => {
+      const existing = userState.bookmarks.find(
+        (b) =>
+          b.surah_number === ayah.surahNumber &&
+          b.ayah_number === ayah.numberInSurah
+      );
+
+      if (existing && note === undefined && title === undefined) {
+        await removeBookmarkById(existing.id);
+        return 'removed';
+      }
+
+      if (existing) {
+        await updateBookmark(existing.id, {
+          title: title !== undefined ? title.trim() || null : existing.title ?? null,
+          note: note !== undefined ? note.trim() || null : existing.note ?? null,
+        });
+        return 'added';
+      }
+
+      await addBookmark(ayah, { title, note });
       return 'added';
     },
-    [getAuthHeaders, persistLocalUserState, userState.bookmarks]
+    [addBookmark, removeBookmarkById, updateBookmark, userState.bookmarks]
   );
 
   const removeBookmark = useCallback(
@@ -307,7 +481,11 @@ export function useQuranData(
         const headers = await getAuthHeaders();
         await fetch(`/api/quran/bookmarks/${surahNumber}/${ayahNumber}`, {
           method: 'DELETE',
-          headers,
+          credentials: 'same-origin',
+          headers: {
+            'X-Requested-With': 'XMLHttpRequest',
+            ...headers,
+          },
         });
       } catch {
         // Offline-safe
@@ -344,7 +522,14 @@ export function useQuranData(
           const headers = await getAuthHeaders();
           await fetch(
             `/api/quran/favorites/${ayah.surahNumber}/${ayah.numberInSurah}`,
-            { method: 'DELETE', headers }
+            {
+              method: 'DELETE',
+              credentials: 'same-origin',
+              headers: {
+                'X-Requested-With': 'XMLHttpRequest',
+                ...headers,
+              },
+            }
           );
         } catch {
           // Offline-safe
@@ -376,7 +561,12 @@ export function useQuranData(
         const headers = await getAuthHeaders();
         await fetch('/api/quran/favorites', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json', ...headers },
+          credentials: 'same-origin',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Requested-With': 'XMLHttpRequest',
+            ...headers,
+          },
           body: JSON.stringify(optimisticFav),
         });
       } catch {
@@ -404,7 +594,12 @@ export function useQuranData(
         const headers = await getAuthHeaders();
         await fetch('/api/quran/settings', {
           method: 'PUT',
-          headers: { 'Content-Type': 'application/json', ...headers },
+          credentials: 'same-origin',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Requested-With': 'XMLHttpRequest',
+            ...headers,
+          },
           body: JSON.stringify(mergedSettings),
         });
       } catch {
@@ -430,19 +625,33 @@ export function useQuranData(
     return map;
   }, [userState.bookmarks]);
 
+  const pageBookmarkCountMap = useMemo(() => {
+    const map = new Map<number, number>();
+    for (const b of userState.bookmarks) {
+      map.set(b.page_number, (map.get(b.page_number) || 0) + 1);
+    }
+    return map;
+  }, [userState.bookmarks]);
+
   return {
     meta,
     metaLoading,
     metaError,
     reloadMeta: loadMeta,
+    userDataLoaded,
     progress: userState.progress,
     bookmarks: userState.bookmarks,
     favorites: userState.favorites,
     settings: userState.settings,
     favoriteKeys,
     bookmarkMap,
+    pageBookmarkCountMap,
     readSegment,
+    locatePage,
     saveProgress,
+    addBookmark,
+    updateBookmark,
+    removeBookmarkById,
     toggleBookmark,
     removeBookmark,
     toggleFavoriteAyah,
