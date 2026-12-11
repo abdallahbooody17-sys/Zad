@@ -22,6 +22,16 @@ function getDeviceLabel(): string {
   return 'Web Browser';
 }
 
+function arrayBufferToBase64Url(buffer: ArrayBuffer | null | undefined): string | null {
+  if (!buffer) return null;
+  const bytes = new Uint8Array(buffer);
+  let binary = '';
+  for (let i = 0; i < bytes.byteLength; i += 1) {
+    binary += String.fromCharCode(bytes[i]);
+  }
+  return window.btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
 export function useWebPush(userIdentifier?: string | null) {
   const [supported, setSupported] = useState(false);
   const [isIOSNeedsInstall, setIsIOSNeedsInstall] = useState(false);
@@ -57,12 +67,19 @@ export function useWebPush(userIdentifier?: string | null) {
     setIsIOSNeedsInstall(isIOS && !isStandalone);
     setSupported(hasNotification);
 
-    if (typeof window !== 'undefined' && 'Notification' in window) {
-      setPermission(Notification.permission);
-    }
+    const currentPerm: NotificationPermission =
+      typeof window !== 'undefined' && 'Notification' in window
+        ? Notification.permission
+        : 'default';
+    setPermission(currentPerm);
+
+    let resolvedConfigured = false;
+    let resolvedKey: string | null = null;
 
     try {
-      const vapidRes = await fetch('/api/push/vapid-public-key');
+      const vapidRes = await fetch('/api/push/vapid-public-key', {
+        cache: 'no-store',
+      });
       if (vapidRes.ok) {
         const data = (await vapidRes.json()) as {
           configured?: boolean;
@@ -71,12 +88,13 @@ export function useWebPush(userIdentifier?: string | null) {
         const fallbackEnvKey =
           (import.meta.env.VITE_VAPID_PUBLIC_KEY as string | undefined)?.trim() ||
           null;
-        const resolvedKey =
+        resolvedKey =
           data.publicKey ||
           (fallbackEnvKey && !fallbackEnvKey.includes('YOUR_VAPID')
             ? fallbackEnvKey
             : null);
-        setVapidConfigured(Boolean(data.configured));
+        resolvedConfigured = Boolean(data.configured);
+        setVapidConfigured(resolvedConfigured);
         setVapidPublicKey(resolvedKey);
       } else {
         setVapidConfigured(false);
@@ -90,9 +108,59 @@ export function useWebPush(userIdentifier?: string | null) {
       return;
     }
 
+    let optedOut = false;
+    try {
+      optedOut = window.localStorage.getItem('zad_push_opted_out') === '1';
+    } catch {
+      optedOut = false;
+    }
+
     try {
       const reg = await navigator.serviceWorker.ready;
-      const existingSub = await reg.pushManager.getSubscription();
+      let existingSub = await reg.pushManager.getSubscription();
+      let oldEndpointToReplace: string | null = null;
+
+      // Repair stale subscription if server VAPID public key changed
+      if (existingSub && resolvedConfigured && resolvedKey) {
+        const subKey = arrayBufferToBase64Url(
+          existingSub.options?.applicationServerKey
+        );
+        if (subKey && subKey !== resolvedKey) {
+          oldEndpointToReplace = existingSub.endpoint;
+          await existingSub.unsubscribe().catch(() => undefined);
+          existingSub = null;
+        }
+      }
+
+      // Auto-subscribe if browser notification permission is already granted and user didn't opt out
+      if (
+        !existingSub &&
+        currentPerm === 'granted' &&
+        resolvedConfigured &&
+        resolvedKey &&
+        !optedOut
+      ) {
+        try {
+          existingSub = await reg.pushManager.subscribe({
+            userVisibleOnly: true,
+            applicationServerKey: urlBase64ToUint8Array(resolvedKey),
+          });
+          await fetch('/api/push/subscribe', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              subscription: existingSub.toJSON(),
+              oldEndpoint: oldEndpointToReplace,
+              preferences,
+              userIdentifier: userIdentifier || null,
+              deviceLabel: getDeviceLabel(),
+            }),
+          });
+        } catch {
+          // Non-fatal; user can still enable manually
+        }
+      }
+
       if (!existingSub) {
         setIsSubscribed(false);
         setCurrentEndpoint(null);
@@ -117,6 +185,19 @@ export function useWebPush(userIdentifier?: string | null) {
           setIsSubscribed(Boolean(statusData.isActive));
           if (statusData.preferences) {
             setPreferences(statusData.preferences);
+          }
+          // Refresh userIdentifier association silently when logged in
+          if (statusData.isActive && userIdentifier) {
+            void fetch('/api/push/subscribe', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                subscription: existingSub.toJSON(),
+                preferences: statusData.preferences || preferences,
+                userIdentifier,
+                deviceLabel: getDeviceLabel(),
+              }),
+            }).catch(() => undefined);
           }
         } else {
           // Re-sync browser subscription with backend if missing in DB
@@ -159,7 +240,43 @@ export function useWebPush(userIdentifier?: string | null) {
       return { ok: false, message: msg };
     }
 
-    if (!vapidConfigured || !vapidPublicKey) {
+    let resolvedConfigured = Boolean(vapidConfigured);
+    let resolvedPublicKey = vapidPublicKey;
+
+    if (!resolvedConfigured || !resolvedPublicKey) {
+      try {
+        const freshRes = await fetch('/api/push/vapid-public-key', {
+          cache: 'no-store',
+        });
+        if (freshRes.ok) {
+          const freshData = (await freshRes.json()) as {
+            configured?: boolean;
+            publicKey?: string | null;
+            reason?: string;
+          };
+          resolvedConfigured = Boolean(freshData.configured);
+          resolvedPublicKey = freshData.publicKey || null;
+          setVapidConfigured(resolvedConfigured);
+          setVapidPublicKey(resolvedPublicKey);
+          if (!resolvedConfigured && freshData.reason === 'mismatch') {
+            const msg =
+              'مفتاح VAPID العام لا يطابق المفتاح الخاص على الخادم. يرجى مراجعة إعدادات البيئة.';
+            setError(msg);
+            return { ok: false, message: msg };
+          }
+          if (!resolvedConfigured && freshData.reason === 'vite_mismatch') {
+            const msg =
+              'قيمة VITE_VAPID_PUBLIC_KEY لا تطابق VAPID_PUBLIC_KEY على الخادم.';
+            setError(msg);
+            return { ok: false, message: msg };
+          }
+        }
+      } catch {
+        // Keep current status
+      }
+    }
+
+    if (!resolvedConfigured || !resolvedPublicKey) {
       const msg =
         'مفاتيح VAPID غير مفعلة على الخادم بعد. يرجى إضافتها في إعدادات البيئة.';
       setError(msg);
@@ -182,11 +299,23 @@ export function useWebPush(userIdentifier?: string | null) {
 
       const registration = await navigator.serviceWorker.ready;
       let subscription = await registration.pushManager.getSubscription();
+      let oldEndpoint: string | null = null;
+
+      if (subscription) {
+        const subKey = arrayBufferToBase64Url(
+          subscription.options?.applicationServerKey
+        );
+        if (subKey && subKey !== resolvedPublicKey) {
+          oldEndpoint = subscription.endpoint;
+          await subscription.unsubscribe().catch(() => undefined);
+          subscription = null;
+        }
+      }
 
       if (!subscription) {
         subscription = await registration.pushManager.subscribe({
           userVisibleOnly: true,
-          applicationServerKey: urlBase64ToUint8Array(vapidPublicKey),
+          applicationServerKey: urlBase64ToUint8Array(resolvedPublicKey),
         });
       }
 
@@ -195,6 +324,7 @@ export function useWebPush(userIdentifier?: string | null) {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           subscription: subscription.toJSON(),
+          oldEndpoint,
           preferences,
           userIdentifier: userIdentifier || null,
           deviceLabel: getDeviceLabel(),
@@ -212,6 +342,11 @@ export function useWebPush(userIdentifier?: string | null) {
         return { ok: false, message: msg };
       }
 
+      try {
+        window.localStorage.removeItem('zad_push_opted_out');
+      } catch {
+        // Ignore storage errors
+      }
       setCurrentEndpoint(subscription.endpoint);
       setIsSubscribed(true);
       if (data.preferences) setPreferences(data.preferences);
@@ -249,6 +384,11 @@ export function useWebPush(userIdentifier?: string | null) {
         await existingSub.unsubscribe().catch(() => undefined);
       }
 
+      try {
+        window.localStorage.setItem('zad_push_opted_out', '1');
+      } catch {
+        // Ignore storage errors
+      }
       setIsSubscribed(false);
       setCurrentEndpoint(null);
       return { ok: true, message: 'تم إيقاف الإشعارات على هذا الجهاز.' };

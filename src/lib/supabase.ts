@@ -58,6 +58,8 @@ export const supabase: SupabaseClient | null = isSupabaseConfigured
         persistSession: true,
         autoRefreshToken: true,
         detectSessionInUrl: true,
+        storageKey: 'zad-almuslim-supabase-auth',
+        storage: typeof window !== 'undefined' ? window.localStorage : undefined,
       },
     })
   : null;

@@ -47,13 +47,18 @@ interface AdminDashboardProps {
       category: ContentCategory;
       reference: string;
       is_published: boolean;
+      notifyUsers?: boolean;
     },
     editingId: string | null
   ) => Promise<boolean>;
   onTogglePublish: (post: Post) => Promise<void>;
   onDeletePost: (id: string) => Promise<void>;
   onSeedInitialPosts: () => Promise<void>;
-  onPublishNotice: (title: string, body: string) => Promise<boolean>;
+  onPublishNotice: (
+    title: string,
+    body: string,
+    alsoSendPush?: boolean
+  ) => Promise<boolean>;
   onDeleteNotice: (id: string) => Promise<void>;
 }
 
@@ -102,6 +107,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const [postCategory, setPostCategory] = useState<ContentCategory>('أدعية');
   const [postReference, setPostReference] = useState('');
   const [postPublished, setPostPublished] = useState(true);
+  const [notifyUsersOnSave, setNotifyUsersOnSave] = useState(true);
   const [filterCategory, setFilterCategory] = useState<string>('الكل');
   const [savingPost, setSavingPost] = useState(false);
   const [seeding, setSeeding] = useState(false);
@@ -109,6 +115,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   // In-app notices state
   const [noticeTitle, setNoticeTitle] = useState('');
   const [noticeBody, setNoticeBody] = useState('');
+  const [alsoSendPushNotice, setAlsoSendPushNotice] = useState(true);
   const [sendingNotice, setSendingNotice] = useState(false);
 
   // Web Push & Daily Reminders state
@@ -263,6 +270,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     setPostCategory('أدعية');
     setPostReference('');
     setPostPublished(true);
+    setNotifyUsersOnSave(true);
     setShowEditor(true);
   }
 
@@ -277,6 +285,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     );
     setPostReference(post.reference ?? '');
     setPostPublished(post.is_published !== false);
+    setNotifyUsersOnSave(false);
     setShowEditor(true);
   }
 
@@ -284,6 +293,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     e.preventDefault();
     if (!postTitle.trim() || !postBody.trim()) return;
     setSavingPost(true);
+    const shouldNotify = postPublished && notifyUsersOnSave;
     const ok = await onSavePost(
       {
         title: postTitle.trim(),
@@ -291,6 +301,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         category: postCategory,
         reference: postReference.trim(),
         is_published: postPublished,
+        notifyUsers: shouldNotify,
       },
       editingId
     );
@@ -301,6 +312,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       setPostTitle('');
       setPostBody('');
       setPostReference('');
+      if (shouldNotify) {
+        void loadPushOverview();
+      }
     }
   }
 
@@ -308,11 +322,18 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     e.preventDefault();
     if (!noticeTitle.trim() || !noticeBody.trim()) return;
     setSendingNotice(true);
-    const ok = await onPublishNotice(noticeTitle.trim(), noticeBody.trim());
+    const ok = await onPublishNotice(
+      noticeTitle.trim(),
+      noticeBody.trim(),
+      alsoSendPushNotice
+    );
     setSendingNotice(false);
     if (ok) {
       setNoticeTitle('');
       setNoticeBody('');
+      if (alsoSendPushNotice) {
+        void loadPushOverview();
+      }
     }
   }
 
@@ -702,6 +723,20 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   className="w-4 h-4 accent-[#3ca77a]"
                 />
               </label>
+
+              {postPublished && (
+                <label className="flex items-center justify-between py-2.5 px-3 rounded-[12px] bg-[#121f18] border border-[#2a4738] cursor-pointer">
+                  <span className="text-[11px] text-[#a7e6c4]">
+                    إرسال إشعار وتنبيه للجميع بهذا التحديث (التطبيق + الأجهزة)
+                  </span>
+                  <input
+                    type="checkbox"
+                    checked={notifyUsersOnSave}
+                    onChange={(e) => setNotifyUsersOnSave(e.target.checked)}
+                    className="w-4 h-4 accent-[#3ca77a]"
+                  />
+                </label>
+              )}
 
               <div className="grid grid-cols-2 gap-2.5 pt-1">
                 <button
@@ -1270,6 +1305,18 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 onChange={(e) => setNoticeBody(e.target.value)}
                 placeholder="اكتب نص التنبيه الذي سيظهر لجميع الأعضاء..."
                 className="w-full bg-[#080d0b] border border-[#26342c] rounded-[12px] p-3 text-[12px] leading-[1.8] text-[#f1f2ec] focus:outline-none focus:border-[#55c69a]"
+              />
+            </label>
+
+            <label className="flex items-center justify-between py-2.5 px-3 rounded-[12px] bg-[#121f18] border border-[#2a4738] cursor-pointer">
+              <span className="text-[11px] text-[#a7e6c4]">
+                إرسال إشعار فوري لأجهزة المشتركين أيضاً (Web Push)
+              </span>
+              <input
+                type="checkbox"
+                checked={alsoSendPushNotice}
+                onChange={(e) => setAlsoSendPushNotice(e.target.checked)}
+                className="w-4 h-4 accent-[#3ca77a]"
               />
             </label>
 

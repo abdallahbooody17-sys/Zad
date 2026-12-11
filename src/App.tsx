@@ -1,12 +1,15 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Award,
   Bell,
   BellRing,
   BookMarked,
   BookOpen,
   BookText,
+  Camera,
   Check,
   ChevronLeft,
+  Flame,
   Heart,
   House,
   LoaderCircle,
@@ -17,6 +20,7 @@ import {
   Settings,
   ShieldCheck,
   Sparkles,
+  Trash2,
   UserRound,
   X,
 } from 'lucide-react';
@@ -24,17 +28,20 @@ import { AdminDashboard } from './components/AdminDashboard';
 import { AuthScreen } from './components/AuthScreen';
 import { NotificationSettingsView } from './components/NotificationSettingsView';
 import { OfflineIndicator } from './components/OfflineIndicator';
+import { PointsAndReferralCard } from './components/PointsAndReferralCard';
 import { PostCard } from './components/PostCard';
 import { PostReaderModal } from './components/PostReaderModal';
 import { PrayerAndDateBanner } from './components/PrayerAndDateBanner';
 import { PWAInstallButton } from './components/PWAInstallButton';
 import { QuranSection } from './components/quran/QuranSection';
 import { useWebPush } from './hooks/useWebPush';
+import { resizeAvatarToDataUrl } from './lib/imageResize';
 import { isSupabaseConfigured, supabase } from './lib/supabase';
 import {
   CATEGORIES,
   type AppTab,
   type ContentCategory,
+  type GamificationSummary,
   type Notice,
   type Post,
   type Profile,
@@ -75,6 +82,12 @@ export default function App() {
 
   const [editingName, setEditingName] = useState('');
   const [savingName, setSavingName] = useState(false);
+  const [uploadingAvatar, setUploadingAvatar] = useState(false);
+
+  const [gamification, setGamification] = useState<GamificationSummary | null>(
+    null
+  );
+  const [gamificationLoading, setGamificationLoading] = useState(false);
 
   const [loading, setLoading] = useState(true);
   const [toast, setToast] = useState<string | null>(null);
@@ -84,6 +97,13 @@ export default function App() {
     surah: number;
     ayah?: number;
   } | null>(null);
+
+  const authSourceRef = useRef<'none' | 'supabase' | 'member-cookie' | 'admin-cookie'>('none');
+  const explicitSignOutRef = useRef(false);
+  const avatarInputRef = useRef<HTMLInputElement>(null);
+  const knownNoticeIdsRef = useRef<Set<string>>(new Set());
+  const noticesInitializedRef = useRef(false);
+  const autoCheckinUserRef = useRef<string | null>(null);
 
   const webPush = useWebPush(sessionUser?.phone || sessionUser?.id || null);
 
@@ -96,7 +116,7 @@ export default function App() {
 
   useEffect(() => {
     if (!toast) return;
-    const timer = setTimeout(() => setToast(null), 4000);
+    const timer = setTimeout(() => setToast(null), 4200);
     return () => clearTimeout(timer);
   }, [toast]);
 
@@ -122,27 +142,111 @@ export default function App() {
 
   const loadProfile = useCallback(async (userId: string) => {
     if (!supabase) return null;
-    const { data } = await supabase
+    let profileData: Profile | null = null;
+
+    const { data, error } = await supabase
       .from('profiles')
-      .select('id, email, phone, full_name, role, created_at')
+      .select('id, email, phone, full_name, avatar_url, role, created_at')
       .eq('id', userId)
       .maybeSingle();
-    const p = (data as Profile | null) ?? null;
-    setProfile(p);
-    setEditingName(p?.full_name ?? '');
-    return p;
+
+    if (!error && data) {
+      profileData = data as Profile;
+    } else if (error) {
+      const { data: legacyData } = await supabase
+        .from('profiles')
+        .select('id, email, phone, full_name, role, created_at')
+        .eq('id', userId)
+        .maybeSingle();
+      if (legacyData) {
+        profileData = legacyData as Profile;
+      }
+    }
+
+    if (profileData && !profileData.avatar_url) {
+      try {
+        const { data: userRes } = await supabase.auth.getUser();
+        const metaAvatar = userRes.user?.user_metadata?.avatar_url;
+        if (typeof metaAvatar === 'string' && metaAvatar) {
+          profileData = { ...profileData, avatar_url: metaAvatar };
+        }
+      } catch {
+        // Non-fatal
+      }
+    }
+
+    setProfile(profileData);
+    setEditingName(profileData?.full_name ?? '');
+    return profileData;
   }, []);
+
+  const applyFetchedNotices = useCallback(
+    (incomingNotices: Notice[]) => {
+      if (noticesInitializedRef.current) {
+        const fresh = incomingNotices.filter(
+          (n) => !knownNoticeIdsRef.current.has(n.id)
+        );
+        if (fresh.length > 0) {
+          showToast(`إشعار جديد: ${fresh[0].title}`);
+        }
+      } else {
+        noticesInitializedRef.current = true;
+      }
+      knownNoticeIdsRef.current = new Set(incomingNotices.map((n) => n.id));
+      setNotices(incomingNotices);
+    },
+    [showToast]
+  );
 
   const loadContent = useCallback(
     async (overrideToken?: string | null) => {
       const tokenToUse = overrideToken !== undefined ? overrideToken : adminToken;
 
+      let adminHeadersToUse: Record<string, string> | null = null;
       if (tokenToUse) {
+        adminHeadersToUse = {
+          Authorization: `Bearer ${tokenToUse}`,
+          'X-Requested-With': 'XMLHttpRequest',
+        };
+      } else if (profile?.role === 'admin' && supabase) {
+        const { data } = await supabase.auth.getSession();
+        if (data.session?.access_token) {
+          adminHeadersToUse = {
+            Authorization: `Bearer ${data.session.access_token}`,
+            'X-Requested-With': 'XMLHttpRequest',
+          };
+        }
+      }
+
+      if (adminHeadersToUse) {
         try {
           const res = await fetch('/api/admin/posts', {
-            headers: { Authorization: `Bearer ${tokenToUse}` },
+            credentials: 'same-origin',
+            cache: 'no-store',
+            headers: adminHeadersToUse,
           });
-          if (res.status === 401) {
+          if (res.status === 401 && tokenToUse) {
+            const sessionRes = await fetch('/api/auth/session', {
+              credentials: 'same-origin',
+              cache: 'no-store',
+              headers: { 'X-Requested-With': 'XMLHttpRequest' },
+            }).catch(() => null);
+            const sessionData = sessionRes?.ok
+              ? ((await sessionRes.json().catch(() => ({}))) as {
+                  authenticated?: boolean;
+                  role?: string;
+                  token?: string;
+                })
+              : null;
+            if (
+              sessionData?.authenticated &&
+              sessionData.role === 'admin' &&
+              sessionData.token &&
+              sessionData.token !== tokenToUse
+            ) {
+              setAdminToken(sessionData.token);
+              return;
+            }
             setAdminToken(null);
             setSessionUser(null);
             setProfile(null);
@@ -157,12 +261,39 @@ export default function App() {
             const list = payload.posts ?? [];
             setPosts(list);
             setHasDatabasePosts(list.length > 0);
-            setNotices(payload.notices ?? []);
+            applyFetchedNotices(payload.notices ?? []);
             return;
           }
         } catch {
-          // Fall through to Supabase/public content
+          // Fall through to /api/content
         }
+      }
+
+      // Unified public server feed (uses service-role Supabase or server-store so all members see admin updates immediately)
+      try {
+        const res = await fetch('/api/content', {
+          credentials: 'same-origin',
+          cache: 'no-store',
+          headers: { 'X-Requested-With': 'XMLHttpRequest' },
+        });
+        if (res.ok) {
+          const payload = (await res.json()) as {
+            posts?: Post[];
+            notices?: Notice[];
+            hasDatabasePosts?: boolean;
+          };
+          const list = payload.posts ?? [];
+          setPosts(list);
+          setHasDatabasePosts(
+            typeof payload.hasDatabasePosts === 'boolean'
+              ? payload.hasDatabasePosts
+              : list.some((p) => !p.isSample)
+          );
+          applyFetchedNotices(payload.notices ?? []);
+          return;
+        }
+      } catch {
+        // Fall through on transient error
       }
 
       if (isSupabaseConfigured && supabase) {
@@ -175,7 +306,7 @@ export default function App() {
             .from('notifications')
             .select('*')
             .order('created_at', { ascending: false })
-            .limit(30),
+            .limit(50),
         ]);
 
         if (postsData && postsData.length > 0) {
@@ -187,70 +318,154 @@ export default function App() {
         }
 
         if (noticesData) {
-          setNotices(noticesData as Notice[]);
+          applyFetchedNotices(noticesData as Notice[]);
         }
-        return;
       }
-
-      // Public server-store content when Supabase client isn't configured yet
-      try {
-        const res = await fetch('/api/content');
-        if (res.ok) {
-          const payload = (await res.json()) as {
-            posts?: Post[];
-            notices?: Notice[];
-          };
-          const list = payload.posts ?? [];
-          setPosts(list);
-          setHasDatabasePosts(list.length > 0);
-          setNotices(payload.notices ?? []);
-          return;
-        }
-      } catch {
-        // Keep empty list on network error
-      }
-      setPosts([]);
-      setNotices([]);
     },
-    [adminToken, showToast]
+    [adminToken, profile?.role, applyFetchedNotices, showToast]
   );
 
   useEffect(() => {
-    if (!isSupabaseConfigured || !supabase) {
-      setLoading(false);
-      return;
-    }
-
     let active = true;
 
-    supabase.auth.getSession().then(async ({ data }) => {
-      if (!active) return;
-      const user = data.session?.user;
-      if (user) {
-        setSessionUser({ id: user.id, email: user.email ?? '' });
-        await Promise.all([loadProfile(user.id), loadContent(null)]);
-      }
-      if (active) setLoading(false);
-    });
+    async function restoreSession() {
+      let restored = false;
 
-    const { data: listener } = supabase.auth.onAuthStateChange(
-      async (_event, session) => {
-        const user = session?.user;
-        if (user) {
-          setSessionUser({ id: user.id, email: user.email ?? '' });
-          await Promise.all([loadProfile(user.id), loadContent(null)]);
-        } else if (!adminToken) {
-          setSessionUser(null);
-          setProfile(null);
+      if (isSupabaseConfigured && supabase) {
+        try {
+          const { data } = await supabase.auth.getSession();
+          if (!active) return;
+          const user = data.session?.user;
+          if (user) {
+            authSourceRef.current = 'supabase';
+            const meta = (user.user_metadata || {}) as Record<string, unknown>;
+            const phone =
+              typeof meta.phone === 'string' ? meta.phone : user.phone || undefined;
+            const fullName =
+              typeof meta.full_name === 'string' ? meta.full_name : null;
+            const metaAvatar =
+              typeof meta.avatar_url === 'string' ? meta.avatar_url : null;
+
+            setSessionUser({ id: user.id, email: phone || user.email || '', phone });
+            const loadedProfile = await loadProfile(user.id);
+            if (!loadedProfile && active) {
+              const fallbackProfile: Profile = {
+                id: user.id,
+                email: phone || user.email || '',
+                phone,
+                full_name: fullName,
+                avatar_url: metaAvatar,
+                role: 'member',
+              };
+              setProfile(fallbackProfile);
+              setEditingName(fullName ?? '');
+            }
+            await loadContent(null);
+            restored = true;
+          }
+        } catch {
+          // Continue to server session restoration
         }
       }
-    );
+
+      if (!restored) {
+        try {
+          const res = await fetch('/api/auth/session', {
+            credentials: 'same-origin',
+            cache: 'no-store',
+            headers: { 'X-Requested-With': 'XMLHttpRequest' },
+          });
+          if (res.ok && active) {
+            const data = (await res.json()) as {
+              authenticated?: boolean;
+              role?: 'admin' | 'member';
+              token?: string;
+              user?: Profile;
+            };
+            if (data.authenticated && data.role === 'admin' && data.token) {
+              authSourceRef.current = 'admin-cookie';
+              setMemberToken(null);
+              setAdminToken(data.token);
+              setSessionUser({ id: 'passcode-admin', email: 'إدارة زاد المسلم' });
+              setProfile({
+                id: 'passcode-admin',
+                email: 'إدارة زاد المسلم',
+                full_name: 'مدير المنصة',
+                role: 'admin',
+              });
+              await loadContent(data.token);
+              restored = true;
+            } else if (
+              data.authenticated &&
+              data.role === 'member' &&
+              data.user &&
+              data.token
+            ) {
+              authSourceRef.current = 'member-cookie';
+              setAdminToken(null);
+              setMemberToken(data.token);
+              setSessionUser({
+                id: data.user.id,
+                email: data.user.email,
+                phone: data.user.phone ?? undefined,
+              });
+              setProfile(data.user);
+              setEditingName(data.user.full_name ?? '');
+              await loadContent(null);
+              restored = true;
+            }
+          }
+        } catch {
+          // Ignore network error during session check
+        }
+      }
+
+      if (active) setLoading(false);
+    }
+
+    void restoreSession();
+
+    let unsubscribeSupabase: (() => void) | null = null;
+    if (isSupabaseConfigured && supabase) {
+      const { data: listener } = supabase.auth.onAuthStateChange(
+        async (event, session) => {
+          if (!active) return;
+          const user = session?.user;
+          if (user && (event === 'SIGNED_IN' || event === 'TOKEN_REFRESHED' || event === 'USER_UPDATED')) {
+            if (authSourceRef.current === 'none') {
+              authSourceRef.current = 'supabase';
+            }
+            const meta = (user.user_metadata || {}) as Record<string, unknown>;
+            const phone =
+              typeof meta.phone === 'string' ? meta.phone : user.phone || undefined;
+            setSessionUser((prev) =>
+              prev && prev.id === user.id
+                ? prev
+                : { id: user.id, email: phone || user.email || '', phone }
+            );
+            if (authSourceRef.current === 'supabase') {
+              await loadProfile(user.id);
+              await loadContent(null);
+            }
+          } else if (
+            event === 'SIGNED_OUT' &&
+            (explicitSignOutRef.current || authSourceRef.current === 'supabase')
+          ) {
+            explicitSignOutRef.current = false;
+            authSourceRef.current = 'none';
+            setSessionUser(null);
+            setProfile(null);
+          }
+        }
+      );
+      unsubscribeSupabase = () => listener.subscription.unsubscribe();
+    }
 
     return () => {
       active = false;
-      listener.subscription.unsubscribe();
+      if (unsubscribeSupabase) unsubscribeSupabase();
     };
-  }, [adminToken, loadContent, loadProfile]);
+  }, [loadContent, loadProfile]);
 
   const unreadNoticesCount = useMemo(
     () => notices.filter((n) => !readNoticeIds.includes(n.id)).length,
@@ -408,6 +623,9 @@ export default function App() {
     } catch {
       // Ignore storage errors
     }
+    if (nextCount > 0 && nextCount % 33 === 0) {
+      void triggerGamificationAction('tasbih_round');
+    }
   }
 
   function resetTasbih() {
@@ -438,6 +656,8 @@ export default function App() {
   }
 
   async function handleAdminPasscodeAuthenticated(token: string) {
+    explicitSignOutRef.current = false;
+    authSourceRef.current = 'admin-cookie';
     setMemberToken(null);
     setAdminToken(token);
     setSessionUser({ id: 'passcode-admin', email: 'إدارة زاد المسلم' });
@@ -453,57 +673,81 @@ export default function App() {
   }
 
   async function handleSignOut() {
-    if (supabase && !isPasscodeAdmin && !memberToken) {
-      await supabase.auth.signOut();
+    explicitSignOutRef.current = true;
+    authSourceRef.current = 'none';
+    try {
+      await fetch('/api/auth/logout', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: { 'X-Requested-With': 'XMLHttpRequest' },
+      });
+    } catch {
+      // Ignore network errors during logout
+    }
+    if (supabase) {
+      await supabase.auth.signOut().catch(() => undefined);
     }
     setAdminToken(null);
     setMemberToken(null);
     setSessionUser(null);
     setProfile(null);
+    setGamification(null);
+    autoCheckinUserRef.current = null;
+    noticesInitializedRef.current = false;
+    knownNoticeIdsRef.current = new Set();
     setTab('الرئيسية');
   }
 
   async function handleUpdateName(e: React.FormEvent) {
     e.preventDefault();
     if (!sessionUser || isPasscodeAdmin) return;
-    if (memberToken) {
-      setSavingName(true);
-      try {
-        const res = await fetch('/api/member/profile', {
-          method: 'PATCH',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${memberToken}`,
-          },
-          body: JSON.stringify({ fullName: editingName.trim() }),
-        });
-        const data = (await res.json().catch(() => ({}))) as {
-          user?: Profile;
-          error?: string;
-        };
-        if (!res.ok || !data.user) {
-          showToast(data.error || 'تعذر تحديث الاسم.');
+    setSavingName(true);
+    try {
+      const headers = await getUserAuthHeaders();
+      const res = await fetch('/api/member/profile', {
+        method: 'PATCH',
+        credentials: 'same-origin',
+        headers: {
+          'Content-Type': 'application/json',
+          ...headers,
+        },
+        body: JSON.stringify({ fullName: editingName.trim() }),
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        user?: Profile;
+        error?: string;
+      };
+      if (res.ok && data.user) {
+        setProfile((prev) =>
+          prev
+            ? {
+                ...prev,
+                full_name: data.user!.full_name,
+                avatar_url: data.user!.avatar_url ?? prev.avatar_url,
+              }
+            : data.user!
+        );
+        void loadGamification();
+        showToast('تم تحديث اسمك بنجاح.');
+        return;
+      }
+      if (!memberToken && supabase) {
+        const { error } = await supabase
+          .from('profiles')
+          .update({ full_name: editingName.trim() })
+          .eq('id', sessionUser.id);
+        if (error) {
+          showToast('تعذر تحديث الاسم: ' + error.message);
         } else {
-          setProfile(data.user);
+          await loadProfile(sessionUser.id);
+          void loadGamification();
           showToast('تم تحديث اسمك بنجاح.');
         }
-      } finally {
-        setSavingName(false);
+        return;
       }
-      return;
-    }
-    if (!supabase) return;
-    setSavingName(true);
-    const { error } = await supabase
-      .from('profiles')
-      .update({ full_name: editingName.trim() })
-      .eq('id', sessionUser.id);
-    setSavingName(false);
-    if (error) {
-      showToast('تعذر تحديث الاسم: ' + error.message);
-    } else {
-      await loadProfile(sessionUser.id);
-      showToast('تم تحديث اسمك بنجاح.');
+      showToast(data.error || 'تعذر تحديث الاسم.');
+    } finally {
+      setSavingName(false);
     }
   }
 
@@ -511,47 +755,358 @@ export default function App() {
     Record<string, string>
   > => {
     if (adminToken) {
-      return { Authorization: `Bearer ${adminToken}` };
+      return {
+        Authorization: `Bearer ${adminToken}`,
+        'X-Requested-With': 'XMLHttpRequest',
+      };
     }
     if (supabase) {
       const { data } = await supabase.auth.getSession();
       const accessToken = data.session?.access_token;
       if (accessToken) {
-        return { Authorization: `Bearer ${accessToken}` };
+        return {
+          Authorization: `Bearer ${accessToken}`,
+          'X-Requested-With': 'XMLHttpRequest',
+        };
       }
     }
-    return {};
+    return { 'X-Requested-With': 'XMLHttpRequest' };
   }, [adminToken]);
 
   const getUserAuthHeaders = useCallback(async (): Promise<
     Record<string, string>
   > => {
     if (memberToken) {
-      return { Authorization: `Bearer ${memberToken}` };
+      return {
+        Authorization: `Bearer ${memberToken}`,
+        'X-Requested-With': 'XMLHttpRequest',
+      };
     }
     if (adminToken) {
-      return { Authorization: `Bearer ${adminToken}` };
+      return {
+        Authorization: `Bearer ${adminToken}`,
+        'X-Requested-With': 'XMLHttpRequest',
+      };
     }
     if (supabase) {
       const { data } = await supabase.auth.getSession();
       const accessToken = data.session?.access_token;
       if (accessToken) {
-        return { Authorization: `Bearer ${accessToken}` };
+        return {
+          Authorization: `Bearer ${accessToken}`,
+          'X-Requested-With': 'XMLHttpRequest',
+        };
       }
     }
-    return {};
+    return { 'X-Requested-With': 'XMLHttpRequest' };
   }, [memberToken, adminToken]);
 
+  const loadGamification = useCallback(async () => {
+    if (!sessionUser) return;
+    setGamificationLoading(true);
+    try {
+      const headers = await getUserAuthHeaders();
+      const res = await fetch('/api/gamification/me', {
+        credentials: 'same-origin',
+        cache: 'no-store',
+        headers,
+      });
+      if (res.ok) {
+        const data = (await res.json()) as GamificationSummary;
+        setGamification(data);
+        if (
+          data.can_claim_daily_checkin &&
+          autoCheckinUserRef.current !== sessionUser.id
+        ) {
+          autoCheckinUserRef.current = sessionUser.id;
+          const checkinRes = await fetch('/api/gamification/action', {
+            method: 'POST',
+            credentials: 'same-origin',
+            headers: {
+              'Content-Type': 'application/json',
+              ...headers,
+            },
+            body: JSON.stringify({ action: 'daily_checkin' }),
+          });
+          if (checkinRes.ok) {
+            const payload = (await checkinRes.json()) as {
+              awarded?: boolean;
+              message?: string;
+              summary?: GamificationSummary;
+            };
+            if (payload.summary) {
+              setGamification(payload.summary);
+            }
+            if (payload.awarded && payload.message) {
+              showToast(payload.message);
+            }
+          }
+        }
+      }
+    } catch {
+      // Non-fatal
+    } finally {
+      setGamificationLoading(false);
+    }
+  }, [sessionUser, getUserAuthHeaders, showToast]);
+
+  const triggerGamificationAction = useCallback(
+    async (
+      action: 'daily_checkin' | 'tasbih_round' | 'quran_read' | 'enable_push',
+      opts?: { silentIfNoAward?: boolean }
+    ) => {
+      if (!sessionUser) return;
+      try {
+        const headers = await getUserAuthHeaders();
+        const res = await fetch('/api/gamification/action', {
+          method: 'POST',
+          credentials: 'same-origin',
+          headers: {
+            'Content-Type': 'application/json',
+            ...headers,
+          },
+          body: JSON.stringify({ action }),
+        });
+        if (!res.ok) return;
+        const data = (await res.json()) as {
+          awarded?: boolean;
+          message?: string;
+          summary?: GamificationSummary;
+        };
+        if (data.summary) {
+          setGamification(data.summary);
+        }
+        if (data.awarded && data.message) {
+          showToast(data.message);
+        } else if (!opts?.silentIfNoAward && data.message && action === 'daily_checkin') {
+          showToast(data.message);
+        }
+      } catch {
+        // Non-fatal
+      }
+    },
+    [sessionUser, getUserAuthHeaders, showToast]
+  );
+
+  const handleClaimReferralCode = useCallback(
+    async (code: string): Promise<boolean> => {
+      if (!sessionUser) return false;
+      try {
+        const headers = await getUserAuthHeaders();
+        const res = await fetch('/api/gamification/claim-referral', {
+          method: 'POST',
+          credentials: 'same-origin',
+          headers: {
+            'Content-Type': 'application/json',
+            ...headers,
+          },
+          body: JSON.stringify({ referralCode: code }),
+        });
+        const data = (await res.json().catch(() => ({}))) as {
+          ok?: boolean;
+          message?: string;
+          error?: string;
+          summary?: GamificationSummary;
+        };
+        if (!res.ok || !data.ok) {
+          showToast(data.error || 'تعذر تفعيل كود الدعوة.');
+          return false;
+        }
+        if (data.summary) {
+          setGamification(data.summary);
+        }
+        showToast(data.message || 'تم تفعيل كود الدعوة وإضافة النقاط بنجاح!');
+        return true;
+      } catch {
+        showToast('تعذر الاتصال بالخادم لتفعيل كود الدعوة.');
+        return false;
+      }
+    },
+    [sessionUser, getUserAuthHeaders, showToast]
+  );
+
+  const handleEnablePushWithPoints = useCallback(async () => {
+    const res = await webPush.enablePush();
+    if (res.ok) {
+      await triggerGamificationAction('enable_push', { silentIfNoAward: true });
+    }
+    return res;
+  }, [webPush, triggerGamificationAction]);
+
+  const handleAvatarSelected = useCallback(
+    async (e: React.ChangeEvent<HTMLInputElement>) => {
+      const file = e.target.files?.[0];
+      e.target.value = '';
+      if (!file || !sessionUser) return;
+      setUploadingAvatar(true);
+      try {
+        const avatarDataUrl = await resizeAvatarToDataUrl(file);
+        const headers = await getUserAuthHeaders();
+        const res = await fetch('/api/user/avatar', {
+          method: 'POST',
+          credentials: 'same-origin',
+          headers: {
+            'Content-Type': 'application/json',
+            ...headers,
+          },
+          body: JSON.stringify({ avatarDataUrl }),
+        });
+        const data = (await res.json().catch(() => ({}))) as {
+          ok?: boolean;
+          avatar_url?: string;
+          error?: string;
+        };
+        if (!res.ok || !data.ok || !data.avatar_url) {
+          showToast(data.error || 'تعذر حفظ الصورة الشخصية.');
+          return;
+        }
+        setProfile((prev) =>
+          prev ? { ...prev, avatar_url: data.avatar_url } : prev
+        );
+        void loadGamification();
+        showToast('تم تحديث صورتك الشخصية بنجاح.');
+      } catch (err: unknown) {
+        showToast(
+          err instanceof Error ? err.message : 'تعذر معالجة الصورة المختارة.'
+        );
+      } finally {
+        setUploadingAvatar(false);
+      }
+    },
+    [sessionUser, getUserAuthHeaders, loadGamification, showToast]
+  );
+
+  const handleRemoveAvatar = useCallback(async () => {
+    if (!sessionUser || uploadingAvatar) return;
+    setUploadingAvatar(true);
+    try {
+      const headers = await getUserAuthHeaders();
+      const res = await fetch('/api/user/avatar', {
+        method: 'DELETE',
+        credentials: 'same-origin',
+        headers,
+      });
+      if (!res.ok) {
+        showToast('تعذر إزالة الصورة الشخصية.');
+        return;
+      }
+      setProfile((prev) => (prev ? { ...prev, avatar_url: null } : prev));
+      void loadGamification();
+      showToast('تمت إزالة الصورة الشخصية.');
+    } catch {
+      showToast('تعذر الاتصال بالخادم لإزالة الصورة.');
+    } finally {
+      setUploadingAvatar(false);
+    }
+  }, [sessionUser, uploadingAvatar, getUserAuthHeaders, loadGamification, showToast]);
+
+  useEffect(() => {
+    if (!sessionUser) return;
+    void loadGamification();
+  }, [sessionUser, loadGamification]);
+
+  // Keep posts & admin updates/duas/notices live across all users automatically
+  useEffect(() => {
+    if (!sessionUser) return;
+    const onFocusOrVisible = () => {
+      if (document.visibilityState === 'visible') {
+        void loadContent();
+      }
+    };
+    window.addEventListener('focus', onFocusOrVisible);
+    document.addEventListener('visibilitychange', onFocusOrVisible);
+    const intervalId = window.setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        void loadContent();
+      }
+    }, 25000);
+
+    let realtimeChannel: ReturnType<NonNullable<typeof supabase>['channel']> | null =
+      null;
+    if (isSupabaseConfigured && supabase) {
+      realtimeChannel = supabase
+        .channel('zad-live-updates')
+        .on(
+          'postgres_changes',
+          { event: '*', schema: 'public', table: 'posts' },
+          () => {
+            void loadContent();
+          }
+        )
+        .on(
+          'postgres_changes',
+          { event: '*', schema: 'public', table: 'notifications' },
+          () => {
+            void loadContent();
+          }
+        )
+        .subscribe();
+    }
+
+    return () => {
+      window.removeEventListener('focus', onFocusOrVisible);
+      document.removeEventListener('visibilitychange', onFocusOrVisible);
+      window.clearInterval(intervalId);
+      if (realtimeChannel && supabase) {
+        void supabase.removeChannel(realtimeChannel);
+      }
+    };
+  }, [sessionUser, loadContent]);
+
+  useEffect(() => {
+    if (!sessionUser) return;
+    if (
+      tab === 'الرئيسية' ||
+      tab === 'المكتبة' ||
+      tab === 'الإشعارات' ||
+      tab === 'لوحة الإدارة'
+    ) {
+      void loadContent();
+    }
+  }, [tab, sessionUser, loadContent]);
+
   async function adminFetch(url: string, init: RequestInit = {}) {
+    const baseHeaders = await getAdminHeaders();
     const res = await fetch(url, {
       ...init,
+      credentials: 'same-origin',
       headers: {
         'Content-Type': 'application/json',
+        'X-Requested-With': 'XMLHttpRequest',
+        ...baseHeaders,
         ...(init.headers || {}),
-        Authorization: `Bearer ${adminToken}`,
       },
     });
-    if (res.status === 401) {
+    if (res.status === 401 && adminToken) {
+      const sessionRes = await fetch('/api/auth/session', {
+        credentials: 'same-origin',
+        cache: 'no-store',
+        headers: { 'X-Requested-With': 'XMLHttpRequest' },
+      }).catch(() => null);
+      const sessionData = sessionRes?.ok
+        ? ((await sessionRes.json().catch(() => ({}))) as {
+            authenticated?: boolean;
+            role?: string;
+            token?: string;
+          })
+        : null;
+      if (
+        sessionData?.authenticated &&
+        sessionData.role === 'admin' &&
+        sessionData.token
+      ) {
+        setAdminToken(sessionData.token);
+        return fetch(url, {
+          ...init,
+          credentials: 'same-origin',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Requested-With': 'XMLHttpRequest',
+            ...(init.headers || {}),
+            Authorization: `Bearer ${sessionData.token}`,
+          },
+        });
+      }
       setAdminToken(null);
       setSessionUser(null);
       setProfile(null);
@@ -567,57 +1122,47 @@ export default function App() {
       category: ContentCategory;
       reference: string;
       is_published: boolean;
+      notifyUsers?: boolean;
     },
     editingId: string | null
   ): Promise<boolean> {
     if (!isAdmin) return false;
 
-    if (adminToken) {
-      const url = editingId
-        ? `/api/admin/posts/${encodeURIComponent(editingId)}`
-        : '/api/admin/posts';
-      const method = editingId ? 'PUT' : 'POST';
-      const res = await adminFetch(url, {
-        method,
-        body: JSON.stringify(payload),
-      });
-      const data = (await res.json().catch(() => ({}))) as { error?: string };
-      if (!res.ok) {
-        showToast(data.error || 'تعذر حفظ المنشور.');
-        return false;
-      }
-      await loadContent(adminToken);
-      showToast(
-        payload.is_published
-          ? 'تم حفظ ونشر المنشور بنجاح.'
-          : 'تم حفظ المنشور كمسودة.'
-      );
-      return true;
-    }
-
-    if (!supabase) return false;
-    const dbPayload = {
-      title: payload.title,
-      body: payload.body,
-      category: payload.category,
-      reference: payload.reference || null,
-      is_published: payload.is_published,
+    const url = editingId
+      ? `/api/admin/posts/${encodeURIComponent(editingId)}`
+      : '/api/admin/posts';
+    const method = editingId ? 'PUT' : 'POST';
+    const res = await adminFetch(url, {
+      method,
+      body: JSON.stringify(payload),
+    });
+    const data = (await res.json().catch(() => ({}))) as {
+      error?: string;
+      broadcast?: {
+        pushSentCount?: number;
+        pushSubscribers?: number;
+      } | null;
     };
-
-    const result = editingId
-      ? await supabase.from('posts').update(dbPayload).eq('id', editingId)
-      : await supabase.from('posts').insert(dbPayload);
-
-    if (result.error) {
-      showToast('تعذر حفظ المنشور: ' + result.error.message);
+    if (!res.ok) {
+      showToast(data.error || 'تعذر حفظ المنشور.');
       return false;
     }
     await loadContent();
-    showToast(
-      payload.is_published
-        ? 'تم حفظ ونشر المنشور بنجاح.'
-        : 'تم حفظ المنشور كمسودة.'
-    );
+    if (payload.is_published && data.broadcast) {
+      const sent = data.broadcast.pushSentCount ?? 0;
+      const total = data.broadcast.pushSubscribers ?? 0;
+      showToast(
+        total > 0
+          ? `تم النشر للجميع وإرسال تنبيه لـ ${sent} من ${total} جهاز!`
+          : 'تم النشر وإضافة تنبيه في إشعارات التطبيق لجميع المستخدمين!'
+      );
+    } else {
+      showToast(
+        payload.is_published
+          ? 'تم حفظ ونشر المنشور للجميع بنجاح.'
+          : 'تم حفظ المنشور كمسودة.'
+      );
+    }
     return true;
   }
 
@@ -625,156 +1170,91 @@ export default function App() {
     if (!isAdmin || post.isSample) return;
     const nextPublished = !(post.is_published !== false);
 
-    if (adminToken) {
-      const res = await adminFetch(
-        `/api/admin/posts/${encodeURIComponent(post.id)}`,
-        {
-          method: 'PUT',
-          body: JSON.stringify({ is_published: nextPublished }),
-        }
-      );
-      if (!res.ok) {
-        showToast('تعذر تحديث حالة النشر.');
-        return;
+    const res = await adminFetch(
+      `/api/admin/posts/${encodeURIComponent(post.id)}`,
+      {
+        method: 'PUT',
+        body: JSON.stringify({ is_published: nextPublished }),
       }
-      await loadContent(adminToken);
-      showToast(nextPublished ? 'تم نشر المنشور.' : 'تم إخفاء المنشور كمسودة.');
+    );
+    if (!res.ok) {
+      showToast('تعذر تحديث حالة النشر.');
       return;
     }
-
-    if (!supabase) return;
-    const { error } = await supabase
-      .from('posts')
-      .update({ is_published: nextPublished })
-      .eq('id', post.id);
-    if (error) {
-      showToast('تعذر تحديث حالة النشر.');
-    } else {
-      await loadContent();
-      showToast(nextPublished ? 'تم نشر المنشور.' : 'تم إخفاء المنشور كمسودة.');
-    }
+    await loadContent();
+    showToast(nextPublished ? 'تم نشر المنشور للجميع.' : 'تم إخفاء المنشور كمسودة.');
   }
 
   async function handleDeletePost(id: string) {
     if (!isAdmin) return;
-    if (adminToken) {
-      const res = await adminFetch(
-        `/api/admin/posts/${encodeURIComponent(id)}`,
-        { method: 'DELETE' }
-      );
-      if (!res.ok) {
-        showToast('تعذر حذف المنشور.');
-        return;
-      }
-      await loadContent(adminToken);
-      showToast('تم حذف المنشور بنجاح.');
+    const res = await adminFetch(`/api/admin/posts/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    });
+    if (!res.ok) {
+      showToast('تعذر حذف المنشور.');
       return;
     }
-
-    if (!supabase) return;
-    const { error } = await supabase.from('posts').delete().eq('id', id);
-    if (error) {
-      showToast('تعذر حذف المنشور.');
-    } else {
-      await loadContent();
-      showToast('تم حذف المنشور بنجاح.');
-    }
+    await loadContent();
+    showToast('تم حذف المنشور بنجاح.');
   }
 
   async function handleSeedInitialPosts() {
     if (!isAdmin) return;
-    if (adminToken) {
-      const res = await adminFetch('/api/admin/posts/seed', {
-        method: 'POST',
-      });
-      if (!res.ok) {
-        showToast('تعذر حفظ المحتوى المبدئي.');
-        return;
-      }
-      await loadContent(adminToken);
-      showToast('تم حفظ المحتوى المبدئي في قاعدة البيانات.');
+    const res = await adminFetch('/api/admin/posts/seed', {
+      method: 'POST',
+    });
+    if (!res.ok) {
+      showToast('تعذر حفظ المحتوى المبدئي.');
       return;
     }
-
-    if (!supabase) return;
-    try {
-      const contentRes = await fetch('/api/content');
-      const data = (await contentRes.json()) as { posts?: Post[] };
-      const starter = data.posts ?? [];
-      if (starter.length === 0) return;
-      const rows = starter.map(({ title, body, category: cat, reference }) => ({
-        title,
-        body,
-        category: cat,
-        reference: reference ?? null,
-        is_published: true,
-      }));
-      const { error } = await supabase.from('posts').insert(rows);
-      if (error) {
-        showToast('تعذر استيراد المحتوى المبدئي: ' + error.message);
-      } else {
-        await loadContent();
-        showToast('تم حفظ المحتوى المبدئي في قاعدة البيانات.');
-      }
-    } catch {
-      showToast('تعذر استيراد المحتوى المبدئي.');
-    }
+    await loadContent();
+    showToast('تم حفظ المحتوى المبدئي في قاعدة البيانات.');
   }
 
-  async function handlePublishNotice(title: string, body: string): Promise<boolean> {
+  async function handlePublishNotice(
+    title: string,
+    body: string,
+    alsoSendPush = true
+  ): Promise<boolean> {
     if (!isAdmin) return false;
-    if (adminToken) {
-      const res = await adminFetch('/api/admin/notifications', {
-        method: 'POST',
-        body: JSON.stringify({ title, body }),
-      });
-      const data = (await res.json().catch(() => ({}))) as { error?: string };
-      if (!res.ok) {
-        showToast(data.error || 'تعذر إرسال الإشعار.');
-        return false;
-      }
-      await loadContent(adminToken);
-      showToast('تم نشر الإشعار لجميع الأعضاء.');
-      return true;
-    }
-
-    if (!supabase) return false;
-    const { error } = await supabase
-      .from('notifications')
-      .insert({ title, body });
-    if (error) {
-      showToast('تعذر إرسال الإشعار: ' + error.message);
+    const res = await adminFetch('/api/admin/notifications', {
+      method: 'POST',
+      body: JSON.stringify({ title, body, alsoSendPush }),
+    });
+    const data = (await res.json().catch(() => ({}))) as {
+      error?: string;
+      pushSentCount?: number;
+      pushSubscribers?: number;
+    };
+    if (!res.ok) {
+      showToast(data.error || 'تعذر إرسال الإشعار.');
       return false;
     }
     await loadContent();
-    showToast('تم نشر الإشعار لجميع الأعضاء.');
+    if (alsoSendPush && (data.pushSubscribers ?? 0) > 0) {
+      showToast(
+        `تم نشر الإشعار للجميع وإرساله إلى ${data.pushSentCount ?? 0} من ${
+          data.pushSubscribers ?? 0
+        } جهاز.`
+      );
+    } else {
+      showToast('تم نشر الإشعار لجميع الأعضاء في التطبيق.');
+    }
     return true;
   }
 
   async function handleDeleteNotice(id: string) {
     if (!isAdmin) return;
-    if (adminToken) {
-      const res = await adminFetch(
-        `/api/admin/notifications/${encodeURIComponent(id)}`,
-        { method: 'DELETE' }
-      );
-      if (!res.ok) {
-        showToast('تعذر حذف الإشعار.');
-        return;
-      }
-      await loadContent(adminToken);
-      showToast('تم حذف الإشعار.');
+    const res = await adminFetch(
+      `/api/admin/notifications/${encodeURIComponent(id)}`,
+      { method: 'DELETE' }
+    );
+    if (!res.ok) {
+      showToast('تعذر حذف الإشعار.');
       return;
     }
-
-    if (!supabase) return;
-    const { error } = await supabase.from('notifications').delete().eq('id', id);
-    if (error) {
-      showToast('تعذر حذف الإشعار.');
-    } else {
-      await loadContent();
-      showToast('تم حذف الإشعار.');
-    }
+    await loadContent();
+    showToast('تم حذف الإشعار.');
   }
 
   if (loading) {
@@ -792,14 +1272,34 @@ export default function App() {
   if (!sessionUser) {
     return (
       <AuthScreen
-        onMemberAuthenticated={async (user, loadedProfile, token) => {
+        onMemberAuthenticated={async (
+          user,
+          loadedProfile,
+          token,
+          supabaseSession,
+          referralMessage
+        ) => {
+          explicitSignOutRef.current = false;
+          authSourceRef.current =
+            supabase && supabaseSession ? 'supabase' : 'member-cookie';
           setAdminToken(null);
           setMemberToken(token ?? null);
           setSessionUser(user);
           setProfile(loadedProfile);
           setEditingName(loadedProfile?.full_name ?? '');
+          if (supabase && supabaseSession) {
+            await supabase.auth
+              .setSession({
+                access_token: supabaseSession.access_token,
+                refresh_token: supabaseSession.refresh_token,
+              })
+              .catch(() => undefined);
+          }
           await loadContent(null);
           setTab('الرئيسية');
+          if (referralMessage) {
+            showToast(referralMessage);
+          }
         }}
         onAdminAuthenticated={handleAdminPasscodeAuthenticated}
       />
@@ -857,21 +1357,29 @@ export default function App() {
   return (
     <div className="min-h-[100dvh] bg-[#060809] text-[#f1f2ec]">
       <main className="relative w-full max-w-[480px] min-h-[100dvh] mx-auto pb-24 bg-[radial-gradient(ellipse_at_85%_0%,rgba(33,105,77,0.14),transparent_36%)] bg-[#080a0c] sm:border-x sm:border-[#1a241e]">
-        <header className="sticky top-0 z-30 h-14 px-4 flex items-center justify-between bg-[#080a0c]/88 backdrop-blur-md border-b border-[#18221d]">
+        <header className="sticky top-0 z-30 h-14 px-3 flex items-center justify-between gap-2 bg-[#080a0c]/88 backdrop-blur-md border-b border-[#18221d]">
           <button
             type="button"
             onClick={() => setTab('الرئيسية')}
-            className="flex items-center gap-2.5 text-right min-h-[44px]"
+            className="flex items-center gap-2 text-right min-h-[44px] min-w-0"
           >
-            <div className="w-9 h-9 rounded-[12px] grid place-items-center text-[#c9ad72] bg-gradient-to-br from-[#193d30] to-[#0f1915] border border-[#2f5b47]">
-              <Moon size={17} />
+            <div className="w-8 h-8 rounded-[11px] grid place-items-center text-[#c9ad72] bg-gradient-to-br from-[#193d30] to-[#0f1915] border border-[#2f5b47] shrink-0 overflow-hidden">
+              {profile?.avatar_url ? (
+                <img
+                  src={profile.avatar_url}
+                  alt=""
+                  className="w-full h-full object-cover"
+                />
+              ) : (
+                <Moon size={16} />
+              )}
             </div>
-            <span className="text-[15px] font-bold text-[#f1f2ec] whitespace-nowrap">
+            <span className="text-[14px] font-bold text-[#f1f2ec] whitespace-nowrap truncate">
               زاد المسلم
             </span>
           </button>
 
-          <div className="flex items-center gap-1.5">
+          <div className="flex items-center gap-1.5 shrink-0">
             <PWAInstallButton compact />
 
             {isAdmin && (
@@ -881,13 +1389,13 @@ export default function App() {
                   setShowNotificationSettings(false);
                   setTab('لوحة الإدارة');
                 }}
-                className={`min-h-[36px] px-3 rounded-full border text-[11px] font-medium flex items-center gap-1.5 transition-colors whitespace-nowrap ${
+                className={`min-h-[34px] px-2.5 rounded-full border text-[11px] font-medium flex items-center gap-1 transition-colors whitespace-nowrap ${
                   tab === 'لوحة الإدارة'
                     ? 'border-[#c9ad72] bg-[#2a2315] text-[#f0d89d]'
                     : 'border-[#54472a] bg-[#1b1811] text-[#c9ad72]'
                 }`}
               >
-                <ShieldCheck size={13} />
+                <ShieldCheck size={12} />
                 <span>الإدارة</span>
               </button>
             )}
@@ -899,11 +1407,11 @@ export default function App() {
                 setTab('الإشعارات');
               }}
               aria-label="الإشعارات"
-              className="relative min-w-[44px] min-h-[44px] rounded-[12px] border border-[#1d2822] bg-[#101613] text-[#b7c5bb] grid place-items-center"
+              className="relative min-w-[40px] min-h-[40px] rounded-[11px] border border-[#1d2822] bg-[#101613] text-[#b7c5bb] grid place-items-center"
             >
-              <Bell size={18} />
+              <Bell size={17} />
               {unreadNoticesCount > 0 && (
-                <span className="absolute top-2 left-2 min-w-[16px] h-4 px-1 rounded-full bg-[#c9ad72] text-[#080a0c] text-[9px] font-bold grid place-items-center tabular-nums">
+                <span className="absolute top-1.5 left-1.5 min-w-[15px] h-[15px] px-1 rounded-full bg-[#c9ad72] text-[#080a0c] text-[9px] font-bold grid place-items-center tabular-nums">
                   {unreadNoticesCount}
                 </span>
               )}
@@ -917,6 +1425,38 @@ export default function App() {
           {tab === 'الرئيسية' && (
             <>
               <PrayerAndDateBanner onNotifyToast={showToast} />
+
+              {gamification && (
+                <button
+                  type="button"
+                  onClick={() => setTab('حسابي')}
+                  className="w-full rounded-[18px] border border-[#3a3320] bg-gradient-to-l from-[#1a160c] to-[#0f1612] px-3.5 py-2.5 flex items-center justify-between gap-3 text-right hover:border-[#5b4d2d] transition-colors"
+                >
+                  <div className="flex items-center gap-2.5 min-w-0">
+                    <span className="w-9 h-9 rounded-[11px] bg-[#272011] border border-[#564726] text-[#c9ad72] grid place-items-center shrink-0">
+                      <Award size={17} />
+                    </span>
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-1.5 text-[12px] font-bold text-[#f1f2ec]">
+                        <span className="tabular-nums text-[#f0d89d]">
+                          {gamification.points.toLocaleString('ar-EG')} نقطة
+                        </span>
+                        <span className="text-[#56645c]">·</span>
+                        <span className="text-[11px] font-medium text-[#83d2a7] truncate">
+                          {gamification.badge_title}
+                        </span>
+                      </div>
+                      <small className="flex items-center gap-1 text-[10px] text-[#9eb0a5] mt-0.5">
+                        <Flame size={11} className="text-[#e09d55] shrink-0" />
+                        <span>سلسلة {gamification.streak_days} يوم</span>
+                        <span>·</span>
+                        <span className="text-[#c9ad72]">ادعُ أصدقاءك (+٥٠)</span>
+                      </small>
+                    </div>
+                  </div>
+                  <ChevronLeft size={16} className="text-[#c9ad72] shrink-0" />
+                </button>
+              )}
 
               <section className="relative overflow-hidden rounded-[24px] border border-[#28543f] p-5 bg-[radial-gradient(circle_at_12%_20%,rgba(45,110,76,0.34),transparent_48%),linear-gradient(135deg,#12251c,#0c1411_72%)]">
                 <div className="text-[#c9ad72] text-[13px] tracking-[8px] mb-3">
@@ -1034,7 +1574,7 @@ export default function App() {
                       type="button"
                       disabled={webPush.busy}
                       onClick={async () => {
-                        const res = await webPush.enablePush();
+                        const res = await handleEnablePushWithPoints();
                         showToast(res.message);
                       }}
                       className="flex-1 min-h-[44px] rounded-[12px] bg-gradient-to-l from-[#247656] to-[#3ca77a] text-white text-[12px] font-bold flex items-center justify-center gap-2"
@@ -1261,7 +1801,7 @@ export default function App() {
                   preferences={webPush.preferences}
                   busy={webPush.busy}
                   error={webPush.error}
-                  onEnable={webPush.enablePush}
+                  onEnable={handleEnablePushWithPoints}
                   onDisable={webPush.disablePush}
                   onUpdatePreferences={webPush.updatePreferences}
                   onNotifyToast={showToast}
@@ -1303,7 +1843,7 @@ export default function App() {
                         type="button"
                         disabled={webPush.busy}
                         onClick={async () => {
-                          const res = await webPush.enablePush();
+                          const res = await handleEnablePushWithPoints();
                           showToast(res.message);
                         }}
                         className="shrink-0 min-h-[40px] px-3.5 rounded-[11px] bg-gradient-to-l from-[#247656] to-[#3ca77a] text-white text-[11px] font-bold flex items-center gap-1.5"
@@ -1377,9 +1917,43 @@ export default function App() {
               </div>
 
               <div className="rounded-[22px] border border-[#223029] bg-gradient-to-b from-[#131b17] to-[#0e1210] p-5 flex flex-col items-center text-center">
-                <div className="w-16 h-16 rounded-[20px] bg-[#1b3b2d] border border-[#32664b] text-[#55c69a] grid place-items-center mb-3">
-                  {isAdmin ? <ShieldCheck size={28} /> : <UserRound size={28} />}
+                <input
+                  ref={avatarInputRef}
+                  type="file"
+                  accept="image/jpeg,image/png,image/webp"
+                  onChange={handleAvatarSelected}
+                  className="hidden"
+                />
+
+                <div className="relative mb-3">
+                  <div className="w-20 h-20 rounded-[24px] bg-[#1b3b2d] border-2 border-[#396e54] text-[#55c69a] grid place-items-center overflow-hidden shadow-[0_10px_28px_rgba(0,0,0,0.45)]">
+                    {uploadingAvatar ? (
+                      <LoaderCircle size={26} className="animate-spin text-[#c9ad72]" />
+                    ) : profile?.avatar_url ? (
+                      <img
+                        src={profile.avatar_url}
+                        alt={profile.full_name || 'الصورة الشخصية'}
+                        className="w-full h-full object-cover"
+                      />
+                    ) : isAdmin ? (
+                      <ShieldCheck size={32} />
+                    ) : (
+                      <UserRound size={32} />
+                    )}
+                  </div>
+
+                  <button
+                    type="button"
+                    disabled={uploadingAvatar}
+                    onClick={() => avatarInputRef.current?.click()}
+                    aria-label="تغيير الصورة الشخصية"
+                    title="تغيير الصورة الشخصية"
+                    className="absolute -bottom-1 -left-1 w-8 h-8 rounded-[10px] bg-gradient-to-l from-[#8d6e2f] to-[#c9ad72] text-[#080a0c] border-2 border-[#0e1210] grid place-items-center shadow-md active:scale-95 transition-transform disabled:opacity-60"
+                  >
+                    <Camera size={14} />
+                  </button>
                 </div>
+
                 <b className="text-[15px] font-bold text-[#f1f2ec]">
                   {profile?.full_name || 'مستخدم زاد المسلم'}
                 </b>
@@ -1389,7 +1963,7 @@ export default function App() {
                 >
                   {profile?.phone || sessionUser.phone || sessionUser.email}
                 </span>
-                <div className="mt-2.5 flex items-center gap-1.5 text-[11px]">
+                <div className="mt-2.5 flex items-center gap-2 text-[11px]">
                   <span
                     className={
                       isAdmin ? 'text-[#c9ad72] font-semibold' : 'text-[#55c69a]'
@@ -1402,7 +1976,41 @@ export default function App() {
                       : 'عضو في زاد المسلم'}
                   </span>
                 </div>
+
+                <div className="mt-3 flex items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={uploadingAvatar}
+                    onClick={() => avatarInputRef.current?.click()}
+                    className="min-h-[36px] px-3.5 rounded-[10px] border border-[#2d5843] bg-[#14281f] text-[#a5e1bd] text-[11px] font-semibold flex items-center gap-1.5"
+                  >
+                    <Camera size={13} />
+                    <span>{profile?.avatar_url ? 'تغيير الصورة' : 'إضافة صورة شخصية'}</span>
+                  </button>
+                  {profile?.avatar_url && (
+                    <button
+                      type="button"
+                      disabled={uploadingAvatar}
+                      onClick={() => void handleRemoveAvatar()}
+                      aria-label="حذف الصورة الشخصية"
+                      className="min-h-[36px] px-3 rounded-[10px] border border-[#3a2427] bg-[#1a1113] text-[#e08989] text-[11px] font-semibold flex items-center gap-1"
+                    >
+                      <Trash2 size={13} />
+                      <span>إزالة</span>
+                    </button>
+                  )}
+                </div>
               </div>
+
+              <PointsAndReferralCard
+                summary={gamification}
+                loading={gamificationLoading}
+                onClaimDailyCheckin={() =>
+                  triggerGamificationAction('daily_checkin')
+                }
+                onClaimReferral={handleClaimReferralCode}
+                onNotifyToast={showToast}
+              />
 
               <div className="grid grid-cols-2 gap-2.5">
                 <div className="rounded-[16px] border border-[#202c26] bg-[#101613] p-4 text-center">
@@ -1502,6 +2110,11 @@ export default function App() {
               getAuthHeaders={getUserAuthHeaders}
               initialJump={quranInitialJump}
               onNotifyToast={showToast}
+              onProgressSaved={() => {
+                void triggerGamificationAction('quran_read', {
+                  silentIfNoAward: true,
+                });
+              }}
             />
           )}
 

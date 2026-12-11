@@ -5,6 +5,7 @@ export type Profile = {
   email: string;
   phone?: string | null;
   full_name: string | null;
+  avatar_url?: string | null;
   role: UserRole;
   created_at?: string;
 };
@@ -471,3 +472,40 @@ export interface SavedPrayerLocation {
   lon: number;
 }
 
+// ============================================================================
+// أنواع نظام النقاط ودعوة الأصدقاء
+// ============================================================================
+
+export interface PointTransaction {
+  id: string;
+  action_key: string;
+  label: string;
+  points: number;
+  created_at: string;
+}
+
+export interface LeaderboardEntry {
+  rank: number;
+  display_name: string;
+  avatar_url: string | null;
+  points: number;
+  badge_title: string;
+  is_me?: boolean;
+}
+
+export interface GamificationSummary {
+  points: number;
+  badge_title: string;
+  next_badge_title: string | null;
+  points_to_next_badge: number;
+  progress_percent: number;
+  referral_code: string;
+  referred_by: string | null;
+  referrals_count: number;
+  streak_days: number;
+  can_claim_daily_checkin: boolean;
+  push_bonus_awarded: boolean;
+  transactions: PointTransaction[];
+  leaderboard: LeaderboardEntry[];
+  source: 'supabase' | 'server-store';
+}

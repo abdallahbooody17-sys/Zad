@@ -1,6 +1,6 @@
 import { cleanupOutdatedCaches, precacheAndRoute } from 'workbox-precaching';
 import { registerRoute } from 'workbox-routing';
-import { CacheFirst } from 'workbox-strategies';
+import { CacheFirst, NetworkFirst } from 'workbox-strategies';
 
 interface PrecacheManifestEntry {
   url: string;
@@ -74,6 +74,30 @@ const sw = self as unknown as SWGlobalScope;
 
 cleanupOutdatedCaches();
 precacheAndRoute((self as unknown as SWGlobalScope).__WB_MANIFEST ?? []);
+
+registerRoute(
+  ({ request }) => request.mode === 'navigate',
+  new NetworkFirst({
+    cacheName: 'zad-pages-cache-v1',
+    networkTimeoutSeconds: 4,
+  })
+);
+
+registerRoute(
+  ({ url, request }) =>
+    request.method === 'GET' &&
+    url.origin === sw.location.origin &&
+    (url.pathname === '/api/content' ||
+      url.pathname === '/api/quran/meta' ||
+      url.pathname === '/api/quran/read' ||
+      url.pathname === '/api/prayer-times' ||
+      url.pathname === '/api/prayer-times/cities' ||
+      url.pathname === '/api/app-settings/public'),
+  new NetworkFirst({
+    cacheName: 'zad-api-offline-v1',
+    networkTimeoutSeconds: 4,
+  })
+);
 
 registerRoute(
   ({ url }) =>

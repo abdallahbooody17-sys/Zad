@@ -39,6 +39,17 @@ import {
   reverseGeocodeCityName,
   type AppPublicSettings,
 } from './prayer.ts';
+import {
+  awardGamificationAction,
+  claimFriendReferral,
+  computeBadgeProgress,
+  ensureUserGamification,
+  getCairoDateString,
+  getLeaderboard,
+  normalizeReferralCode,
+  type GamificationActionType,
+  type GamificationStore,
+} from './gamification.ts';
 
 export type ContentCategory =
   | 'أدعية'
@@ -89,6 +100,7 @@ export interface StoredMember {
   phone: string;
   email: string;
   full_name: string;
+  avatar_url?: string | null;
   role: 'member';
   passwordHash: string;
   created_at: string;
@@ -111,9 +123,32 @@ interface MembersStore {
   members: StoredMember[];
 }
 
-const SESSION_SECRET =
-  process.env.ADMIN_SESSION_SECRET?.trim() ||
-  crypto.randomBytes(32).toString('hex');
+function deriveSessionSecret(): string {
+  const explicit = process.env.ADMIN_SESSION_SECRET?.trim();
+  if (explicit) return explicit;
+
+  // On serverless platforms (e.g. Vercel), derive a deterministic HMAC key from existing
+  // server-only deployment secrets so cold starts do not invalidate active sessions.
+  const seedMaterial = [
+    process.env.SUPABASE_SERVICE_ROLE_KEY?.trim(),
+    process.env.VAPID_PRIVATE_KEY?.trim(),
+    process.env.ADMIN_PASSCODE?.trim(),
+    process.env.CRON_SECRET?.trim(),
+  ]
+    .filter(Boolean)
+    .join('|');
+
+  if (seedMaterial) {
+    return crypto
+      .createHmac('sha256', seedMaterial)
+      .update('zad-almuslim-session-signing-v1')
+      .digest('hex');
+  }
+
+  return crypto.randomBytes(32).toString('hex');
+}
+
+const SESSION_SECRET = deriveSessionSecret();
 
 const DEFAULT_POSTS: StoredPost[] = [
   {
@@ -203,6 +238,9 @@ let memoryQuranStore: QuranUsersStore = {
 };
 let memoryAppSettings: AppPublicSettings = {
   ...DEFAULT_APP_PUBLIC_SETTINGS,
+};
+let memoryGamificationStore: GamificationStore = {
+  users: {},
 };
 
 function resolveStorePath(filename: string): string {
@@ -355,6 +393,66 @@ function saveAppSettingsStore(next: AppPublicSettings): void {
   writeJsonStore('app-settings.json', next);
 }
 
+function getGamificationStore(): GamificationStore {
+  const loaded = readJsonStore<Partial<GamificationStore>>(
+    'gamification-store.json',
+    memoryGamificationStore
+  );
+  const normalized: GamificationStore = {
+    users:
+      loaded && typeof loaded.users === 'object' && loaded.users
+        ? loaded.users
+        : {},
+  };
+  memoryGamificationStore = normalized;
+  return normalized;
+}
+
+function saveGamificationStore(next: GamificationStore): void {
+  memoryGamificationStore = next;
+  writeJsonStore('gamification-store.json', next);
+}
+
+function validateAndNormalizeAvatarDataUrl(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  const match = /^data:image\/(jpeg|jpg|png|webp);base64,([A-Za-z0-9+/=]+)$/i.exec(
+    trimmed
+  );
+  if (!match) return null;
+  const subtype = match[1].toLowerCase() === 'jpg' ? 'jpeg' : match[1].toLowerCase();
+  const b64 = match[2];
+  if (b64.length > 720_000) return null;
+
+  let buf: Buffer;
+  try {
+    buf = Buffer.from(b64, 'base64');
+  } catch {
+    return null;
+  }
+  if (buf.length < 32 || buf.length > 512 * 1024) return null;
+
+  const isJpeg = buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff;
+  const isPng =
+    buf[0] === 0x89 &&
+    buf[1] === 0x50 &&
+    buf[2] === 0x4e &&
+    buf[3] === 0x47;
+  const isWebp =
+    buf.subarray(0, 4).toString('ascii') === 'RIFF' &&
+    buf.subarray(8, 12).toString('ascii') === 'WEBP';
+
+  if (
+    (subtype === 'jpeg' && !isJpeg) ||
+    (subtype === 'png' && !isPng) ||
+    (subtype === 'webp' && !isWebp)
+  ) {
+    return null;
+  }
+
+  return `data:image/${subtype};base64,${b64}`;
+}
+
 async function loadPersistedAppSettings(
   sb: SupabaseClient | null
 ): Promise<AppPublicSettings> {
@@ -381,33 +479,97 @@ async function loadPersistedAppSettings(
   return getAppSettingsStore();
 }
 
-async function resolveQuranUserIdentifier(
+async function resolveAuthenticatedUser(
   req: Request,
   sb: SupabaseClient | null
-): Promise<string | null> {
+): Promise<{
+  userId: string;
+  role: 'admin' | 'member';
+  displayName: string;
+  avatarUrl: string | null;
+} | null> {
+  const resolveFromToken = async (token: string) => {
+    const verified = verifySessionToken(token);
+    if (verified) {
+      if (verified.role === 'admin') {
+        return {
+          userId: 'passcode-admin',
+          role: 'admin' as const,
+          displayName: 'مدير المنصة',
+          avatarUrl: null,
+        };
+      }
+      const userId = verified.sub || verified.email || 'member';
+      const store = getMembersStore();
+      const member = store.members.find(
+        (m) => m.id === userId || m.phone === verified.email
+      );
+      return {
+        userId,
+        role: 'member' as const,
+        displayName: member?.full_name || 'عضو زاد المسلم',
+        avatarUrl: member?.avatar_url || null,
+      };
+    }
+
+    if (sb) {
+      try {
+        const { data, error } = await sb.auth.getUser(token);
+        if (!error && data.user) {
+          const meta = (data.user.user_metadata || {}) as Record<string, unknown>;
+          const { data: prof } = await sb
+            .from('profiles')
+            .select('full_name, avatar_url, role')
+            .eq('id', data.user.id)
+            .maybeSingle();
+          const metaName =
+            typeof meta.full_name === 'string' ? meta.full_name : '';
+          const metaAvatar =
+            typeof meta.avatar_url === 'string' ? meta.avatar_url : null;
+          return {
+            userId: data.user.id,
+            role: (prof?.role === 'admin' ? 'admin' : 'member') as
+              | 'admin'
+              | 'member',
+            displayName:
+              (typeof prof?.full_name === 'string' && prof.full_name.trim()) ||
+              metaName ||
+              'عضو زاد المسلم',
+            avatarUrl:
+              (typeof prof?.avatar_url === 'string' && prof.avatar_url) ||
+              metaAvatar ||
+              null,
+          };
+        }
+      } catch {
+        // Ignore invalid token
+      }
+    }
+    return null;
+  };
+
   const header = req.headers.authorization || '';
   if (header.startsWith('Bearer ')) {
     const token = header.slice('Bearer '.length).trim();
     if (token) {
-      const verified = verifySessionToken(token);
-      if (verified) {
-        return verified.role === 'admin'
-          ? 'passcode-admin'
-          : verified.sub || verified.email || 'member';
-      }
-      if (sb) {
-        try {
-          const { data, error } = await sb.auth.getUser(token);
-          if (!error && data.user) {
-            return data.user.id;
-          }
-        } catch {
-          // Ignore invalid Supabase token
-        }
-      }
+      const resolved = await resolveFromToken(token);
+      if (resolved) return resolved;
     }
   }
+
+  const cookieToken = getSessionCookieToken(req);
+  if (cookieToken && (req.method === 'GET' || verifyCookieOrigin(req))) {
+    return resolveFromToken(cookieToken);
+  }
   return null;
+}
+
+async function resolveQuranUserIdentifier(
+  req: Request,
+  sb: SupabaseClient | null
+): Promise<string | null> {
+  const user = await resolveAuthenticatedUser(req, sb);
+  return user ? user.userId : null;
 }
 
 function getEnvPasscode(): string {
@@ -452,15 +614,113 @@ function verifyAdminPasscode(passcode: string): boolean {
   return false;
 }
 
+const SESSION_COOKIE_NAME = 'zad_session';
+const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+const SESSION_MAX_LIFETIME_MS = 14 * 24 * 60 * 60 * 1000;
+
+function parseCookies(req: Request): Record<string, string> {
+  const raw = req.headers.cookie || '';
+  const out: Record<string, string> = {};
+  for (const part of raw.split(';')) {
+    const eqIdx = part.indexOf('=');
+    if (eqIdx === -1) continue;
+    const key = part.slice(0, eqIdx).trim();
+    const val = part.slice(eqIdx + 1).trim();
+    if (!key) continue;
+    try {
+      out[key] = decodeURIComponent(val);
+    } catch {
+      out[key] = val;
+    }
+  }
+  return out;
+}
+
+function getSessionCookieToken(req: Request): string | null {
+  const cookies = parseCookies(req);
+  const token = cookies[SESSION_COOKIE_NAME];
+  return token && token.trim() ? token.trim() : null;
+}
+
+function isHttpsRequest(req: Request): boolean {
+  if (req.secure) return true;
+  const proto = String(req.headers['x-forwarded-proto'] || '')
+    .split(',')[0]
+    .trim()
+    .toLowerCase();
+  return proto === 'https';
+}
+
+function setSessionCookie(req: Request, res: Response, token: string): void {
+  const maxAgeSec = Math.floor(SESSION_TTL_MS / 1000);
+  const parts = [
+    `${SESSION_COOKIE_NAME}=${encodeURIComponent(token)}`,
+    'Path=/',
+    'HttpOnly',
+    `Max-Age=${maxAgeSec}`,
+  ];
+  if (isHttpsRequest(req)) {
+    parts.push('Secure', 'SameSite=None', 'Partitioned');
+  } else {
+    parts.push('SameSite=Lax');
+  }
+  res.append('Set-Cookie', parts.join('; '));
+}
+
+function clearSessionCookie(req: Request, res: Response): void {
+  const parts = [
+    `${SESSION_COOKIE_NAME}=`,
+    'Path=/',
+    'HttpOnly',
+    'Max-Age=0',
+  ];
+  if (isHttpsRequest(req)) {
+    parts.push('Secure', 'SameSite=None', 'Partitioned');
+  } else {
+    parts.push('SameSite=Lax');
+  }
+  res.append('Set-Cookie', parts.join('; '));
+}
+
+function verifyCookieOrigin(req: Request): boolean {
+  const originHeader = req.headers.origin;
+  const hostHeader = String(
+    req.headers['x-forwarded-host'] || req.headers.host || ''
+  )
+    .split(',')[0]
+    .trim()
+    .toLowerCase();
+  if (typeof originHeader === 'string' && originHeader.trim()) {
+    try {
+      const originHost = new URL(originHeader).host.toLowerCase();
+      if (hostHeader && originHost === hostHeader) {
+        return true;
+      }
+    } catch {
+      // Fall through to custom header check
+    }
+  }
+  const requestedWith = String(req.headers['x-requested-with'] || '').trim();
+  return requestedWith.length > 0;
+}
+
 function signSessionToken(payloadData: {
   role: 'admin' | 'member';
   sub?: string;
   email?: string;
+  sessionStart?: number;
 }): string {
+  const now = Date.now();
+  const sessionStart = payloadData.sessionStart ?? now;
+  const maxExp = sessionStart + SESSION_MAX_LIFETIME_MS;
+  const exp = Math.min(now + SESSION_TTL_MS, maxExp);
   const payload = {
-    ...payloadData,
-    iat: Date.now(),
-    exp: Date.now() + 7 * 24 * 60 * 60 * 1000,
+    role: payloadData.role,
+    sub: payloadData.sub,
+    email: payloadData.email,
+    sessionStart,
+    iat: now,
+    exp,
     jti: crypto.randomBytes(12).toString('hex'),
   };
   const payloadB64 = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
@@ -473,7 +733,13 @@ function signSessionToken(payloadData: {
 
 function verifySessionToken(
   token: string
-): { role: 'admin' | 'member'; sub?: string; email?: string } | null {
+): {
+  role: 'admin' | 'member';
+  sub?: string;
+  email?: string;
+  exp: number;
+  sessionStart: number;
+} | null {
   const parts = token.split('.');
   if (parts.length !== 2) return null;
   const [payloadB64, sigB64] = parts;
@@ -490,7 +756,14 @@ function verifySessionToken(
   try {
     const parsed = JSON.parse(
       Buffer.from(payloadB64, 'base64url').toString('utf8')
-    ) as { role?: string; sub?: string; email?: string; exp?: number };
+    ) as {
+      role?: string;
+      sub?: string;
+      email?: string;
+      exp?: number;
+      iat?: number;
+      sessionStart?: number;
+    };
     if (
       (parsed.role !== 'admin' && parsed.role !== 'member') ||
       typeof parsed.exp !== 'number' ||
@@ -498,10 +771,21 @@ function verifySessionToken(
     ) {
       return null;
     }
+    const sessionStart =
+      typeof parsed.sessionStart === 'number'
+        ? parsed.sessionStart
+        : typeof parsed.iat === 'number'
+        ? parsed.iat
+        : Date.now();
+    if (Date.now() > sessionStart + SESSION_MAX_LIFETIME_MS) {
+      return null;
+    }
     return {
       role: parsed.role,
       sub: parsed.sub,
       email: parsed.email,
+      exp: parsed.exp,
+      sessionStart,
     };
   } catch {
     return null;
@@ -535,33 +819,54 @@ async function requireAdmin(
   next: NextFunction
 ): Promise<void> {
   const header = req.headers.authorization || '';
-  if (!header.startsWith('Bearer ')) {
-    res.status(401).json({ error: 'مطلوب تسجيل دخول الأدمن أولاً.' });
-    return;
+  if (header.startsWith('Bearer ')) {
+    const token = header.slice('Bearer '.length).trim();
+    const ok = await isAuthorizedAdminToken(token);
+    if (ok) {
+      next();
+      return;
+    }
   }
-  const token = header.slice('Bearer '.length).trim();
-  const ok = await isAuthorizedAdminToken(token);
-  if (!ok) {
-    res.status(401).json({ error: 'انتهت صلاحية جلسة الأدمن أو الرمز غير صالح.' });
-    return;
+  const cookieToken = getSessionCookieToken(req);
+  if (cookieToken) {
+    if (req.method !== 'GET' && !verifyCookieOrigin(req)) {
+      res.status(403).json({ error: 'طلب غير موثوق المصدر.' });
+      return;
+    }
+    const ok = await isAuthorizedAdminToken(cookieToken);
+    if (ok) {
+      next();
+      return;
+    }
   }
-  next();
+  res.status(401).json({ error: 'مطلوب تسجيل دخول الأدمن أولاً.' });
 }
 
 function requireMember(req: Request, res: Response, next: NextFunction): void {
   const header = req.headers.authorization || '';
-  if (!header.startsWith('Bearer ')) {
-    res.status(401).json({ error: 'يرجى تسجيل الدخول أولاً.' });
-    return;
+  if (header.startsWith('Bearer ')) {
+    const token = header.slice('Bearer '.length).trim();
+    const verified = verifySessionToken(token);
+    if (verified && verified.role === 'member' && verified.sub) {
+      (req as Request & { memberId?: string }).memberId = verified.sub;
+      next();
+      return;
+    }
   }
-  const token = header.slice('Bearer '.length).trim();
-  const verified = verifySessionToken(token);
-  if (!verified || verified.role !== 'member' || !verified.sub) {
-    res.status(401).json({ error: 'انتهت صلاحية الجلسة، يرجى تسجيل الدخول مجدداً.' });
-    return;
+  const cookieToken = getSessionCookieToken(req);
+  if (cookieToken) {
+    if (req.method !== 'GET' && !verifyCookieOrigin(req)) {
+      res.status(403).json({ error: 'طلب غير موثوق المصدر.' });
+      return;
+    }
+    const verified = verifySessionToken(cookieToken);
+    if (verified && verified.role === 'member' && verified.sub) {
+      (req as Request & { memberId?: string }).memberId = verified.sub;
+      next();
+      return;
+    }
   }
-  (req as Request & { memberId?: string }).memberId = verified.sub;
-  next();
+  res.status(401).json({ error: 'انتهت صلاحية الجلسة، يرجى تسجيل الدخول مجدداً.' });
 }
 
 function normalizeSupabaseUrl(raw?: string): string | null {
@@ -670,34 +975,49 @@ export function createApiRouter(): express.Router {
   const router = express.Router();
   router.use(express.json({ limit: '1mb' }));
 
-  // Public content read (used when Supabase client is not configured)
+  // Public content read (serves Supabase first, falls back cleanly to server-store or starter posts)
   router.get('/content', async (_req: Request, res: Response) => {
     const sb = getSupabaseAdminClient();
     if (sb) {
-      const [{ data: posts }, { data: notices }] = await Promise.all([
-        sb
-          .from('posts')
-          .select('*')
-          .eq('is_published', true)
-          .order('created_at', { ascending: false }),
-        sb
-          .from('notifications')
-          .select('*')
-          .order('created_at', { ascending: false })
-          .limit(30),
-      ]);
-      res.json({
-        source: 'supabase',
-        posts: posts ?? [],
-        notices: notices ?? [],
-      });
-      return;
+      try {
+        const [{ data: posts, error: pErr }, { data: notices, error: nErr }] =
+          await Promise.all([
+            sb
+              .from('posts')
+              .select('*')
+              .eq('is_published', true)
+              .order('created_at', { ascending: false }),
+            sb
+              .from('notifications')
+              .select('*')
+              .order('created_at', { ascending: false })
+              .limit(50),
+          ]);
+        if (!pErr && !nErr) {
+          const dbPosts = posts ?? [];
+          const dbNotices = notices ?? [];
+          res.json({
+            source: 'supabase',
+            hasDatabasePosts: dbPosts.length > 0,
+            posts:
+              dbPosts.length > 0
+                ? dbPosts
+                : DEFAULT_POSTS.map((p) => ({ ...p, isSample: true })),
+            notices: dbNotices,
+          });
+          return;
+        }
+      } catch {
+        // Fall through to server-store on Supabase error
+      }
     }
 
     const store = getContentStore();
+    const published = store.posts.filter((p) => p.is_published !== false);
     res.json({
       source: 'server-store',
-      posts: store.posts.filter((p) => p.is_published !== false),
+      hasDatabasePosts: published.length > 0,
+      posts: published,
       notices: store.notices,
     });
   });
@@ -746,6 +1066,7 @@ export function createApiRouter(): express.Router {
 
     saveAuthStore({ passcodeHash: hashSecret(rawPasscode) });
     const token = signSessionToken({ role: 'admin' });
+    setSessionCookie(req, res, token);
     res.status(201).json({ token });
   });
 
@@ -775,11 +1096,93 @@ export function createApiRouter(): express.Router {
     }
 
     const token = signSessionToken({ role: 'admin' });
+    setSessionCookie(req, res, token);
     res.json({ token });
   });
 
   router.get('/admin/verify', requireAdmin, (_req: Request, res: Response) => {
     res.json({ valid: true });
+  });
+
+  // Restore & smoothly refresh current session across reloads / browser reopen
+  router.get('/auth/session', (req: Request, res: Response) => {
+    const authHeader = req.headers.authorization || '';
+    const bearerToken = authHeader.startsWith('Bearer ')
+      ? authHeader.slice('Bearer '.length).trim()
+      : null;
+    const rawToken = bearerToken || getSessionCookieToken(req);
+
+    if (!rawToken) {
+      res.json({ authenticated: false });
+      return;
+    }
+
+    const verified = verifySessionToken(rawToken);
+    if (!verified) {
+      clearSessionCookie(req, res);
+      res.json({ authenticated: false });
+      return;
+    }
+
+    // Rolling refresh when < 3 days remain (bounded by 14-day max sessionStart)
+    let activeToken = rawToken;
+    const remainingMs = verified.exp - Date.now();
+    if (
+      remainingMs < 3 * 24 * 60 * 60 * 1000 &&
+      Date.now() + 60 * 1000 < verified.sessionStart + SESSION_MAX_LIFETIME_MS
+    ) {
+      activeToken = signSessionToken({
+        role: verified.role,
+        sub: verified.sub,
+        email: verified.email,
+        sessionStart: verified.sessionStart,
+      });
+      setSessionCookie(req, res, activeToken);
+    }
+
+    if (verified.role === 'admin') {
+      res.json({
+        authenticated: true,
+        role: 'admin',
+        token: activeToken,
+        user: {
+          id: 'passcode-admin',
+          email: 'إدارة زاد المسلم',
+          full_name: 'مدير المنصة',
+          role: 'admin',
+        },
+      });
+      return;
+    }
+
+    const store = getMembersStore();
+    const member = store.members.find(
+      (m) => m.id === verified.sub || m.phone === verified.email
+    );
+    const phone = member?.phone || verified.email || '';
+
+    res.json({
+      authenticated: true,
+      role: 'member',
+      token: activeToken,
+      user: {
+        id: member?.id || verified.sub || phone,
+        phone,
+        email: phone,
+        full_name: member?.full_name || null,
+        avatar_url: member?.avatar_url || null,
+        role: 'member',
+      },
+    });
+  });
+
+  router.post('/auth/logout', (req: Request, res: Response) => {
+    if (!verifyCookieOrigin(req)) {
+      res.status(403).json({ error: 'طلب غير موثوق المصدر.' });
+      return;
+    }
+    clearSessionCookie(req, res);
+    res.json({ ok: true });
   });
 
   // Member registration by name + 11-digit phone + password (always role = 'member')
@@ -855,6 +1258,7 @@ export function createApiRouter(): express.Router {
         phone,
         email: phone,
         full_name: fullName,
+        avatar_url: null,
         role: 'member',
         passwordHash: hashSecret(password),
         created_at: new Date().toISOString(),
@@ -863,19 +1267,75 @@ export function createApiRouter(): express.Router {
       saveMembersStore({
         members: [created, ...store.members.filter((m) => m.phone !== phone)],
       });
+
+      const referralInput = normalizeReferralCode(obj.referralCode);
+      await ensureUserGamification({
+        sb: sbAdmin,
+        getLocalStore: getGamificationStore,
+        saveLocalStore: saveGamificationStore,
+        userId: created.id,
+        displayName: created.full_name,
+        avatarUrl: null,
+      });
+
+      let referralMessage: string | null = null;
+      if (referralInput) {
+        const refRes = await claimFriendReferral({
+          sb: sbAdmin,
+          getLocalStore: getGamificationStore,
+          saveLocalStore: saveGamificationStore,
+          userId: created.id,
+          displayName: created.full_name,
+          avatarUrl: null,
+          referralCode: referralInput,
+        });
+        if (refRes.ok) {
+          referralMessage = refRes.message;
+        }
+      }
+
       const token = signSessionToken({
         role: 'member',
         sub: created.id,
         email: created.phone,
       });
+      setSessionCookie(req, res, token);
+
+      let supabaseSession: {
+        access_token: string;
+        refresh_token: string;
+      } | null = null;
+      const sbAuth = getSupabaseAuthClient();
+      if (sbAuth) {
+        try {
+          const { data: sbSignIn } = await sbAuth.auth.signInWithPassword({
+            email: phoneToInternalEmail(phone),
+            password,
+          });
+          if (
+            sbSignIn.session?.access_token &&
+            sbSignIn.session?.refresh_token
+          ) {
+            supabaseSession = {
+              access_token: sbSignIn.session.access_token,
+              refresh_token: sbSignIn.session.refresh_token,
+            };
+          }
+        } catch {
+          // Non-fatal if Supabase Auth isn't active
+        }
+      }
 
       res.status(201).json({
         token,
+        supabaseSession,
+        referralMessage,
         user: {
           id: created.id,
           phone: created.phone,
           email: created.phone,
           full_name: created.full_name,
+          avatar_url: null,
           role: 'member',
         },
       });
@@ -932,6 +1392,8 @@ export function createApiRouter(): express.Router {
                 email: phone,
                 full_name:
                   typeof meta.full_name === 'string' ? meta.full_name : '',
+                avatar_url:
+                  typeof meta.avatar_url === 'string' ? meta.avatar_url : null,
                 role: 'member',
                 passwordHash: hashSecret(password),
                 created_at:
@@ -988,14 +1450,42 @@ export function createApiRouter(): express.Router {
         sub: member.id,
         email: member.phone,
       });
+      setSessionCookie(req, res, token);
+
+      let supabaseSession: {
+        access_token: string;
+        refresh_token: string;
+      } | null = null;
+      const sbAuth = getSupabaseAuthClient();
+      if (sbAuth) {
+        try {
+          const { data: sbSignIn } = await sbAuth.auth.signInWithPassword({
+            email: phoneToInternalEmail(phone),
+            password,
+          });
+          if (
+            sbSignIn.session?.access_token &&
+            sbSignIn.session?.refresh_token
+          ) {
+            supabaseSession = {
+              access_token: sbSignIn.session.access_token,
+              refresh_token: sbSignIn.session.refresh_token,
+            };
+          }
+        } catch {
+          // Non-fatal
+        }
+      }
 
       res.json({
         token,
+        supabaseSession,
         user: {
           id: member.id,
           phone: member.phone,
           email: member.phone,
           full_name: member.full_name || null,
+          avatar_url: member.avatar_url || null,
           role: 'member',
         },
       });
@@ -1007,34 +1497,308 @@ export function createApiRouter(): express.Router {
   });
 
   // Member profile update (name only; role cannot be changed)
-  router.patch('/member/profile', requireMember, (req: Request, res: Response) => {
-    const memberId = (req as Request & { memberId?: string }).memberId;
+  router.patch('/member/profile', async (req: Request, res: Response) => {
+    const sb = getSupabaseAdminClient();
+    const authUser = await resolveAuthenticatedUser(req, sb);
+    if (!authUser || authUser.userId === 'passcode-admin') {
+      res.status(401).json({ error: 'انتهت صلاحية الجلسة، يرجى تسجيل الدخول مجدداً.' });
+      return;
+    }
+
     const fullName =
       req.body && typeof req.body.fullName === 'string'
         ? req.body.fullName.trim().slice(0, 100)
         : '';
-
-    const store = getMembersStore();
-    const idx = store.members.findIndex((m) => m.id === memberId);
-    if (idx === -1) {
-      res.status(404).json({ error: 'الحساب غير موجود.' });
+    if (fullName.length < 2) {
+      res.status(400).json({ error: 'يرجى إدخال اسم لا يقل عن حرفين.' });
       return;
     }
 
-    store.members[idx] = {
-      ...store.members[idx],
-      full_name: fullName,
-    };
-    saveMembersStore(store);
+    const store = getMembersStore();
+    const idx = store.members.findIndex((m) => m.id === authUser.userId);
+    if (idx >= 0) {
+      store.members[idx] = {
+        ...store.members[idx],
+        full_name: fullName,
+      };
+      saveMembersStore(store);
+    }
 
+    if (sb) {
+      try {
+        await sb
+          .from('profiles')
+          .update({ full_name: fullName })
+          .eq('id', authUser.userId);
+      } catch {
+        // Ignore if profiles row doesn't exist
+      }
+    }
+
+    await ensureUserGamification({
+      sb,
+      getLocalStore: getGamificationStore,
+      saveLocalStore: saveGamificationStore,
+      userId: authUser.userId,
+      displayName: fullName,
+      avatarUrl: authUser.avatarUrl,
+    });
+
+    const updatedMember = idx >= 0 ? store.members[idx] : null;
     res.json({
       user: {
-        id: store.members[idx].id,
-        phone: store.members[idx].phone,
-        email: store.members[idx].phone,
-        full_name: store.members[idx].full_name || null,
-        role: 'member',
+        id: authUser.userId,
+        phone: updatedMember?.phone || null,
+        email: updatedMember?.phone || '',
+        full_name: fullName,
+        avatar_url: updatedMember?.avatar_url ?? authUser.avatarUrl,
+        role: authUser.role,
       },
+    });
+  });
+
+  // Profile Avatar Upload & Removal (validated JPEG/PNG/WebP data URLs, never SVG)
+  router.post('/user/avatar', async (req: Request, res: Response) => {
+    const sb = getSupabaseAdminClient();
+    const authUser = await resolveAuthenticatedUser(req, sb);
+    if (!authUser) {
+      res.status(401).json({ error: 'يرجى تسجيل الدخول أولاً.' });
+      return;
+    }
+
+    const normalizedAvatar = validateAndNormalizeAvatarDataUrl(
+      req.body && typeof req.body === 'object'
+        ? (req.body as Record<string, unknown>).avatarDataUrl
+        : null
+    );
+    if (!normalizedAvatar) {
+      res.status(400).json({
+        error: 'يرجى اختيار صورة صالحة بصيغة JPG أو PNG أو WebP وبحجم أقل من 512 كيلوبايت.',
+      });
+      return;
+    }
+
+    const store = getMembersStore();
+    const idx = store.members.findIndex((m) => m.id === authUser.userId);
+    if (idx >= 0) {
+      store.members[idx] = {
+        ...store.members[idx],
+        avatar_url: normalizedAvatar,
+      };
+      saveMembersStore(store);
+    }
+
+    if (sb && authUser.userId !== 'passcode-admin') {
+      try {
+        await sb
+          .from('profiles')
+          .update({ avatar_url: normalizedAvatar })
+          .eq('id', authUser.userId);
+        const { data: userRes } = await sb.auth.admin.getUserById(authUser.userId);
+        if (userRes?.user) {
+          await sb.auth.admin.updateUserById(authUser.userId, {
+            user_metadata: {
+              ...(userRes.user.user_metadata || {}),
+              avatar_url: normalizedAvatar,
+            },
+          });
+        }
+      } catch {
+        // Non-fatal if Supabase profiles.avatar_url column isn't migrated yet
+      }
+    }
+
+    await ensureUserGamification({
+      sb,
+      getLocalStore: getGamificationStore,
+      saveLocalStore: saveGamificationStore,
+      userId: authUser.userId,
+      displayName: authUser.displayName,
+      avatarUrl: normalizedAvatar,
+    });
+
+    res.json({ ok: true, avatar_url: normalizedAvatar });
+  });
+
+  router.delete('/user/avatar', async (req: Request, res: Response) => {
+    const sb = getSupabaseAdminClient();
+    const authUser = await resolveAuthenticatedUser(req, sb);
+    if (!authUser) {
+      res.status(401).json({ error: 'يرجى تسجيل الدخول أولاً.' });
+      return;
+    }
+
+    const store = getMembersStore();
+    const idx = store.members.findIndex((m) => m.id === authUser.userId);
+    if (idx >= 0) {
+      store.members[idx] = {
+        ...store.members[idx],
+        avatar_url: null,
+      };
+      saveMembersStore(store);
+    }
+
+    if (sb && authUser.userId !== 'passcode-admin') {
+      try {
+        await sb
+          .from('profiles')
+          .update({ avatar_url: null })
+          .eq('id', authUser.userId);
+        const { data: userRes } = await sb.auth.admin.getUserById(authUser.userId);
+        if (userRes?.user) {
+          await sb.auth.admin.updateUserById(authUser.userId, {
+            user_metadata: {
+              ...(userRes.user.user_metadata || {}),
+              avatar_url: null,
+            },
+          });
+        }
+      } catch {
+        // Non-fatal
+      }
+    }
+
+    await ensureUserGamification({
+      sb,
+      getLocalStore: getGamificationStore,
+      saveLocalStore: saveGamificationStore,
+      userId: authUser.userId,
+      displayName: authUser.displayName,
+      avatarUrl: null,
+    });
+
+    res.json({ ok: true, avatar_url: null });
+  });
+
+  // ============================================================================
+  // Points & Friend Referral System Routes
+  // ============================================================================
+
+  async function buildGamificationResponse(
+    sb: SupabaseClient | null,
+    user: { userId: string; displayName: string; avatarUrl: string | null }
+  ) {
+    const { record, source } = await ensureUserGamification({
+      sb,
+      getLocalStore: getGamificationStore,
+      saveLocalStore: saveGamificationStore,
+      userId: user.userId,
+      displayName: user.displayName,
+      avatarUrl: user.avatarUrl,
+    });
+    const leaderboard = await getLeaderboard({
+      sb,
+      getLocalStore: getGamificationStore,
+      currentUserId: user.userId,
+    });
+    const badge = computeBadgeProgress(record.points);
+    const today = getCairoDateString();
+
+    return {
+      points: record.points,
+      badge_title: badge.badge_title,
+      next_badge_title: badge.next_badge_title,
+      points_to_next_badge: badge.points_to_next_badge,
+      progress_percent: badge.progress_percent,
+      referral_code: record.referral_code,
+      referred_by: record.referred_by,
+      referrals_count: record.referrals_count,
+      streak_days: record.streak_days,
+      can_claim_daily_checkin: record.last_checkin_date !== today,
+      push_bonus_awarded: record.push_bonus_awarded,
+      transactions: record.transactions,
+      leaderboard,
+      source,
+    };
+  }
+
+  router.get('/gamification/me', async (req: Request, res: Response) => {
+    const sb = getSupabaseAdminClient();
+    const authUser = await resolveAuthenticatedUser(req, sb);
+    if (!authUser) {
+      res.status(401).json({ error: 'يرجى تسجيل الدخول لعرض نقاطك.' });
+      return;
+    }
+
+    const summary = await buildGamificationResponse(sb, authUser);
+    res.json(summary);
+  });
+
+  router.post('/gamification/action', async (req: Request, res: Response) => {
+    const sb = getSupabaseAdminClient();
+    const authUser = await resolveAuthenticatedUser(req, sb);
+    if (!authUser) {
+      res.status(401).json({ error: 'يرجى تسجيل الدخول أولاً.' });
+      return;
+    }
+
+    const rawAction =
+      req.body && typeof req.body === 'object'
+        ? (req.body as Record<string, unknown>).action
+        : '';
+    const allowed: GamificationActionType[] = [
+      'daily_checkin',
+      'tasbih_round',
+      'quran_read',
+      'enable_push',
+    ];
+    if (!allowed.includes(rawAction as GamificationActionType)) {
+      res.status(400).json({ error: 'نوع المكافأة غير صالح.' });
+      return;
+    }
+
+    const result = await awardGamificationAction({
+      sb,
+      getLocalStore: getGamificationStore,
+      saveLocalStore: saveGamificationStore,
+      userId: authUser.userId,
+      displayName: authUser.displayName,
+      avatarUrl: authUser.avatarUrl,
+      action: rawAction as GamificationActionType,
+    });
+
+    const summary = await buildGamificationResponse(sb, authUser);
+    res.json({
+      awarded: result.awarded,
+      pointsAdded: result.pointsAdded,
+      message: result.message,
+      summary,
+    });
+  });
+
+  router.post('/gamification/claim-referral', async (req: Request, res: Response) => {
+    const sb = getSupabaseAdminClient();
+    const authUser = await resolveAuthenticatedUser(req, sb);
+    if (!authUser) {
+      res.status(401).json({ error: 'يرجى تسجيل الدخول أولاً.' });
+      return;
+    }
+
+    const rawCode =
+      req.body && typeof req.body === 'object'
+        ? (req.body as Record<string, unknown>).referralCode
+        : '';
+    const outcome = await claimFriendReferral({
+      sb,
+      getLocalStore: getGamificationStore,
+      saveLocalStore: saveGamificationStore,
+      userId: authUser.userId,
+      displayName: authUser.displayName,
+      avatarUrl: authUser.avatarUrl,
+      referralCode: typeof rawCode === 'string' ? rawCode : '',
+    });
+
+    if (!outcome.ok) {
+      res.status(400).json({ error: outcome.message });
+      return;
+    }
+
+    const summary = await buildGamificationResponse(sb, authUser);
+    res.json({
+      ok: true,
+      message: outcome.message,
+      pointsAdded: outcome.pointsAdded,
+      summary,
     });
   });
 
@@ -1074,29 +1838,113 @@ export function createApiRouter(): express.Router {
     res.status(201).json({ ok: true });
   });
 
+  async function broadcastAdminNoticeAndPush(params: {
+    sb: SupabaseClient | null;
+    title: string;
+    body: string;
+    url: string;
+    reminderTypeLabel: string;
+    saveNoticeRow: boolean;
+    sendPush: boolean;
+  }): Promise<{
+    notice: StoredNotice | null;
+    pushSentCount: number;
+    pushSubscribers: number;
+    pushWarning: string | null;
+  }> {
+    const {
+      sb,
+      title,
+      body,
+      url,
+      reminderTypeLabel,
+      saveNoticeRow,
+      sendPush,
+    } = params;
+
+    let savedNotice: StoredNotice | null = null;
+    if (saveNoticeRow) {
+      if (sb) {
+        const { data } = await sb
+          .from('notifications')
+          .insert({ title, body })
+          .select('*')
+          .single();
+        if (data) savedNotice = data as StoredNotice;
+      } else {
+        const created: StoredNotice = {
+          id: crypto.randomUUID(),
+          title,
+          body,
+          created_at: new Date().toISOString(),
+        };
+        const contentStore = getContentStore();
+        saveContentStore({
+          ...contentStore,
+          notices: [created, ...contentStore.notices],
+        });
+        savedNotice = created;
+      }
+    }
+
+    let pushSentCount = 0;
+    let pushSubscribers = 0;
+    let pushWarning: string | null = null;
+
+    if (sendPush) {
+      try {
+        const pushRes = await dispatchWebPushNotifications({
+          sb,
+          getLocalStore: getPushStore,
+          saveLocalStore: savePushStore,
+          title,
+          body,
+          url,
+          reminderKey: 'instant',
+          reminderTypeLabel,
+          alsoSaveInAppNotice: false,
+        });
+        pushSentCount = pushRes.sentCount;
+        pushSubscribers = pushRes.totalSubscribers;
+      } catch (err: unknown) {
+        pushWarning =
+          err instanceof Error ? err.message : 'تعذر إرسال تنبيه Web Push.';
+      }
+    }
+
+    return {
+      notice: savedNotice,
+      pushSentCount,
+      pushSubscribers,
+      pushWarning,
+    };
+  }
+
   // Admin: list all posts (including drafts) & notifications
   router.get('/admin/posts', requireAdmin, async (_req: Request, res: Response) => {
     const sb = getSupabaseAdminClient();
     if (sb) {
-      const [{ data: posts, error: pErr }, { data: notices, error: nErr }] =
-        await Promise.all([
-          sb.from('posts').select('*').order('created_at', { ascending: false }),
-          sb
-            .from('notifications')
-            .select('*')
-            .order('created_at', { ascending: false })
-            .limit(30),
-        ]);
-      if (pErr || nErr) {
-        res.status(500).json({ error: (pErr || nErr)?.message });
-        return;
+      try {
+        const [{ data: posts, error: pErr }, { data: notices, error: nErr }] =
+          await Promise.all([
+            sb.from('posts').select('*').order('created_at', { ascending: false }),
+            sb
+              .from('notifications')
+              .select('*')
+              .order('created_at', { ascending: false })
+              .limit(50),
+          ]);
+        if (!pErr && !nErr) {
+          res.json({
+            source: 'supabase',
+            posts: posts ?? [],
+            notices: notices ?? [],
+          });
+          return;
+        }
+      } catch {
+        // Fallback to server-store
       }
-      res.json({
-        source: 'supabase',
-        posts: posts ?? [],
-        notices: notices ?? [],
-      });
-      return;
     }
 
     const store = getContentStore();
@@ -1107,7 +1955,7 @@ export function createApiRouter(): express.Router {
     });
   });
 
-  // Admin: create post
+  // Admin: create post (optionally broadcasts in-app notice + Web Push automatically to everyone)
   router.post('/admin/posts', requireAdmin, async (req: Request, res: Response) => {
     const parsed = validatePostBody(req.body);
     if (!parsed) {
@@ -1115,7 +1963,13 @@ export function createApiRouter(): express.Router {
       return;
     }
 
+    const obj = (req.body || {}) as Record<string, unknown>;
+    const notifyUsers =
+      parsed.is_published && obj.notifyUsers !== false;
+
     const sb = getSupabaseAdminClient();
+    let createdPost: StoredPost | null = null;
+
     if (sb) {
       const { data, error } = await sb
         .from('posts')
@@ -1126,23 +1980,47 @@ export function createApiRouter(): express.Router {
         res.status(500).json({ error: error.message });
         return;
       }
-      res.status(201).json({ post: data });
-      return;
+      createdPost = data as StoredPost;
+    } else {
+      const now = new Date().toISOString();
+      const created: StoredPost = {
+        id: crypto.randomUUID(),
+        ...parsed,
+        created_at: now,
+        updated_at: now,
+      };
+      const store = getContentStore();
+      saveContentStore({
+        ...store,
+        posts: [created, ...store.posts],
+      });
+      createdPost = created;
     }
 
-    const now = new Date().toISOString();
-    const created: StoredPost = {
-      id: crypto.randomUUID(),
-      ...parsed,
-      created_at: now,
-      updated_at: now,
-    };
-    const store = getContentStore();
-    saveContentStore({
-      ...store,
-      posts: [created, ...store.posts],
-    });
-    res.status(201).json({ post: created });
+    let broadcast: {
+      notice: StoredNotice | null;
+      pushSentCount: number;
+      pushSubscribers: number;
+      pushWarning: string | null;
+    } | null = null;
+
+    if (notifyUsers) {
+      const excerpt =
+        parsed.body.length > 160
+          ? `${parsed.body.slice(0, 157)}...`
+          : parsed.body;
+      broadcast = await broadcastAdminNoticeAndPush({
+        sb,
+        title: `تحديث جديد في ${parsed.category}: ${parsed.title}`,
+        body: excerpt,
+        url: `/?tab=library&category=${encodeURIComponent(parsed.category)}`,
+        reminderTypeLabel: 'تحديث محتوى',
+        saveNoticeRow: true,
+        sendPush: true,
+      });
+    }
+
+    res.status(201).json({ post: createdPost, broadcast });
   });
 
   // Admin: seed starter posts into Supabase
@@ -1231,6 +2109,7 @@ export function createApiRouter(): express.Router {
       return;
     }
 
+    let updatedPost: StoredPost | null = null;
     if (sb) {
       const { data, error } = await sb
         .from('posts')
@@ -1242,23 +2121,41 @@ export function createApiRouter(): express.Router {
         res.status(500).json({ error: error.message });
         return;
       }
-      res.json({ post: data });
-      return;
+      updatedPost = data as StoredPost;
+    } else {
+      const store = getContentStore();
+      const idx = store.posts.findIndex((p) => p.id === id);
+      if (idx === -1) {
+        res.status(404).json({ error: 'المنشور غير موجود.' });
+        return;
+      }
+      store.posts[idx] = {
+        ...store.posts[idx],
+        ...parsed,
+        updated_at: new Date().toISOString(),
+      };
+      saveContentStore(store);
+      updatedPost = store.posts[idx];
     }
 
-    const store = getContentStore();
-    const idx = store.posts.findIndex((p) => p.id === id);
-    if (idx === -1) {
-      res.status(404).json({ error: 'المنشور غير موجود.' });
-      return;
+    let broadcast = null;
+    if (parsed.is_published && obj.notifyUsers === true) {
+      const excerpt =
+        parsed.body.length > 160
+          ? `${parsed.body.slice(0, 157)}...`
+          : parsed.body;
+      broadcast = await broadcastAdminNoticeAndPush({
+        sb,
+        title: `تحديث جديد في ${parsed.category}: ${parsed.title}`,
+        body: excerpt,
+        url: `/?tab=library&category=${encodeURIComponent(parsed.category)}`,
+        reminderTypeLabel: 'تحديث محتوى',
+        saveNoticeRow: true,
+        sendPush: true,
+      });
     }
-    store.posts[idx] = {
-      ...store.posts[idx],
-      ...parsed,
-      updated_at: new Date().toISOString(),
-    };
-    saveContentStore(store);
-    res.json({ post: store.posts[idx] });
+
+    res.json({ post: updatedPost, broadcast });
   });
 
   // Admin: delete post
@@ -1292,7 +2189,7 @@ export function createApiRouter(): express.Router {
     }
   );
 
-  // Admin: publish notification
+  // Admin: publish notification (saves in-app notice AND optionally dispatches Web Push)
   router.post(
     '/admin/notifications',
     requireAdmin,
@@ -1300,6 +2197,7 @@ export function createApiRouter(): express.Router {
       const obj = (req.body || {}) as Record<string, unknown>;
       const title = typeof obj.title === 'string' ? obj.title.trim() : '';
       const body = typeof obj.body === 'string' ? obj.body.trim() : '';
+      const alsoSendPush = obj.alsoSendPush !== false;
 
       if (!title || title.length > 200 || !body || body.length > 4000) {
         res.status(400).json({ error: 'يرجى إدخال عنوان ونص الإشعار.' });
@@ -1307,32 +2205,22 @@ export function createApiRouter(): express.Router {
       }
 
       const sb = getSupabaseAdminClient();
-      if (sb) {
-        const { data, error } = await sb
-          .from('notifications')
-          .insert({ title, body })
-          .select('*')
-          .single();
-        if (error) {
-          res.status(500).json({ error: error.message });
-          return;
-        }
-        res.status(201).json({ notification: data });
-        return;
-      }
-
-      const created: StoredNotice = {
-        id: crypto.randomUUID(),
+      const broadcast = await broadcastAdminNoticeAndPush({
+        sb,
         title,
         body,
-        created_at: new Date().toISOString(),
-      };
-      const store = getContentStore();
-      saveContentStore({
-        ...store,
-        notices: [created, ...store.notices],
+        url: '/?tab=notifications',
+        reminderTypeLabel: 'إشعار عام',
+        saveNoticeRow: true,
+        sendPush: alsoSendPush,
       });
-      res.status(201).json({ notification: created });
+
+      res.status(201).json({
+        notification: broadcast.notice,
+        pushSentCount: broadcast.pushSentCount,
+        pushSubscribers: broadcast.pushSubscribers,
+        pushWarning: broadcast.pushWarning,
+      });
     }
   );
 
@@ -1376,6 +2264,7 @@ export function createApiRouter(): express.Router {
     res.json({
       configured: vapid.configured,
       publicKey: vapid.publicKey,
+      reason: vapid.reason,
     });
   });
 

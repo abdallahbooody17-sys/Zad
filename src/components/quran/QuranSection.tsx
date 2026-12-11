@@ -33,6 +33,7 @@ interface QuranSectionProps {
   getAuthHeaders: () => Promise<Record<string, string>>;
   initialJump?: { surah: number; ayah?: number } | null;
   onNotifyToast: (msg: string) => void;
+  onProgressSaved?: () => void;
 }
 
 export function QuranSection({
@@ -40,6 +41,7 @@ export function QuranSection({
   getAuthHeaders,
   initialJump,
   onNotifyToast,
+  onProgressSaved,
 }: QuranSectionProps) {
   const quran = useQuranData(userKey, getAuthHeaders);
   const audio = useQuranAudio(quran.settings.preferred_reciter);
@@ -273,6 +275,7 @@ export function QuranSection({
                       ayah.numberInSurah
                     )}`
                   );
+                  onProgressSaved?.();
                 }}
                 onPlayContinuous={audio.playContinuousFromAyah}
                 onTogglePlayPause={() => void audio.togglePlayPause()}
@@ -381,6 +384,7 @@ export function QuranSection({
               ayah.numberInSurah
             )}`
           );
+          onProgressSaved?.();
         }}
         onNotifyToast={onNotifyToast}
       />

@@ -14,6 +14,7 @@ create table if not exists public.profiles (
 );
 
 alter table public.profiles add column if not exists phone text;
+alter table public.profiles add column if not exists avatar_url text;
 
 -- 2) جدول المحتوى الإسلامي (الأدعية، الأذكار، الآيات، الأحاديث، قصص الأنبياء، الخواطر)
 create table if not exists public.posts (
@@ -485,4 +486,59 @@ for all to authenticated
 using (public.is_admin())
 with check (public.is_admin());
 
+-- ============================================================================
+-- 12) نظام النقاط ودعوة الأصدقاء (Gamification & Referrals)
+-- ============================================================================
 
+create table if not exists public.user_gamification (
+  user_id text primary key,
+  display_name text not null default 'عضو زاد المسلم',
+  avatar_url text,
+  points integer not null default 10 check (points >= 0),
+  referral_code text not null unique,
+  referred_by text,
+  referrals_count integer not null default 0 check (referrals_count >= 0),
+  streak_days integer not null default 0 check (streak_days >= 0),
+  last_checkin_date text,
+  daily_tasbih_awards_date text,
+  daily_tasbih_awards_count integer not null default 0,
+  daily_quran_award_date text,
+  push_bonus_awarded boolean not null default false,
+  updated_at timestamptz not null default now()
+);
+
+create index if not exists idx_user_gamification_points
+  on public.user_gamification (points desc);
+
+create index if not exists idx_user_gamification_refcode
+  on public.user_gamification (referral_code);
+
+drop trigger if exists trg_user_gamification_updated_at on public.user_gamification;
+create trigger trg_user_gamification_updated_at
+before update on public.user_gamification
+for each row execute procedure public.set_post_updated_at();
+
+create table if not exists public.point_transactions (
+  id uuid primary key default gen_random_uuid(),
+  user_id text not null,
+  action_key text not null,
+  label text not null,
+  points integer not null,
+  created_at timestamptz not null default now()
+);
+
+create index if not exists idx_point_transactions_user
+  on public.point_transactions (user_id, created_at desc);
+
+alter table public.user_gamification enable row level security;
+alter table public.point_transactions enable row level security;
+
+drop policy if exists "users read own gamification" on public.user_gamification;
+create policy "users read own gamification" on public.user_gamification
+for select to authenticated
+using (user_id = auth.uid()::text);
+
+drop policy if exists "users read own point transactions" on public.point_transactions;
+create policy "users read own point transactions" on public.point_transactions
+for select to authenticated
+using (user_id = auth.uid()::text);

@@ -3,6 +3,7 @@ import {
   ChevronLeft,
   Eye,
   EyeOff,
+  Gift,
   KeyRound,
   LoaderCircle,
   LockKeyhole,
@@ -18,9 +19,11 @@ interface AuthScreenProps {
   onMemberAuthenticated: (
     user: { id: string; email: string; phone?: string },
     profile: Profile | null,
-    memberToken?: string | null
-  ) => void;
-  onAdminAuthenticated: (token: string) => void;
+    memberToken?: string | null,
+    supabaseSession?: { access_token: string; refresh_token: string } | null,
+    referralMessage?: string | null
+  ) => Promise<void> | void;
+  onAdminAuthenticated: (token: string) => Promise<void> | void;
 }
 
 interface AdminStatus {
@@ -41,6 +44,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
   const [fullName, setFullName] = useState('');
   const [phone, setPhone] = useState('');
   const [password, setPassword] = useState('');
+  const [referralCode, setReferralCode] = useState('');
   const [adminPasscode, setAdminPasscode] = useState('');
   const [showPassword, setShowPassword] = useState(false);
   const [showPasscode, setShowPasscode] = useState(false);
@@ -51,6 +55,25 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
     text: string;
     tone: 'info' | 'error' | 'success';
   } | null>(null);
+
+  useEffect(() => {
+    try {
+      const params = new URLSearchParams(window.location.search);
+      const urlRef = params.get('ref')?.trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
+      if (urlRef && urlRef.length >= 4) {
+        setReferralCode(urlRef);
+        setAuthMode('signup');
+        localStorage.setItem('zad_pending_ref', urlRef);
+        return;
+      }
+      const savedRef = localStorage.getItem('zad_pending_ref')?.trim().toUpperCase();
+      if (savedRef) {
+        setReferralCode(savedRef);
+      }
+    } catch {
+      // Ignore storage/URL errors
+    }
+  }, []);
 
   useEffect(() => {
     if (authType !== 'admin') return;
@@ -135,6 +158,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
               fullName: fullName.trim(),
               phone: cleanPhone,
               password,
+              referralCode: referralCode.trim() || undefined,
             }
           : {
               phone: cleanPhone,
@@ -143,14 +167,20 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
 
       const res = await fetch(endpoint, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        credentials: 'same-origin',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'XMLHttpRequest',
+        },
         body: JSON.stringify(body),
       });
 
       const rawText = await res.text();
       let payload: {
         token?: string;
+        supabaseSession?: { access_token: string; refresh_token: string } | null;
         user?: Profile;
+        referralMessage?: string | null;
         error?: string;
         code?: string;
       } = {};
@@ -199,6 +229,14 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
         return;
       }
 
+      if (authMode === 'signup') {
+        try {
+          localStorage.removeItem('zad_pending_ref');
+        } catch {
+          // Ignore storage error
+        }
+      }
+
       await onMemberAuthenticated(
         {
           id: payload.user.id,
@@ -206,7 +244,9 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
           phone: payload.user.phone ?? cleanPhone,
         },
         payload.user,
-        payload.token
+        payload.token,
+        payload.supabaseSession ?? null,
+        payload.referralMessage ?? null
       );
     } catch {
       setStatusMessage({
@@ -240,7 +280,11 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
 
       const res = await fetch(endpoint, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        credentials: 'same-origin',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'XMLHttpRequest',
+        },
         body: JSON.stringify({ passcode: trimmed }),
       });
 
@@ -255,7 +299,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
       }
 
       setAdminPasscode('');
-      onAdminAuthenticated(payload.token);
+      await onAdminAuthenticated(payload.token);
     } catch {
       setStatusMessage({
         text: 'تعذر الاتصال بالخادم للتحقق من رمز المرور.',
@@ -518,6 +562,31 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                     </button>
                   </div>
                 </label>
+
+                {authMode === 'signup' && (
+                  <label className="block text-[11px] text-[#c9d1cb]">
+                    <span className="flex items-center justify-between gap-2 mb-1.5">
+                      <span className="flex items-center gap-1.5">
+                        <Gift size={13} className="text-[#c9ad72]" />
+                        <span>كود دعوة صديق (اختياري)</span>
+                      </span>
+                      <span className="text-[10px] text-[#c9ad72]">+٢٥ نقطة لك</span>
+                    </span>
+                    <input
+                      type="text"
+                      dir="ltr"
+                      maxLength={24}
+                      value={referralCode}
+                      onChange={(e) =>
+                        setReferralCode(
+                          e.target.value.toUpperCase().replace(/[^A-Z0-9]/g, '')
+                        )
+                      }
+                      placeholder="مثال: ZAD123ABC"
+                      className="w-full min-h-[42px] bg-[#080d0b] border border-[#2c3324] rounded-[12px] px-3.5 text-[12px] tracking-wider text-[#f0d89d] placeholder:text-[#5c6b62] focus:outline-none focus:border-[#c9ad72]"
+                    />
+                  </label>
+                )}
 
                 <button
                   type="submit"

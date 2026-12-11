@@ -1,10 +1,20 @@
 import crypto from 'node:crypto';
-import { createRequire } from 'node:module';
 import type { SupabaseClient } from '@supabase/supabase-js';
 import type * as WebPushTypes from 'web-push';
 
-const require = createRequire(import.meta.url);
-const webpush = require('web-push') as typeof WebPushTypes;
+let cachedWebPush: typeof WebPushTypes | null = null;
+
+async function getWebPushClient(): Promise<typeof WebPushTypes> {
+  if (cachedWebPush) return cachedWebPush;
+  const imported = (await import('web-push')) as unknown as {
+    default?: typeof WebPushTypes;
+  } & typeof WebPushTypes;
+  const resolved = imported.default && typeof imported.default.setVapidDetails === 'function'
+    ? imported.default
+    : imported;
+  cachedWebPush = resolved;
+  return resolved;
+}
 
 export type DailyReminderType =
   | 'adhkar_morning_evening'
@@ -171,23 +181,63 @@ export const DEFAULT_DAILY_REMINDERS: StoredDailyReminder[] = [
   },
 ];
 
+function cleanEnvValue(raw?: string): string {
+  return (raw || '')
+    .trim()
+    .replace(/^["']|["']$/g, '')
+    .trim();
+}
+
+function decodeBase64Url(input: string): Buffer | null {
+  if (!input || !/^[A-Za-z0-9_-]+$/.test(input)) return null;
+  try {
+    const padLen = (4 - (input.length % 4)) % 4;
+    const base64 = (input + '='.repeat(padLen))
+      .replace(/-/g, '+')
+      .replace(/_/g, '/');
+    return Buffer.from(base64, 'base64');
+  } catch {
+    return null;
+  }
+}
+
+function doVapidKeysMatch(publicKey: string, privateKey: string): boolean {
+  const pubBuf = decodeBase64Url(publicKey);
+  const privBuf = decodeBase64Url(privateKey);
+  if (!pubBuf || !privBuf || pubBuf.length !== 65 || privBuf.length !== 32) {
+    return false;
+  }
+  try {
+    const ecdh = crypto.createECDH('prime256v1');
+    ecdh.setPrivateKey(privBuf);
+    const derived = ecdh.getPublicKey(null, 'uncompressed');
+    return derived.length === pubBuf.length && crypto.timingSafeEqual(derived, pubBuf);
+  } catch {
+    return false;
+  }
+}
+
 export function getVapidConfig(): {
   configured: boolean;
   publicKey: string | null;
   privateKey: string | null;
   subject: string;
+  reason?: 'missing' | 'mismatch' | 'vite_mismatch';
 } {
-  const publicKey = (
-    process.env.VAPID_PUBLIC_KEY ||
-    process.env.VITE_VAPID_PUBLIC_KEY ||
-    ''
-  ).trim();
-  const privateKey = (process.env.VAPID_PRIVATE_KEY || '').trim();
-  const rawSubject = (process.env.VAPID_SUBJECT || '').trim();
-  const subject =
-    rawSubject && !rawSubject.includes('example.com')
-      ? rawSubject
-      : rawSubject || 'mailto:admin@zadalmuslim.app';
+  const serverPublicKey = cleanEnvValue(process.env.VAPID_PUBLIC_KEY);
+  const vitePublicKey = cleanEnvValue(process.env.VITE_VAPID_PUBLIC_KEY);
+  const publicKey = serverPublicKey || vitePublicKey;
+  const privateKey = cleanEnvValue(process.env.VAPID_PRIVATE_KEY);
+  const rawSubject = cleanEnvValue(process.env.VAPID_SUBJECT);
+  let normalizedSubject = 'mailto:admin@zadalmuslim.app';
+  if (rawSubject && !rawSubject.includes('example.com')) {
+    if (/^(mailto:|https?:\/\/)/i.test(rawSubject)) {
+      normalizedSubject = rawSubject;
+    } else if (rawSubject.includes('@')) {
+      normalizedSubject = `mailto:${rawSubject}`;
+    }
+  }
+  const subject = normalizedSubject;
 
   const isPlaceholder =
     !publicKey ||
@@ -195,10 +245,44 @@ export function getVapidConfig(): {
     publicKey.includes('YOUR_VAPID') ||
     privateKey.includes('YOUR_VAPID');
 
+  if (isPlaceholder) {
+    return {
+      configured: false,
+      publicKey: null,
+      privateKey: null,
+      subject,
+      reason: 'missing',
+    };
+  }
+
+  if (
+    serverPublicKey &&
+    vitePublicKey &&
+    serverPublicKey !== vitePublicKey
+  ) {
+    return {
+      configured: false,
+      publicKey: null,
+      privateKey: null,
+      subject,
+      reason: 'vite_mismatch',
+    };
+  }
+
+  if (!doVapidKeysMatch(publicKey, privateKey)) {
+    return {
+      configured: false,
+      publicKey: null,
+      privateKey: null,
+      subject,
+      reason: 'mismatch',
+    };
+  }
+
   return {
-    configured: !isPlaceholder,
-    publicKey: isPlaceholder ? null : publicKey,
-    privateKey: isPlaceholder ? null : privateKey,
+    configured: true,
+    publicKey,
+    privateKey,
     subject,
   };
 }
@@ -356,10 +440,15 @@ export async function dispatchWebPushNotifications(params: {
   const vapid = getVapidConfig();
   if (!vapid.configured || !vapid.publicKey || !vapid.privateKey) {
     throw new Error(
-      'مفاتيح VAPID غير مضبوطة على الخادم. يرجى إضافة VAPID_PUBLIC_KEY و VAPID_PRIVATE_KEY في متغيرات البيئة.'
+      vapid.reason === 'mismatch'
+        ? 'مفتاح VAPID العام لا يطابق المفتاح الخاص على الخادم.'
+        : vapid.reason === 'vite_mismatch'
+        ? 'قيمة VITE_VAPID_PUBLIC_KEY لا تطابق VAPID_PUBLIC_KEY.'
+        : 'مفاتيح VAPID غير مضبوطة على الخادم. يرجى إضافة VAPID_PUBLIC_KEY و VAPID_PRIVATE_KEY في متغيرات البيئة.'
     );
   }
 
+  const webpush = await getWebPushClient();
   webpush.setVapidDetails(vapid.subject, vapid.publicKey, vapid.privateKey);
 
   let activeSubs: StoredPushSubscription[] = [];
@@ -432,9 +521,10 @@ export async function dispatchWebPushNotifications(params: {
           if (statusCode === 404 || statusCode === 410) {
             expiredEndpoints.push(sub.endpoint);
           } else {
-            const msg =
+            const rawMsg =
               err instanceof Error ? err.message : 'Push delivery error';
-            if (errorMessages.length < 3) errorMessages.push(msg);
+            const formatted = statusCode ? `HTTP ${statusCode}: ${rawMsg}` : rawMsg;
+            if (errorMessages.length < 3) errorMessages.push(formatted);
           }
         }
       })

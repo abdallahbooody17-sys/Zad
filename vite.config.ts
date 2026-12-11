@@ -18,7 +18,7 @@ export default defineConfig(() => {
         includeAssets: ['icon.svg', 'apple-touch-icon.png', 'pwa-192x192.png', 'pwa-512x512.png'],
         manifest: {
           id: '/',
-          name: 'زاد المسلم | نورٌ لحياتك',
+          name: 'زاد المسلم',
           short_name: 'زاد المسلم',
           description:
             'منصة إيمانية عربية للأذكار والأدعية والقرآن الكريم والأحاديث وقصص الأنبياء مع تذكيرات يومية.',
@@ -27,7 +27,9 @@ export default defineConfig(() => {
           theme_color: '#080a0c',
           background_color: '#080a0c',
           display: 'standalone',
-          orientation: 'portrait',
+          display_override: ['standalone', 'minimal-ui'],
+          orientation: 'any',
+          prefer_related_applications: false,
           start_url: '/',
           scope: '/',
           icons: [
