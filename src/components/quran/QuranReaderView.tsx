@@ -30,6 +30,7 @@ import {
 } from '../../types';
 import type { ActiveAudioAyah } from '../../hooks/useQuranAudio';
 import type { QuranSegmentResponse } from '../../hooks/useQuranData';
+import { CustomSelectSheet } from '../CustomSelectSheet';
 import {
   BISMILLAH_UTHMANI,
   READING_THEMES,
@@ -345,13 +346,17 @@ export function QuranReaderView({
 
         <div className="grid grid-cols-1 gap-2">
           <div>
-            <label className="block text-[10px] text-[#cbb788] mb-1">
+            <span className="block text-[10px] text-[#cbb788] mb-1">
               الآية في هذه الصفحة (صفحة {toArabicDigits(currentPageNumber)})
-            </label>
-            <select
+            </span>
+            <CustomSelectSheet
               value={bookmarkAyahKey}
-              onChange={(e) => {
-                const key = e.target.value;
+              options={ayahs.map((a) => ({
+                value: `${a.surahNumber}:${a.numberInSurah}`,
+                label: `${a.surahName} — الآية ${toArabicDigits(a.numberInSurah)}`,
+                subtitle: `${a.text.slice(0, 56)}...`,
+              }))}
+              onChange={(key) => {
                 setBookmarkAyahKey(key);
                 const found = ayahs.find(
                   (a) => `${a.surahNumber}:${a.numberInSurah}` === key
@@ -364,18 +369,11 @@ export function QuranReaderView({
                   );
                 }
               }}
-              className="w-full h-10 px-2.5 rounded-[10px] border border-[#3a301e] bg-[#0e0c08] text-[11px] text-[#f1f2ec] focus:outline-none focus:border-[#c9ad72]"
-            >
-              {ayahs.map((a) => (
-                <option
-                  key={`${a.surahNumber}:${a.numberInSurah}`}
-                  value={`${a.surahNumber}:${a.numberInSurah}`}
-                >
-                  {a.surahName} — الآية {toArabicDigits(a.numberInSurah)} (
-                  {a.text.slice(0, 32)}...)
-                </option>
-              ))}
-            </select>
+              title="اختر الآية للعلامة المرجعية"
+              subtitle={`صفحة ${toArabicDigits(currentPageNumber)}`}
+              searchPlaceholder="ابحث في آيات الصفحة..."
+              triggerClassName="w-full h-10 px-2.5 rounded-[10px] border border-[#3a301e] bg-[#0e0c08] text-[11px] text-[#f1f2ec]"
+            />
           </div>
 
           <div>
@@ -712,18 +710,21 @@ export function QuranReaderView({
           {/* Minimal Slim Top Toolbar */}
           <header className="pt-safe shrink-0 border-b border-[#1d2a22] bg-[#0a0f0c]/95 backdrop-blur-md px-3 py-2 flex items-center justify-between gap-2">
             <div className="flex items-center gap-2 min-w-0 flex-1">
-              <select
-                aria-label="اختيار السورة"
-                value={firstAyah?.surahNumber || 1}
-                onChange={(e) => onJumpToSurahPage(Number(e.target.value))}
-                className="max-w-[140px] sm:max-w-[200px] h-10 px-2.5 rounded-[11px] border border-[#3a311e] bg-[#14120c] font-amiri text-[15px] font-bold text-[#f0d89d] focus:outline-none focus:border-[#c9ad72]"
-              >
-                {meta.surahs.map((s) => (
-                  <option key={s.number} value={s.number}>
-                    {toArabicDigits(s.number)}. {s.name}
-                  </option>
-                ))}
-              </select>
+              <div className="max-w-[165px] sm:max-w-[220px] min-w-0">
+                <CustomSelectSheet
+                  ariaLabel="اختيار السورة"
+                  value={String(firstAyah?.surahNumber || 1)}
+                  options={meta.surahs.map((s) => ({
+                    value: String(s.number),
+                    label: `${toArabicDigits(s.number)}. ${s.name}`,
+                    subtitle: `${toArabicDigits(s.numberOfAyahs)} آية`,
+                  }))}
+                  onChange={(val) => onJumpToSurahPage(Number(val))}
+                  title="الانتقال إلى سورة"
+                  searchPlaceholder="ابحث باسم السورة..."
+                  triggerClassName="w-full h-10 px-2.5 rounded-[11px] border border-[#3a311e] bg-[#14120c] font-amiri text-[14px] font-bold text-[#f0d89d]"
+                />
+              </div>
               <span className="hidden sm:inline text-[11px] text-[#8ea095] whitespace-nowrap tabular-nums">
                 صفحة {toArabicDigits(currentPageNumber)} / ٦٠٤ • الجزء{' '}
                 {toArabicDigits(currentJuz)}
@@ -913,18 +914,21 @@ export function QuranReaderView({
 
         {/* Surah Quick Select + Direct Page (1..604) Jump */}
         <div className="flex items-center gap-2 pt-1">
-          <select
-            aria-label="الانتقال إلى سورة"
-            value={firstAyah?.surahNumber || 1}
-            onChange={(e) => onJumpToSurahPage(Number(e.target.value))}
-            className="flex-1 min-w-0 h-10 px-2.5 rounded-[10px] border border-[#212f27] bg-[#0a0f0c] text-[11px] font-semibold text-[#e7ca88] focus:outline-none focus:border-[#c9ad72]"
-          >
-            {meta.surahs.map((s) => (
-              <option key={s.number} value={s.number}>
-                {toArabicDigits(s.number)}. {s.name}
-              </option>
-            ))}
-          </select>
+          <div className="flex-1 min-w-0">
+            <CustomSelectSheet
+              ariaLabel="الانتقال إلى سورة"
+              value={String(firstAyah?.surahNumber || 1)}
+              options={meta.surahs.map((s) => ({
+                value: String(s.number),
+                label: `${toArabicDigits(s.number)}. ${s.name}`,
+                subtitle: `${toArabicDigits(s.numberOfAyahs)} آية`,
+              }))}
+              onChange={(val) => onJumpToSurahPage(Number(val))}
+              title="الانتقال إلى سورة"
+              searchPlaceholder="ابحث باسم السورة..."
+              triggerClassName="w-full h-10 px-2.5 rounded-[10px] border border-[#212f27] bg-[#0a0f0c] text-[11px] font-semibold text-[#e7ca88]"
+            />
+          </div>
 
           <form
             onSubmit={handleJumpToPage}
@@ -1051,20 +1055,27 @@ export function QuranReaderView({
                 <span>ترجمة المعاني (EN)</span>
               </button>
 
-              <select
-                aria-label="اختيار القارئ"
-                value={settings.preferred_reciter}
-                onChange={(e) =>
-                  onUpdateSettings({ preferred_reciter: e.target.value })
-                }
-                className="flex-1 min-w-0 h-10 px-2.5 rounded-[10px] border border-[#24342b] bg-[#0b100e] text-[11px] text-[#f1f2ec] focus:outline-none focus:border-[#c9ad72]"
-              >
-                {QURAN_RECITERS.map((r) => (
-                  <option key={r.id} value={r.id}>
-                    القارئ: {r.name}
-                  </option>
-                ))}
-              </select>
+              <div className="flex-1 min-w-0">
+                <CustomSelectSheet
+                  ariaLabel="اختيار القارئ"
+                  value={settings.preferred_reciter}
+                  options={QURAN_RECITERS.map((r) => ({
+                    value: r.id,
+                    label: r.name,
+                  }))}
+                  onChange={(val) =>
+                    onUpdateSettings({ preferred_reciter: val })
+                  }
+                  title="اختيار قارئ التلاوة"
+                  searchable={false}
+                  triggerLabel={`القارئ: ${
+                    QURAN_RECITERS.find(
+                      (r) => r.id === settings.preferred_reciter
+                    )?.name || 'القارئ'
+                  }`}
+                  triggerClassName="w-full h-10 px-2.5 rounded-[10px] border border-[#24342b] bg-[#0b100e] text-[11px] text-[#f1f2ec]"
+                />
+              </div>
             </div>
           </div>
         )}

@@ -1,5 +1,5 @@
 import React from 'react';
-import { BookOpen, Copy, Heart } from 'lucide-react';
+import { ChevronLeft, Copy, Heart } from 'lucide-react';
 import type { Post } from '../types';
 import { getStoryPlainPreview, splitPostIntoPages } from '../utils/storyPages';
 
@@ -32,8 +32,6 @@ export const PostCard: React.FC<PostCardProps> = ({
   const pages = splitPostIntoPages(post.body);
   const pageCount = pages.length;
   const plainPreview = getStoryPlainPreview(post.body);
-  const isLong = pageCount > 1 || plainPreview.length > 160;
-  const isProphetStory = post.category === 'قصص الأنبياء';
 
   return (
     <article className="rounded-[18px] border border-[#202c26] bg-gradient-to-b from-[#131b17] to-[#0d1210] p-4 transition-colors hover:border-[#2c4036]">
@@ -46,7 +44,7 @@ export const PostCard: React.FC<PostCardProps> = ({
                 ·
               </span>
               <span className="text-[#f0d89d] font-bold shrink-0">
-                {toArDigits(pageCount)} صفحات
+                {toArDigits(pageCount)} صفحة
               </span>
             </>
           )}
@@ -75,9 +73,9 @@ export const PostCard: React.FC<PostCardProps> = ({
       <button
         type="button"
         onClick={() => onOpen(post)}
-        className="w-full text-right block mt-2 focus:outline-none"
+        className="w-full text-right block mt-1.5 focus:outline-none"
       >
-        <h3 className="text-[15px] font-bold text-[#f1f2ec] leading-snug mb-2">
+        <h3 className="text-[15px] font-bold text-[#f1f2ec] leading-snug mb-1.5">
           {post.title}
         </h3>
         <p className="font-amiri text-[19px] leading-[1.9] text-[#d5ded6] line-clamp-3">
@@ -85,39 +83,26 @@ export const PostCard: React.FC<PostCardProps> = ({
         </p>
       </button>
 
-      <div className="flex flex-wrap items-center justify-between gap-2 border-t border-white/[0.06] mt-3.5 pt-2.5">
+      <div className="flex items-center justify-between gap-2 border-t border-white/[0.06] mt-3 pt-2.5">
         <span className="text-[10px] text-[#839188] tabular-nums">{formattedDate}</span>
 
-        <div className="flex items-center gap-1.5 flex-wrap">
-          {isLong && (
-            <button
-              type="button"
-              onClick={() => onOpen(post)}
-              className="min-h-[38px] px-3 rounded-[10px] border border-[#4c3e24] bg-[#1e1910] text-[11px] font-bold text-[#f0d89d] hover:border-[#c9ad72] flex items-center gap-1 whitespace-nowrap"
-            >
-              <BookOpen size={13} />
-              <span>{isProphetStory ? 'اقرأ القصة' : 'اقرأ كاملاً'}</span>
-            </button>
-          )}
+        <div className="flex items-center gap-3">
           <button
             type="button"
             onClick={() => onCopy(post)}
-            className="min-h-[38px] px-2.5 rounded-[10px] text-[11px] text-[#9eb0a5] hover:text-[#f1f2ec] hover:bg-[#17211c] flex items-center gap-1 whitespace-nowrap"
+            className="min-h-[34px] px-2 text-[11px] text-[#9eb0a5] hover:text-[#f1f2ec] flex items-center gap-1 whitespace-nowrap"
           >
             <Copy size={13} />
             <span>نسخ</span>
           </button>
+
           <button
             type="button"
-            onClick={() => onToggleFavorite(post.id)}
-            className={`min-h-[38px] px-2.5 rounded-[10px] text-[11px] flex items-center gap-1 whitespace-nowrap ${
-              isFavorite
-                ? 'text-[#e28596] bg-[#2a171c]'
-                : 'text-[#55c69a] hover:bg-[#162b21]'
-            }`}
+            onClick={() => onOpen(post)}
+            className="min-h-[34px] px-2 text-[11px] font-bold text-[#f0d89d] hover:text-[#f7e7bf] flex items-center gap-0.5 whitespace-nowrap"
           >
-            <Heart size={13} fill={isFavorite ? 'currentColor' : 'none'} />
-            <span>{isFavorite ? 'محفوظ' : 'حفظ'}</span>
+            <span>{pageCount > 1 ? 'اقرأ الآن' : 'فتح'}</span>
+            <ChevronLeft size={14} />
           </button>
         </div>
       </div>

@@ -1,17 +1,15 @@
 import React, { useEffect, useState } from 'react';
 import {
   ChevronLeft,
+  ChevronRight,
   Eye,
   EyeOff,
   Gift,
   KeyRound,
   LoaderCircle,
-  LockKeyhole,
   Moon,
   Phone,
   ShieldCheck,
-  Sparkles,
-  UserRound,
 } from 'lucide-react';
 import type { Profile, UserRole } from '../types';
 
@@ -45,6 +43,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
   const [phone, setPhone] = useState('');
   const [password, setPassword] = useState('');
   const [referralCode, setReferralCode] = useState('');
+  const [showReferralInput, setShowReferralInput] = useState(false);
   const [adminPasscode, setAdminPasscode] = useState('');
   const [showPassword, setShowPassword] = useState(false);
   const [showPasscode, setShowPasscode] = useState(false);
@@ -59,9 +58,14 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
   useEffect(() => {
     try {
       const params = new URLSearchParams(window.location.search);
-      const urlRef = params.get('ref')?.trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
+      const urlRef = params
+        .get('ref')
+        ?.trim()
+        .toUpperCase()
+        .replace(/[^A-Z0-9]/g, '');
       if (urlRef && urlRef.length >= 4) {
         setReferralCode(urlRef);
+        setShowReferralInput(true);
         setAuthMode('signup');
         localStorage.setItem('zad_pending_ref', urlRef);
         return;
@@ -69,6 +73,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
       const savedRef = localStorage.getItem('zad_pending_ref')?.trim().toUpperCase();
       if (savedRef) {
         setReferralCode(savedRef);
+        setShowReferralInput(true);
       }
     } catch {
       // Ignore storage/URL errors
@@ -96,12 +101,11 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
   }, [authType]);
 
   function handlePhoneChange(raw: string) {
-    // Allow strictly English ASCII digits, max 11 digits
     const clean = raw.replace(/[^0-9]/g, '').slice(0, 11);
     setPhone(clean);
     if (/[٠-٩۰-۹]/.test(raw)) {
       setStatusMessage({
-        text: 'يرجى كتابة رقم الهاتف بالأرقام الإنجليزية (0-9) فقط.',
+        text: 'يرجى كتابة رقم الهاتف بالأرقام الإنجليزية (0-9).',
         tone: 'info',
       });
     } else if (statusMessage) {
@@ -123,7 +127,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
 
     if (!isValidEgyptianPhone(cleanPhone)) {
       setStatusMessage({
-        text: 'أدخل رقم هاتف من 11 رقماً بالإنجليزية يبدأ بـ 010 أو 011 أو 012 أو 015.',
+        text: 'أدخل رقم هاتف صحيح من 11 رقماً يبدأ بـ 010 أو 011 أو 012 أو 015.',
         tone: 'error',
       });
       return;
@@ -139,7 +143,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
 
     if (authMode === 'signup' && password.length < 6) {
       setStatusMessage({
-        text: 'يجب أن تتكون كلمة المرور من 6 أحرف على الأقل.',
+        text: 'كلمة المرور يجب أن تكون 6 أحرف على الأقل.',
         tone: 'error',
       });
       return;
@@ -201,13 +205,13 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
         if (payload.code === 'USER_NOT_FOUND') {
           setAuthMode('signup');
           setStatusMessage({
-            text: 'هذا الرقم غير مسجل بعد. اكتب اسمك واضغط «إنشاء الحساب والدخول» لتدخل فوراً.',
+            text: 'هذا الرقم غير مسجل بعد. اكتب اسمك واضغط «إنشاء الحساب والدخول».',
             tone: 'info',
           });
         } else if (payload.code === 'PHONE_EXISTS') {
           setAuthMode('login');
           setStatusMessage({
-            text: 'رقم الهاتف مسجل بالفعل. اضغط «تسجيل الدخول» بكلمة المرور.',
+            text: 'هذا الرقم مسجل بالفعل. سجّل الدخول بكلمة المرور.',
             tone: 'info',
           });
         } else if (payload.error) {
@@ -217,7 +221,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
           });
         } else if (!parsedAsJson) {
           setStatusMessage({
-            text: `تعذر إتمام الطلب من الخادم (رمز ${res.status}). تأكد من اتصال المنصة بالخادم وحاول مرة أخرى.`,
+            text: `تعذر إتمام الطلب من الخادم (رمز ${res.status}). حاول مرة أخرى.`,
             tone: 'error',
           });
         } else {
@@ -263,7 +267,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
     const trimmed = adminPasscode.trim();
     if (!trimmed) {
       setStatusMessage({
-        text: 'يرجى إدخال رمز مرور الأدمن.',
+        text: 'يرجى إدخال رمز مرور الإدارة.',
         tone: 'error',
       });
       return;
@@ -313,111 +317,57 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
   const isFirstRunSetup = authType === 'admin' && adminStatus?.mode === 'unclaimed';
 
   return (
-    <main className="relative min-h-[100dvh] w-full max-w-[480px] mx-auto px-5 pt-9 pb-8 flex flex-col items-center justify-between bg-[#080a0c] overflow-hidden sm:border-x sm:border-[#1a241e]">
+    <main className="relative min-h-[100dvh] w-full max-w-[480px] mx-auto px-5 pt-10 pb-8 flex flex-col items-center justify-between bg-[#080a0c] overflow-hidden sm:border-x sm:border-[#1a241e]">
       <div
         aria-hidden="true"
-        className="pointer-events-none absolute -top-44 left-1/2 -translate-x-1/2 w-[340px] h-[340px] rounded-full bg-[#1d7658]/25 blur-[95px]"
+        className="pointer-events-none absolute -top-44 left-1/2 -translate-x-1/2 w-[340px] h-[340px] rounded-full bg-[#1d7658]/20 blur-[95px]"
       />
 
       <div className="w-full flex flex-col items-center z-10">
-        <div className="flex flex-col items-center gap-2.5 mb-7">
+        {/* Clean Brand Header */}
+        <div className="flex flex-col items-center gap-2 mb-7">
           <div className="w-16 h-16 rounded-[22px] grid place-items-center text-[#c9ad72] bg-gradient-to-br from-[#193d30] to-[#0f1915] border border-[#2f5b47] shadow-[0_14px_38px_rgba(0,0,0,0.55)]">
             <Moon size={28} />
           </div>
-          <span className="text-[24px] font-extrabold tracking-wide text-[#f1f2ec]">
+          <h1 className="text-[24px] font-extrabold tracking-wide text-[#f1f2ec] mt-1">
             زَادُ المُسْلِم
-          </span>
-          <small className="text-[12px] text-[#93a098]">نورٌ لقلبك في كل يوم</small>
+          </h1>
+          <p className="text-[12px] text-[#93a098]">نورٌ لقلبك في كل يوم</p>
         </div>
 
-        <section className="w-full rounded-[26px] bg-gradient-to-b from-[#121a17] to-[#0c110f] border border-[#24322a] p-5 shadow-[0_24px_80px_rgba(0,0,0,0.6)]">
-          <div className="flex items-center gap-1.5 text-[11px] font-semibold text-[#55c69a]">
-            <Sparkles size={14} />
-            <span>رحلتك الإيمانية تبدأ هنا</span>
-          </div>
-
-          <h1 className="text-[24px] font-bold text-[#f1f2ec] mt-3 mb-1">
-            {authType === 'admin'
-              ? isFirstRunSetup
-                ? 'إعداد رمز مرور الأدمن'
-                : 'دخول إدارة المنصة'
-              : authMode === 'login'
-              ? 'مرحباً بعودتك'
-              : 'أنشئ حسابك الجديد'}
-          </h1>
-          <p className="text-[12px] text-[#93a098] mb-5">
-            {authType === 'admin'
-              ? isFirstRunSetup
-                ? 'عيّن رمز المرور الخاص بالإدارة للمرة الأولى لحماية لوحة التحكم.'
-                : 'أدخل رمز المرور المخصص لإدارة المحتوى والإشعارات.'
-              : authMode === 'login'
-              ? 'سجّل الدخول برقم الهاتف (11 رقماً) وكلمة المرور.'
-              : 'أدخل اسمك ورقم هاتفك وكلمة المرور للدخول فوراً بدون كود تفعيل.'}
-          </p>
-
-          <div
-            role="tablist"
-            aria-label="نوع الحساب"
-            className="grid grid-cols-2 p-1 bg-[#080d0b] border border-[#202c26] rounded-[14px] mb-4"
-          >
-            <button
-              type="button"
-              role="tab"
-              aria-selected={authType === 'member'}
-              onClick={() => {
-                setAuthType('member');
-                setStatusMessage(null);
-              }}
-              className={`min-h-[44px] rounded-[10px] flex items-center justify-center gap-1.5 text-[12px] font-medium transition-colors whitespace-nowrap ${
-                authType === 'member'
-                  ? 'bg-[#1b3b2d] text-[#a7e6c4] shadow-[inset_0_0_0_1px_#315f49]'
-                  : 'text-[#93a098] hover:text-[#d1dad4]'
-              }`}
-            >
-              <UserRound size={15} />
-              <span>عضو عادي</span>
-            </button>
-
-            <button
-              type="button"
-              role="tab"
-              aria-selected={authType === 'admin'}
-              onClick={() => {
-                setAuthType('admin');
-                setStatusMessage(null);
-              }}
-              className={`min-h-[44px] rounded-[10px] flex items-center justify-center gap-1.5 text-[12px] font-medium transition-colors whitespace-nowrap ${
-                authType === 'admin'
-                  ? 'bg-[#262115] text-[#e0c892] shadow-[inset_0_0_0_1px_#594a2a]'
-                  : 'text-[#93a098] hover:text-[#d1dad4]'
-              }`}
-            >
-              <ShieldCheck size={15} />
-              <span>أدمن</span>
-            </button>
-          </div>
-
+        <section className="w-full rounded-[24px] bg-gradient-to-b from-[#121a17] to-[#0c110f] border border-[#24322a] p-5 shadow-[0_24px_80px_rgba(0,0,0,0.6)]">
           {authType === 'admin' ? (
-            <>
-              <div className="flex items-start gap-2.5 bg-[#231f14] border border-[#4b4028] rounded-[13px] p-3 mb-4 text-[11px] leading-[1.75] text-[#e0c892]">
-                <LockKeyhole size={16} className="shrink-0 mt-0.5 text-[#c9ad72]" />
-                <span>
-                  {isFirstRunSetup
-                    ? 'لم يتم تعيين رمز مرور على الخادم بعد. أدخل رمز المرور الذي اخترته ليتم تشفيره وحفظه لمرة واحدة فقط.'
-                    : 'يتم التحقق من رمز مرور الأدمن على الخادم بأمان، ولا يُسمح لأي عضو عادي بالوصول إلى لوحة الإدارة.'}
-                </span>
+            <div className="space-y-4">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2 text-[#e0c892]">
+                  <ShieldCheck size={18} />
+                  <h2 className="text-[17px] font-bold">
+                    {isFirstRunSetup ? 'إعداد رمز الإدارة' : 'دخول الإدارة'}
+                  </h2>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setAuthType('member');
+                    setStatusMessage(null);
+                  }}
+                  className="min-h-[36px] px-2.5 text-[11px] font-semibold text-[#9eb0a5] hover:text-[#f1f2ec] flex items-center gap-1"
+                >
+                  <ChevronRight size={14} />
+                  <span>عودة</span>
+                </button>
               </div>
 
               {loadingStatus ? (
                 <div className="py-8 flex items-center justify-center gap-2 text-[12px] text-[#93a098]">
                   <LoaderCircle size={17} className="animate-spin text-[#c9ad72]" />
-                  <span>جاري التحقق من حالة الإدارة...</span>
+                  <span>جاري التحقق...</span>
                 </div>
               ) : (
                 <form onSubmit={handleAdminSubmit} className="space-y-4">
                   <label className="block text-[11px] text-[#c9d1cb]">
                     <span className="block mb-1.5">
-                      {isFirstRunSetup ? 'رمز مرور الأدمن الجديد' : 'رمز مرور الأدمن'}
+                      {isFirstRunSetup ? 'رمز مرور الإدارة الجديد' : 'رمز مرور الإدارة'}
                     </span>
                     <div className="relative">
                       <span className="absolute right-3.5 top-1/2 -translate-y-1/2 text-[#c9ad72]">
@@ -449,29 +399,28 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                   <button
                     type="submit"
                     disabled={busy}
-                    className="w-full min-h-[48px] rounded-[13px] bg-gradient-to-l from-[#8d6e2f] to-[#c9ad72] text-[#080a0c] text-[13px] font-bold flex items-center justify-center gap-2 shadow-[0_10px_26px_rgba(201,173,114,0.2)] active:scale-[0.99] transition-transform disabled:opacity-60"
+                    className="w-full min-h-[48px] rounded-[13px] bg-gradient-to-l from-[#8d6e2f] to-[#c9ad72] text-[#080a0c] text-[13px] font-bold flex items-center justify-center gap-2 active:scale-[0.99] transition-transform disabled:opacity-60"
                   >
                     {busy && <LoaderCircle size={17} className="animate-spin" />}
                     <span>
-                      {isFirstRunSetup
-                        ? 'حفظ رمز المرور والدخول للإدارة'
-                        : 'دخول لوحة الإدارة'}
+                      {isFirstRunSetup ? 'حفظ والدخول للإدارة' : 'دخول الإدارة'}
                     </span>
                     <ChevronLeft size={18} />
                   </button>
                 </form>
               )}
-            </>
+            </div>
           ) : (
             <>
-              <div className="grid grid-cols-2 p-1 bg-[#080d0b] border border-[#1d2822] rounded-[12px] mb-3.5">
+              {/* Single Clean Mode Switcher */}
+              <div className="grid grid-cols-2 p-1 bg-[#080d0b] border border-[#1d2822] rounded-[14px] mb-5">
                 <button
                   type="button"
                   onClick={() => {
                     setAuthMode('login');
                     setStatusMessage(null);
                   }}
-                  className={`min-h-[38px] rounded-[9px] text-[11px] font-semibold transition-colors ${
+                  className={`min-h-[42px] rounded-[10px] text-[12px] font-bold transition-colors ${
                     authMode === 'login'
                       ? 'bg-[#173226] text-[#9de6c0] shadow-[inset_0_0_0_1px_#2d5944]'
                       : 'text-[#89978f] hover:text-[#d1dad4]'
@@ -485,17 +434,17 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                     setAuthMode('signup');
                     setStatusMessage(null);
                   }}
-                  className={`min-h-[38px] rounded-[9px] text-[11px] font-semibold transition-colors ${
+                  className={`min-h-[42px] rounded-[10px] text-[12px] font-bold transition-colors ${
                     authMode === 'signup'
                       ? 'bg-[#173226] text-[#9de6c0] shadow-[inset_0_0_0_1px_#2d5944]'
                       : 'text-[#89978f] hover:text-[#d1dad4]'
                   }`}
                 >
-                  إنشاء حساب جديد
+                  حساب جديد
                 </button>
               </div>
 
-              <form onSubmit={handleMemberSubmit} className="space-y-3.5">
+              <form onSubmit={handleMemberSubmit} className="space-y-4">
                 {authMode === 'signup' && (
                   <label className="block text-[11px] text-[#c9d1cb]">
                     <span className="block mb-1.5">الاسم</span>
@@ -511,7 +460,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                 )}
 
                 <label className="block text-[11px] text-[#c9d1cb]">
-                  <span className="block mb-1.5">رقم الهاتف (11 رقماً بالإنجليزية)</span>
+                  <span className="block mb-1.5">رقم الهاتف</span>
                   <div className="relative">
                     <span className="absolute right-3.5 top-1/2 -translate-y-1/2 text-[#55c69a]">
                       <Phone size={15} />
@@ -531,9 +480,6 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                       {phone.length}/11
                     </span>
                   </div>
-                  <small className="block text-[10px] text-[#7b8b82] mt-1">
-                    يبدأ بـ 010 أو 011 أو 012 أو 015
-                  </small>
                 </label>
 
                 <label className="block text-[11px] text-[#c9d1cb]">
@@ -564,28 +510,41 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                 </label>
 
                 {authMode === 'signup' && (
-                  <label className="block text-[11px] text-[#c9d1cb]">
-                    <span className="flex items-center justify-between gap-2 mb-1.5">
-                      <span className="flex items-center gap-1.5">
-                        <Gift size={13} className="text-[#c9ad72]" />
-                        <span>كود دعوة صديق (اختياري)</span>
-                      </span>
-                      <span className="text-[10px] text-[#c9ad72]">+٢٥ نقطة لك</span>
-                    </span>
-                    <input
-                      type="text"
-                      dir="ltr"
-                      maxLength={24}
-                      value={referralCode}
-                      onChange={(e) =>
-                        setReferralCode(
-                          e.target.value.toUpperCase().replace(/[^A-Z0-9]/g, '')
-                        )
-                      }
-                      placeholder="مثال: ZAD123ABC"
-                      className="w-full min-h-[42px] bg-[#080d0b] border border-[#2c3324] rounded-[12px] px-3.5 text-[12px] tracking-wider text-[#f0d89d] placeholder:text-[#5c6b62] focus:outline-none focus:border-[#c9ad72]"
-                    />
-                  </label>
+                  <div>
+                    {!showReferralInput ? (
+                      <button
+                        type="button"
+                        onClick={() => setShowReferralInput(true)}
+                        className="text-[11px] text-[#c9ad72] hover:underline flex items-center gap-1.5 py-1"
+                      >
+                        <Gift size={13} />
+                        <span>هل لديك كود دعوة من صديق؟</span>
+                      </button>
+                    ) : (
+                      <label className="block text-[11px] text-[#c9d1cb]">
+                        <span className="flex items-center justify-between gap-2 mb-1.5">
+                          <span className="flex items-center gap-1.5">
+                            <Gift size={13} className="text-[#c9ad72]" />
+                            <span>كود الدعوة (اختياري)</span>
+                          </span>
+                          <span className="text-[10px] text-[#c9ad72]">+٢٥ نقطة</span>
+                        </span>
+                        <input
+                          type="text"
+                          dir="ltr"
+                          maxLength={24}
+                          value={referralCode}
+                          onChange={(e) =>
+                            setReferralCode(
+                              e.target.value.toUpperCase().replace(/[^A-Z0-9]/g, '')
+                            )
+                          }
+                          placeholder="ZAD123ABC"
+                          className="w-full min-h-[44px] bg-[#080d0b] border border-[#2c3324] rounded-[12px] px-3.5 text-[12px] tracking-wider text-[#f0d89d] placeholder:text-[#5c6b62] focus:outline-none focus:border-[#c9ad72]"
+                        />
+                      </label>
+                    )}
+                  </div>
                 )}
 
                 <button
@@ -602,20 +561,6 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                   <ChevronLeft size={18} />
                 </button>
               </form>
-
-              <p className="text-center text-[12px] text-[#93a098] mt-4">
-                {authMode === 'login' ? 'ليس لديك حساب؟' : 'لديك حساب بالفعل؟'}{' '}
-                <button
-                  type="button"
-                  onClick={() => {
-                    setAuthMode(authMode === 'login' ? 'signup' : 'login');
-                    setStatusMessage(null);
-                  }}
-                  className="text-[#55c69a] font-bold hover:underline px-1 py-1"
-                >
-                  {authMode === 'login' ? 'أنشئ حساباً' : 'سجّل الدخول'}
-                </button>
-              </p>
             </>
           )}
 
@@ -633,6 +578,20 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
             </p>
           )}
         </section>
+
+        {authType === 'member' && (
+          <button
+            type="button"
+            onClick={() => {
+              setAuthType('admin');
+              setStatusMessage(null);
+            }}
+            className="mt-4 min-h-[38px] px-3 text-[11px] text-[#8ea095] hover:text-[#c9ad72] flex items-center gap-1.5 transition-colors"
+          >
+            <ShieldCheck size={13} />
+            <span>دخول الإدارة</span>
+          </button>
+        )}
       </div>
 
       <p className="text-[11px] text-[#6d7a72] mt-6 z-10">

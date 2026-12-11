@@ -1,6 +1,7 @@
 import { useMemo, useState } from 'react';
 import { BookOpen, Compass, Layers, Search, X } from 'lucide-react';
 import type { QuranMetaPayload, QuranReaderMode } from '../../types';
+import { CustomSelectSheet } from '../CustomSelectSheet';
 import {
   normalizeArabicSearchInput,
   revelationLabel,
@@ -338,23 +339,25 @@ export function QuranIndexView({
 
             <div className="grid grid-cols-3 gap-2">
               <div className="col-span-2">
-                <label className="block text-[10px] text-[#8ea095] mb-1">
+                <span className="block text-[10px] text-[#8ea095] mb-1">
                   السورة
-                </label>
-                <select
+                </span>
+                <CustomSelectSheet
+                  ariaLabel="اختيار السورة"
                   value={directSurahNum}
-                  onChange={(e) => {
-                    setDirectSurahNum(e.target.value);
+                  options={meta.surahs.map((s) => ({
+                    value: String(s.number),
+                    label: `${toArabicDigits(s.number)}. ${s.name}`,
+                    subtitle: `${toArabicDigits(s.numberOfAyahs)} آية`,
+                  }))}
+                  onChange={(val) => {
+                    setDirectSurahNum(val);
                     setDirectAyahNum('1');
                   }}
-                  className="w-full h-11 px-3 rounded-[11px] border border-[#24342b] bg-[#0b100e] text-[12px] text-[#f1f2ec] focus:outline-none focus:border-[#55c69a]"
-                >
-                  {meta.surahs.map((s) => (
-                    <option key={s.number} value={s.number}>
-                      {toArabicDigits(s.number)}. {s.name} ({toArabicDigits(s.numberOfAyahs)})
-                    </option>
-                  ))}
-                </select>
+                  title="اختيار السورة"
+                  searchPlaceholder="ابحث باسم السورة..."
+                  triggerClassName="w-full h-11 px-3 rounded-[11px] border border-[#24342b] bg-[#0b100e] text-[12px] text-[#f1f2ec]"
+                />
               </div>
               <div>
                 <label className="block text-[10px] text-[#8ea095] mb-1">

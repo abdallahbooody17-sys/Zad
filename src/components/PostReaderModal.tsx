@@ -7,18 +7,24 @@ import {
   Heart,
   Minus,
   Plus,
-  RotateCcw,
   X,
 } from 'lucide-react';
 import type { Post } from '../types';
+import {
+  saveLastPostReading,
+  type LastPostReadingProgress,
+} from '../utils/readingProgress';
 import { splitPostIntoPages } from '../utils/storyPages';
+import { CustomSelectSheet } from './CustomSelectSheet';
 
 interface PostReaderModalProps {
   post: Post | null;
+  userKey: string;
   isFavorite: boolean;
   onClose: () => void;
   onToggleFavorite: (id: string) => void;
   onCopy: (post: Post) => void;
+  onReadingProgress?: (progress: LastPostReadingProgress) => void;
 }
 
 const ARABIC_DIGITS = ['٠', '١', '٢', '٣', '٤', '٥', '٦', '٧', '٨', '٩'];
@@ -37,21 +43,41 @@ function getSavedStoryPage(postId: string | undefined): number {
   }
 }
 
+function cleanPageHeading(heading: string | null): string {
+  if (!heading) return '';
+  return heading.replace(/^الصفحة\s+[\u0660-\u0669\d]+\s*:\s*/u, '').trim();
+}
+
 export const PostReaderModal: React.FC<PostReaderModalProps> = ({
   post,
+  userKey,
   isFavorite,
   onClose,
   onToggleFavorite,
   onCopy,
+  onReadingProgress,
 }) => {
   const [fontSize, setFontSize] = useState(21);
   const [pageIndex, setPageIndex] = useState(0);
   const scrollBodyRef = useRef<HTMLDivElement | null>(null);
-  const activePagePillRef = useRef<HTMLButtonElement | null>(null);
 
   const pages = useMemo(
     () => (post ? splitPostIntoPages(post.body) : []),
     [post]
+  );
+
+  const pageOptions = useMemo(
+    () =>
+      pages.map((p, idx) => {
+        const cleanTitle = cleanPageHeading(p.heading);
+        return {
+          value: String(idx),
+          label: cleanTitle
+            ? `صفحة ${toArDigits(idx + 1)} — ${cleanTitle}`
+            : `صفحة ${toArDigits(idx + 1)} من ${toArDigits(pages.length)}`,
+        };
+      }),
+    [pages]
   );
 
   useEffect(() => {
@@ -65,24 +91,23 @@ export const PostReaderModal: React.FC<PostReaderModalProps> = ({
   }, [post?.id, pages.length]);
 
   useEffect(() => {
-    if (post?.id && pages.length > 1) {
-      try {
-        localStorage.setItem(`zad_story_page_${post.id}`, String(pageIndex));
-      } catch {
-        // Ignore storage quota errors
-      }
-    }
-  }, [pageIndex, post?.id, pages.length]);
+    if (!post?.id) return;
+    const clamped = Math.min(pageIndex, Math.max(0, pages.length - 1));
+    const current = pages[clamped];
+    const saved = saveLastPostReading(
+      userKey,
+      post,
+      clamped,
+      pages.length || 1,
+      current?.heading ? cleanPageHeading(current.heading) : null
+    );
+    onReadingProgress?.(saved);
+  }, [pageIndex, post, userKey, pages, onReadingProgress]);
 
   useEffect(() => {
     if (scrollBodyRef.current) {
       scrollBodyRef.current.scrollTo({ top: 0, behavior: 'smooth' });
     }
-    activePagePillRef.current?.scrollIntoView({
-      inline: 'center',
-      block: 'nearest',
-      behavior: 'smooth',
-    });
   }, [pageIndex, post?.id]);
 
   if (!post) return null;
@@ -96,6 +121,7 @@ export const PostReaderModal: React.FC<PostReaderModalProps> = ({
   const isMultiPage = pages.length > 1;
   const hasPrev = safeIndex > 0;
   const hasNext = safeIndex < pages.length - 1;
+  const cleanHeading = cleanPageHeading(currentPage.heading);
 
   return (
     <div
@@ -111,6 +137,7 @@ export const PostReaderModal: React.FC<PostReaderModalProps> = ({
       >
         <div className="w-10 h-1 rounded-full bg-[#324239] mx-auto mb-3.5 shrink-0" />
 
+        {/* Clean Header */}
         <div className="flex items-start justify-between gap-3 mb-3 shrink-0">
           <div className="min-w-0">
             <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-[#55c69a] mb-1">
@@ -149,90 +176,58 @@ export const PostReaderModal: React.FC<PostReaderModalProps> = ({
           </button>
         </div>
 
-        {/* Font Size & Direct Chapter/Page Navigation */}
-        <div className="space-y-2 mb-3 shrink-0">
-          <div className="flex items-center justify-between gap-2 py-1.5 px-3 rounded-[12px] bg-[#090e0c] border border-[#1d2822]">
-            <span className="text-[11px] text-[#9eb0a5]">حجم الخط</span>
-            <div className="flex items-center gap-1.5">
-              {isMultiPage && safeIndex > 0 && (
-                <button
-                  type="button"
-                  onClick={() => setPageIndex(0)}
-                  aria-label="العودة إلى الصفحة الأولى"
-                  className="min-h-[34px] px-2.5 rounded-[9px] bg-[#141d19] border border-[#24332b] text-[#c9ad72] text-[10px] font-semibold flex items-center gap-1 ml-1"
-                >
-                  <RotateCcw size={12} />
-                  <span>الصفحة ١</span>
-                </button>
-              )}
+        {/* Minimal Toolbar: Font size + Themed Page Picker Sheet */}
+        <div className="flex items-center gap-2 mb-3 shrink-0">
+          {isMultiPage && (
+            <div className="flex-1 min-w-0">
+              <CustomSelectSheet
+                value={String(safeIndex)}
+                options={pageOptions}
+                onChange={(val) => setPageIndex(Number(val))}
+                title="فهرس صفحات القصة"
+                subtitle={post.title}
+                searchPlaceholder="ابحث برقم الصفحة أو عنوان الفصل..."
+                icon={<BookOpen size={14} />}
+                triggerLabel={
+                  cleanHeading
+                    ? `ص ${toArDigits(safeIndex + 1)}: ${cleanHeading}`
+                    : `صفحة ${toArDigits(safeIndex + 1)} من ${toArDigits(pages.length)}`
+                }
+                triggerClassName="w-full min-h-[42px] px-3 rounded-[12px] border border-[#2c3c33] bg-[#0c1310] hover:border-[#c9ad72]/70 text-[12px] font-semibold text-[#f0d89d]"
+              />
+            </div>
+          )}
+
+          <div
+            className={`flex items-center gap-1 rounded-[12px] bg-[#090e0c] border border-[#1d2822] px-1.5 py-1 shrink-0 ${
+              !isMultiPage ? 'w-full justify-between px-3' : ''
+            }`}
+          >
+            {!isMultiPage && (
+              <span className="text-[11px] text-[#9eb0a5]">حجم الخط</span>
+            )}
+            <div className="flex items-center gap-1">
               <button
                 type="button"
                 onClick={() => setFontSize((s) => Math.max(17, s - 2))}
                 aria-label="تصغير الخط"
-                className="min-w-[36px] min-h-[36px] rounded-[9px] bg-[#141d19] border border-[#24332b] text-[#d5ded6] grid place-items-center"
+                className="min-w-[34px] min-h-[34px] rounded-[8px] bg-[#141d19] text-[#d5ded6] grid place-items-center"
               >
                 <Minus size={14} />
               </button>
-              <span className="text-[11px] text-[#c9ad72] w-7 text-center tabular-nums">
+              <span className="text-[11px] text-[#c9ad72] w-6 text-center tabular-nums">
                 {toArDigits(fontSize)}
               </span>
               <button
                 type="button"
                 onClick={() => setFontSize((s) => Math.min(30, s + 2))}
                 aria-label="تكبير الخط"
-                className="min-w-[36px] min-h-[36px] rounded-[9px] bg-[#141d19] border border-[#24332b] text-[#d5ded6] grid place-items-center"
+                className="min-w-[34px] min-h-[34px] rounded-[8px] bg-[#141d19] text-[#d5ded6] grid place-items-center"
               >
                 <Plus size={14} />
               </button>
             </div>
           </div>
-
-          {isMultiPage && (
-            <>
-              <div className="flex items-center gap-2 rounded-[12px] bg-[#0c1310] border border-[#1f2c25] px-3 py-1.5">
-                <BookOpen size={14} className="text-[#c9ad72] shrink-0" />
-                <select
-                  aria-label="الانتقال السريع بين الصفحات والفصول"
-                  value={safeIndex}
-                  onChange={(e) => setPageIndex(Number(e.target.value))}
-                  className="w-full bg-transparent text-[12px] font-semibold text-[#eef3ee] focus:outline-none py-1"
-                >
-                  {pages.map((p, idx) => (
-                    <option
-                      key={p.pageNumber}
-                      value={idx}
-                      className="bg-[#0e1512] text-[#eef3ee]"
-                    >
-                      {p.heading
-                        ? `صفحة ${toArDigits(idx + 1)} — ${p.heading.replace(/^الصفحة\s+[\u0660-\u0669\d]+\s*:\s*/u, '')}`
-                        : `صفحة ${toArDigits(idx + 1)} من ${toArDigits(pages.length)}`}
-                    </option>
-                  ))}
-                </select>
-              </div>
-
-              <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar pb-0.5">
-                {pages.map((p, idx) => {
-                  const active = idx === safeIndex;
-                  return (
-                    <button
-                      key={p.pageNumber}
-                      ref={active ? activePagePillRef : null}
-                      type="button"
-                      onClick={() => setPageIndex(idx)}
-                      className={`min-h-[34px] px-3 rounded-[10px] text-[11px] font-bold whitespace-nowrap border transition-colors ${
-                        active
-                          ? 'bg-[#2a2315] border-[#c9ad72] text-[#f4dfb0]'
-                          : 'bg-[#0e1512] border-[#1f2c25] text-[#8ea095] hover:text-[#e4ece7]'
-                      }`}
-                    >
-                      صفحة {toArDigits(idx + 1)}
-                    </button>
-                  );
-                })}
-              </div>
-            </>
-          )}
         </div>
 
         {/* Story Page Content */}
@@ -255,65 +250,72 @@ export const PostReaderModal: React.FC<PostReaderModalProps> = ({
           </p>
         </div>
 
-        {/* Multi-page Book Navigation OR Copy/Save Footer */}
-        <div className="mt-4 pt-3 border-t border-[#1e2a23] space-y-2.5 shrink-0">
-          {isMultiPage && (
-            <div className="grid grid-cols-2 gap-2.5">
+        {/* Simple, Clean Footer */}
+        <div className="mt-3.5 pt-3 border-t border-[#1e2a23] flex items-center gap-2 shrink-0">
+          {isMultiPage ? (
+            <>
               <button
                 type="button"
                 disabled={!hasPrev}
                 onClick={() => hasPrev && setPageIndex((i) => i - 1)}
-                className="min-h-[44px] px-3 rounded-[12px] border border-[#26352d] bg-[#121a16] text-[#e4ece7] text-[12px] font-bold flex items-center justify-center gap-1.5 disabled:opacity-40"
+                className="flex-1 min-h-[44px] px-3 rounded-[12px] border border-[#26352d] bg-[#121a16] text-[#e4ece7] text-[12px] font-bold flex items-center justify-center gap-1 disabled:opacity-40"
               >
-                <ChevronRight size={16} />
-                <span>الصفحة السابقة</span>
+                <ChevronRight size={15} />
+                <span>السابقة</span>
               </button>
 
               <button
                 type="button"
                 disabled={!hasNext}
                 onClick={() => hasNext && setPageIndex((i) => i + 1)}
-                className="min-h-[44px] px-3 rounded-[12px] border border-[#4c3e24] bg-[#1e1910] text-[#f0d89d] text-[12px] font-bold flex items-center justify-center gap-1.5 disabled:opacity-40"
+                className="flex-1 min-h-[44px] px-3 rounded-[12px] border border-[#4c3e24] bg-[#1e1910] text-[#f0d89d] text-[12px] font-bold flex items-center justify-center gap-1 disabled:opacity-40"
               >
-                <span>الصفحة التالية</span>
-                <ChevronLeft size={16} />
+                <span>التالية</span>
+                <ChevronLeft size={15} />
               </button>
-            </div>
-          )}
+            </>
+          ) : null}
 
-          <div className="grid grid-cols-2 gap-2.5">
-            <button
-              type="button"
-              onClick={() =>
-                onCopy(
-                  isMultiPage
-                    ? {
-                        ...post,
-                        body: `${
-                          currentPage.heading ? currentPage.heading + '\n\n' : ''
-                        }${currentPage.text}`,
-                      }
-                    : post
-                )
-              }
-              className="min-h-[42px] rounded-[12px] border border-[#26352d] bg-[#121a16] text-[#d9e3dc] text-[12px] font-semibold flex items-center justify-center gap-1.5"
-            >
-              <Copy size={14} />
-              <span>{isMultiPage ? 'نسخ هذه الصفحة' : 'نسخ النص'}</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => onToggleFavorite(post.id)}
-              className={`min-h-[42px] rounded-[12px] text-[12px] font-semibold flex items-center justify-center gap-1.5 ${
-                isFavorite
-                  ? 'bg-[#361b22] border border-[#612d38] text-[#f0a8b4]'
-                  : 'bg-gradient-to-l from-[#247656] to-[#3ca77a] text-white'
-              }`}
-            >
-              <Heart size={14} fill={isFavorite ? 'currentColor' : 'none'} />
-              <span>{isFavorite ? 'محفوظ في المفضلة' : 'حفظ في المفضلة'}</span>
-            </button>
-          </div>
+          <button
+            type="button"
+            onClick={() =>
+              onCopy(
+                isMultiPage
+                  ? {
+                      ...post,
+                      body: `${
+                        currentPage.heading ? currentPage.heading + '\n\n' : ''
+                      }${currentPage.text}`,
+                    }
+                  : post
+              )
+            }
+            aria-label={isMultiPage ? 'نسخ هذه الصفحة' : 'نسخ النص'}
+            className={`${
+              isMultiPage ? 'min-w-[44px] px-3' : 'flex-1 px-3'
+            } min-h-[44px] rounded-[12px] border border-[#26352d] bg-[#121a16] text-[#d9e3dc] text-[12px] font-semibold flex items-center justify-center gap-1.5`}
+          >
+            <Copy size={15} />
+            {!isMultiPage && <span>نسخ النص</span>}
+          </button>
+
+          <button
+            type="button"
+            onClick={() => onToggleFavorite(post.id)}
+            aria-label={isFavorite ? 'إزالة من المفضلة' : 'حفظ في المفضلة'}
+            className={`${
+              isMultiPage ? 'min-w-[44px] px-3' : 'flex-1 px-3'
+            } min-h-[44px] rounded-[12px] text-[12px] font-semibold flex items-center justify-center gap-1.5 ${
+              isFavorite
+                ? 'bg-[#361b22] border border-[#612d38] text-[#f0a8b4]'
+                : 'bg-gradient-to-l from-[#247656] to-[#3ca77a] text-white'
+            }`}
+          >
+            <Heart size={15} fill={isFavorite ? 'currentColor' : 'none'} />
+            {!isMultiPage && (
+              <span>{isFavorite ? 'محفوظ' : 'حفظ في المفضلة'}</span>
+            )}
+          </button>
         </div>
       </div>
     </div>

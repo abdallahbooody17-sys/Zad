@@ -31,6 +31,7 @@ import {
   type PushLogEntry,
   type PushOverviewResponse,
 } from '../types';
+import { CustomSelectSheet } from './CustomSelectSheet';
 
 interface AdminDashboardProps {
   posts: Post[];
@@ -672,22 +673,21 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               </label>
 
               <div className="grid grid-cols-2 gap-2.5">
-                <label className="block text-[11px] text-[#c9d1cb]">
+                <div className="block text-[11px] text-[#c9d1cb]">
                   <span className="block mb-1.5">القسم</span>
-                  <select
+                  <CustomSelectSheet
+                    ariaLabel="القسم"
                     value={postCategory}
-                    onChange={(e) =>
-                      setPostCategory(e.target.value as ContentCategory)
-                    }
-                    className="w-full min-h-[44px] bg-[#080d0b] border border-[#26342c] rounded-[12px] px-3 text-[12px] text-[#f1f2ec] focus:outline-none focus:border-[#55c69a]"
-                  >
-                    {CONTENT_CATEGORIES.map((c) => (
-                      <option key={c} value={c} className="bg-[#101613]">
-                        {c}
-                      </option>
-                    ))}
-                  </select>
-                </label>
+                    options={CONTENT_CATEGORIES.map((c) => ({
+                      value: c,
+                      label: c,
+                    }))}
+                    onChange={(val) => setPostCategory(val as ContentCategory)}
+                    title="اختيار القسم"
+                    searchable={false}
+                    triggerClassName="w-full min-h-[44px] bg-[#080d0b] border border-[#26342c] rounded-[12px] px-3 text-[12px] text-[#f1f2ec]"
+                  />
+                </div>
 
                 <label className="block text-[11px] text-[#c9d1cb]">
                   <span className="block mb-1.5">المصدر / المرجع</span>
@@ -1194,28 +1194,25 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                       />
                     </label>
 
-                    <label className="block text-[11px] text-[#c9d1cb]">
+                    <div className="block text-[11px] text-[#c9d1cb]">
                       <span className="block mb-1">المنطقة الزمنية</span>
-                      <select
+                      <CustomSelectSheet
+                        ariaLabel="المنطقة الزمنية"
                         value={rem.timezone}
-                        onChange={(e) =>
+                        options={TIMEZONE_OPTIONS.map((tz) => ({
+                          value: tz.value,
+                          label: tz.label,
+                        }))}
+                        onChange={(val) =>
                           updateReminderField(rem.id, {
-                            timezone: e.target.value,
+                            timezone: val,
                           })
                         }
-                        className="w-full min-h-[42px] bg-[#080d0b] border border-[#26342c] rounded-[11px] px-2.5 text-[11px] text-[#f1f2ec] focus:outline-none focus:border-[#55c69a]"
-                      >
-                        {TIMEZONE_OPTIONS.map((tz) => (
-                          <option
-                            key={tz.value}
-                            value={tz.value}
-                            className="bg-[#101613]"
-                          >
-                            {tz.label}
-                          </option>
-                        ))}
-                      </select>
-                    </label>
+                        title="اختيار المنطقة الزمنية"
+                        searchable={false}
+                        triggerClassName="w-full min-h-[42px] bg-[#080d0b] border border-[#26342c] rounded-[11px] px-2.5 text-[11px] text-[#f1f2ec]"
+                      />
+                    </div>
                   </div>
 
                   <label className="block text-[11px] text-[#c9d1cb]">

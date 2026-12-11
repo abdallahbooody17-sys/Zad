@@ -39,6 +39,11 @@ import { useWebPush } from './hooks/useWebPush';
 import { resizeAvatarToDataUrl } from './lib/imageResize';
 import { isSupabaseConfigured, supabase } from './lib/supabase';
 import {
+  getLastPostReading,
+  getLastQuranReading,
+  type LastPostReadingProgress,
+} from './utils/readingProgress';
+import {
   CATEGORIES,
   type AppTab,
   type ContentCategory,
@@ -46,6 +51,7 @@ import {
   type Notice,
   type Post,
   type Profile,
+  type QuranReadingProgress,
 } from './types';
 
 const TASBIH_PHRASES = [
@@ -85,6 +91,10 @@ export default function App() {
   const [favorites, setFavorites] = useState<string[]>([]);
   const [readNoticeIds, setReadNoticeIds] = useState<string[]>([]);
   const [selectedPost, setSelectedPost] = useState<Post | null>(null);
+  const [lastPostRead, setLastPostRead] =
+    useState<LastPostReadingProgress | null>(null);
+  const [lastQuranRead, setLastQuranRead] =
+    useState<QuranReadingProgress | null>(null);
 
   const [tasbihIndex, setTasbihIndex] = useState(0);
   const [tasbihCount, setTasbihCount] = useState(0);
@@ -129,6 +139,11 @@ export default function App() {
     return () => clearTimeout(timer);
   }, [toast]);
 
+  const refreshContinueReading = useCallback((userKey: string) => {
+    setLastPostRead(getLastPostReading(userKey));
+    setLastQuranRead(getLastQuranReading(userKey));
+  }, []);
+
   useEffect(() => {
     const userKey = sessionUser?.id ?? 'guest';
     try {
@@ -147,7 +162,8 @@ export default function App() {
     } catch {
       // Ignore storage parsing issues
     }
-  }, [sessionUser?.id]);
+    refreshContinueReading(userKey);
+  }, [sessionUser?.id, refreshContinueReading]);
 
   const loadProfile = useCallback(async (userId: string) => {
     if (!supabase) return null;
@@ -1097,7 +1113,10 @@ export default function App() {
     ) {
       void loadContent();
     }
-  }, [tab, sessionUser, loadContent]);
+    if (tab === 'الرئيسية') {
+      refreshContinueReading(sessionUser.id);
+    }
+  }, [tab, sessionUser, loadContent, refreshContinueReading]);
 
   async function adminFetch(url: string, init: RequestInit = {}) {
     const baseHeaders = await getAdminHeaders();
@@ -1460,11 +1479,150 @@ export default function App() {
             <>
               <PrayerAndDateBanner onNotifyToast={showToast} />
 
+              {/* أكمل القراءة عند آخر موضع توقفت عنده */}
+              <section
+                aria-label="أكمل القراءة"
+                className="rounded-[20px] border border-[#3a3320] bg-gradient-to-b from-[#17150e] to-[#0d1210] p-4 space-y-2.5"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <span className="w-7 h-7 rounded-[9px] bg-[#262013] border border-[#564726] text-[#c9ad72] grid place-items-center shrink-0">
+                      <BookOpen size={14} />
+                    </span>
+                    <h2 className="text-[14px] font-bold text-[#f4ead5]">
+                      أكمل القراءة
+                    </h2>
+                  </div>
+                  <span className="text-[10px] text-[#8ea095]">
+                    آخر موضع توقفت عنده
+                  </span>
+                </div>
+
+                {(() => {
+                  const quranTime = lastQuranRead?.updated_at
+                    ? new Date(lastQuranRead.updated_at).getTime()
+                    : 0;
+                  const postTime = lastPostRead?.updatedAt
+                    ? new Date(lastPostRead.updatedAt).getTime()
+                    : 0;
+                  const matchedLastPost = lastPostRead
+                    ? publishedPosts.find((p) => p.id === lastPostRead.postId) ||
+                      null
+                    : null;
+                  const firstProphetPost =
+                    publishedPosts.find((p) => p.category === 'قصص الأنبياء') ||
+                    publishedPosts[0] ||
+                    null;
+
+                  const items: Array<{
+                    key: string;
+                    kind: string;
+                    title: string;
+                    subtitle: string;
+                    order: number;
+                    onClick: () => void;
+                  }> = [];
+
+                  if (lastQuranRead) {
+                    items.push({
+                      key: 'quran',
+                      kind: 'القرآن الكريم',
+                      title: `${lastQuranRead.surah_name} — صفحة ${toArDigits(
+                        lastQuranRead.page_number
+                      )}`,
+                      subtitle: `الآية ${toArDigits(
+                        lastQuranRead.ayah_number
+                      )} · الجزء ${toArDigits(lastQuranRead.juz_number)}`,
+                      order: quranTime,
+                      onClick: () => {
+                        setQuranInitialJump({
+                          surah: lastQuranRead.surah_number,
+                          ayah: lastQuranRead.ayah_number,
+                        });
+                        setTab('القرآن');
+                      },
+                    });
+                  }
+
+                  if (lastPostRead && matchedLastPost) {
+                    items.push({
+                      key: 'post',
+                      kind: lastPostRead.category,
+                      title: lastPostRead.title,
+                      subtitle:
+                        lastPostRead.totalPages > 1
+                          ? `صفحة ${toArDigits(
+                              lastPostRead.pageIndex + 1
+                            )} من ${toArDigits(lastPostRead.totalPages)}${
+                              lastPostRead.pageHeading
+                                ? ` · ${lastPostRead.pageHeading}`
+                                : ''
+                            }`
+                          : matchedLastPost.reference || 'محتوى المكتبة',
+                      order: postTime,
+                      onClick: () => setSelectedPost(matchedLastPost),
+                    });
+                  }
+
+                  if (items.length === 0) {
+                    items.push({
+                      key: 'quran-start',
+                      kind: 'القرآن الكريم',
+                      title: 'ابدأ وردك من المصحف الشريف',
+                      subtitle: 'سورة الفاتحة · صفحة ١ من ٦٠٤',
+                      order: 2,
+                      onClick: () => setTab('القرآن'),
+                    });
+                    if (firstProphetPost) {
+                      items.push({
+                        key: 'prophet-start',
+                        kind: firstProphetPost.category,
+                        title: firstProphetPost.title,
+                        subtitle: '٥٠ صفحة موثقة بالقرآن والسنة',
+                        order: 1,
+                        onClick: () => setSelectedPost(firstProphetPost),
+                      });
+                    }
+                  } else {
+                    items.sort((a, b) => b.order - a.order);
+                  }
+
+                  return (
+                    <div className="divide-y divide-white/[0.06]">
+                      {items.map((row) => (
+                        <button
+                          key={row.key}
+                          type="button"
+                          onClick={row.onClick}
+                          className="w-full py-2.5 first:pt-1 last:pb-0.5 flex items-center justify-between gap-3 text-right hover:opacity-90 transition-opacity"
+                        >
+                          <div className="min-w-0 flex-1">
+                            <span className="block text-[10px] font-semibold text-[#55c69a]">
+                              {row.kind}
+                            </span>
+                            <b className="block text-[13px] font-bold text-[#f1f2ec] truncate mt-0.5">
+                              {row.title}
+                            </b>
+                            <small className="block text-[11px] text-[#9eb0a5] truncate mt-0.5">
+                              {row.subtitle}
+                            </small>
+                          </div>
+                          <span className="shrink-0 flex items-center gap-0.5 text-[11px] font-bold text-[#c9ad72]">
+                            <span>متابعة</span>
+                            <ChevronLeft size={15} />
+                          </span>
+                        </button>
+                      ))}
+                    </div>
+                  );
+                })()}
+              </section>
+
               {gamification && (
                 <button
                   type="button"
                   onClick={() => setTab('حسابي')}
-                  className="w-full rounded-[18px] border border-[#3a3320] bg-gradient-to-l from-[#1a160c] to-[#0f1612] px-3.5 py-2.5 flex items-center justify-between gap-3 text-right hover:border-[#5b4d2d] transition-colors"
+                  className="w-full rounded-[18px] border border-[#2a3830] bg-[#0f1612] px-3.5 py-2.5 flex items-center justify-between gap-3 text-right hover:border-[#4b5f52] transition-colors"
                 >
                   <div className="flex items-center gap-2.5 min-w-0">
                     <span className="w-9 h-9 rounded-[11px] bg-[#272011] border border-[#564726] text-[#c9ad72] grid place-items-center shrink-0">
@@ -1484,7 +1642,7 @@ export default function App() {
                         <Flame size={11} className="text-[#e09d55] shrink-0" />
                         <span>سلسلة {gamification.streak_days} يوم</span>
                         <span>·</span>
-                        <span className="text-[#c9ad72]">ادعُ أصدقاءك (+٥٠)</span>
+                        <span className="text-[#c9ad72]">دعوة الأصدقاء</span>
                       </small>
                     </div>
                   </div>
@@ -1493,21 +1651,14 @@ export default function App() {
               )}
 
               <section className="relative overflow-hidden rounded-[24px] border border-[#28543f] p-5 bg-[radial-gradient(circle_at_12%_20%,rgba(45,110,76,0.34),transparent_48%),linear-gradient(135deg,#12251c,#0c1411_72%)]">
-                <div className="text-[#c9ad72] text-[13px] tracking-[8px] mb-3">
-                  ✦ ✧ ✦
-                </div>
-                <span className="block text-[11px] text-[#a8c8b3] mb-1.5">
-                  مساحتك اليومية للسكينة
-                </span>
-                <h1 className="text-[26px] font-bold leading-[1.48] text-[#f1f2ec] mb-2">
-                  اقترب من الله،
-                  <br />
+                <h1 className="text-[24px] font-bold leading-[1.48] text-[#f1f2ec] mb-2">
+                  اقترب من الله،{' '}
                   <em className="not-italic text-[#83d2a7]">يطمئن قلبك.</em>
                 </h1>
                 <p className="text-[11px] text-[#a8b7ac]">
                   كلمات تضيء يومك، وذكرٌ يحيي قلبك.
                 </p>
-                <div className="border-t border-white/10 mt-4 pt-3 text-[#d8c28f] font-amiri text-[16px]">
+                <div className="border-t border-white/10 mt-3.5 pt-3 text-[#d8c28f] font-amiri text-[16px]">
                   ﴿ أَلَا بِذِكْرِ اللَّهِ تَطْمَئِنُّ الْقُلُوبُ ﴾
                 </div>
               </section>
@@ -1526,7 +1677,7 @@ export default function App() {
                         setTab(item.targetTab);
                       }
                     }}
-                    className="relative text-right rounded-[18px] border border-[#202c26] bg-gradient-to-br from-[#131b17] to-[#0d1210] p-4 min-h-[112px] hover:border-[#315443] transition-colors"
+                    className="relative text-right rounded-[18px] border border-[#202c26] bg-gradient-to-br from-[#131b17] to-[#0d1210] p-4 min-h-[108px] hover:border-[#315443] transition-colors"
                   >
                     <span className="w-9 h-9 rounded-[11px] grid place-items-center bg-[#1b3b2d] text-[#55c69a] mb-2.5">
                       {item.icon}
@@ -1537,10 +1688,6 @@ export default function App() {
                     <small className="block text-[11px] text-[#8d9b92] mt-0.5">
                       {item.sub}
                     </small>
-                    <ChevronLeft
-                      size={15}
-                      className="absolute left-3 bottom-3.5 text-[#64786c]"
-                    />
                   </button>
                 ))}
               </section>
@@ -1559,7 +1706,7 @@ export default function App() {
                     <button
                       type="button"
                       onClick={switchTasbihPhrase}
-                      className="min-h-[38px] px-2.5 rounded-[10px] border border-[#26352d] bg-[#131c18] text-[11px] text-[#a8c8b3]"
+                      className="min-h-[36px] px-2.5 text-[11px] text-[#a8c8b3] hover:text-[#f1f2ec]"
                     >
                       تبديل الذكر
                     </button>
@@ -1567,7 +1714,7 @@ export default function App() {
                       type="button"
                       onClick={resetTasbih}
                       aria-label="تصفير العداد"
-                      className="min-w-[38px] min-h-[38px] rounded-[10px] border border-[#26352d] bg-[#131c18] text-[#93a098] grid place-items-center"
+                      className="min-w-[36px] min-h-[36px] rounded-[10px] text-[#93a098] hover:text-[#f1f2ec] grid place-items-center"
                     >
                       <RotateCcw size={14} />
                     </button>
@@ -1577,7 +1724,7 @@ export default function App() {
                 <button
                   type="button"
                   onClick={incrementTasbih}
-                  className="w-full min-h-[52px] rounded-[14px] bg-[#162d22] border border-[#2e5e47] hover:bg-[#1b382a] active:scale-[0.99] transition-transform flex items-center justify-between px-4"
+                  className="w-full min-h-[50px] rounded-[14px] bg-[#162d22] border border-[#2e5e47] hover:bg-[#1b382a] active:scale-[0.99] transition-transform flex items-center justify-between px-4"
                 >
                   <span className="text-[12px] font-semibold text-[#a5e1bd]">
                     اضغط للتسبيح
@@ -1589,69 +1736,32 @@ export default function App() {
               </section>
 
               {!webPush.loading && !webPush.isSubscribed && (
-                <section className="rounded-[20px] border border-[#28503c] bg-gradient-to-l from-[#12261d] to-[#0d1411] p-4 space-y-3">
-                  <div className="flex items-start gap-3">
-                    <span className="w-10 h-10 rounded-[12px] bg-[#1a3e2e] border border-[#2f664b] text-[#55c69a] grid place-items-center shrink-0">
-                      <BellRing size={19} />
-                    </span>
-                    <div className="min-w-0 flex-1">
-                      <b className="block text-[13px] font-bold text-[#f1f2ec]">
-                        تذكيرات زاد المسلم اليومية
-                      </b>
-                      <p className="text-[11px] text-[#9eb2a6] leading-[1.7] mt-0.5">
-                        فعّل الإشعارات ليصلك يومياً أذكار الصباح والمساء وآيات
-                        وأحاديث وتذكير بالصلاة.
-                      </p>
-                    </div>
+                <section className="rounded-[20px] border border-[#28503c] bg-gradient-to-l from-[#12261d] to-[#0d1411] p-4 flex items-center justify-between gap-3">
+                  <div className="min-w-0 flex-1">
+                    <b className="block text-[13px] font-bold text-[#f1f2ec]">
+                      تذكيرات زاد المسلم اليومية
+                    </b>
+                    <p className="text-[11px] text-[#9eb2a6] leading-[1.6] mt-0.5">
+                      أذكار الصباح والمساء وآيات وتذكير بالصلاة يومياً.
+                    </p>
                   </div>
-                  <div className="flex items-center gap-2">
-                    <button
-                      type="button"
-                      disabled={webPush.busy}
-                      onClick={async () => {
-                        const res = await handleEnablePushWithPoints();
-                        showToast(res.message);
-                      }}
-                      className="flex-1 min-h-[44px] rounded-[12px] bg-gradient-to-l from-[#247656] to-[#3ca77a] text-white text-[12px] font-bold flex items-center justify-center gap-2"
-                    >
-                      {webPush.busy ? (
-                        <LoaderCircle size={15} className="animate-spin" />
-                      ) : (
-                        <BellRing size={15} />
-                      )}
-                      <span>تفعيل الإشعارات</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setTab('الإشعارات');
-                        setShowNotificationSettings(true);
-                      }}
-                      className="min-h-[44px] px-3.5 rounded-[12px] border border-[#273830] bg-[#101714] text-[#c3d0c8] text-[11px] font-semibold"
-                    >
-                      الإعدادات
-                    </button>
-                  </div>
+                  <button
+                    type="button"
+                    disabled={webPush.busy}
+                    onClick={async () => {
+                      const res = await handleEnablePushWithPoints();
+                      showToast(res.message);
+                    }}
+                    className="shrink-0 min-h-[42px] px-3.5 rounded-[12px] bg-gradient-to-l from-[#247656] to-[#3ca77a] text-white text-[12px] font-bold flex items-center gap-1.5"
+                  >
+                    {webPush.busy ? (
+                      <LoaderCircle size={14} className="animate-spin" />
+                    ) : (
+                      <BellRing size={14} />
+                    )}
+                    <span>تفعيل</span>
+                  </button>
                 </section>
-              )}
-
-              <PWAInstallButton />
-
-              {isAdmin && (
-                <button
-                  type="button"
-                  onClick={() => setTab('لوحة الإدارة')}
-                  className="w-full flex items-center gap-3 text-right p-4 rounded-[16px] border border-[#51452a] bg-[#1b1811] text-[#c9ad72]"
-                >
-                  <ShieldCheck size={20} className="shrink-0" />
-                  <div className="flex-1 min-w-0">
-                    <b className="block text-[13px] font-bold">لوحة الإدارة</b>
-                    <small className="block text-[11px] text-[#b4a682] mt-0.5">
-                      إضافة ونشر الأدعية والأذكار وإرسال الإشعارات
-                    </small>
-                  </div>
-                  <ChevronLeft size={18} />
-                </button>
               )}
 
               <section className="space-y-3">
@@ -1777,63 +1887,36 @@ export default function App() {
               </div>
 
               {totalLibraryPages > 1 && (
-                <div className="rounded-[18px] border border-[#1e2a23] bg-[#0d1310] p-3 space-y-2.5">
-                  <div className="flex items-center justify-between gap-2">
-                    <button
-                      type="button"
-                      disabled={safeLibraryPage <= 1}
-                      onClick={() => {
-                        setLibraryPage((p) => Math.max(1, p - 1));
-                        window.scrollTo({ top: 0, behavior: 'smooth' });
-                      }}
-                      className="min-h-[42px] px-3.5 rounded-[11px] border border-[#24332b] bg-[#121a16] text-[#e4ece7] text-[12px] font-bold flex items-center gap-1 disabled:opacity-40 whitespace-nowrap"
-                    >
-                      <ChevronRight size={15} />
-                      <span>الصفحة السابقة</span>
-                    </button>
+                <div className="flex items-center justify-between gap-2 rounded-[16px] border border-[#1e2a23] bg-[#0d1310] p-2.5">
+                  <button
+                    type="button"
+                    disabled={safeLibraryPage <= 1}
+                    onClick={() => {
+                      setLibraryPage((p) => Math.max(1, p - 1));
+                      window.scrollTo({ top: 0, behavior: 'smooth' });
+                    }}
+                    className="min-h-[40px] px-3.5 rounded-[11px] border border-[#24332b] bg-[#121a16] text-[#e4ece7] text-[12px] font-bold flex items-center gap-1 disabled:opacity-40 whitespace-nowrap"
+                  >
+                    <ChevronRight size={15} />
+                    <span>السابقة</span>
+                  </button>
 
-                    <span className="text-[11px] font-bold text-[#c9ad72] tabular-nums whitespace-nowrap">
-                      صفحة {toArDigits(safeLibraryPage)} من {toArDigits(totalLibraryPages)}
-                    </span>
+                  <span className="text-[11px] font-bold text-[#c9ad72] tabular-nums whitespace-nowrap">
+                    صفحة {toArDigits(safeLibraryPage)} من {toArDigits(totalLibraryPages)}
+                  </span>
 
-                    <button
-                      type="button"
-                      disabled={safeLibraryPage >= totalLibraryPages}
-                      onClick={() => {
-                        setLibraryPage((p) => Math.min(totalLibraryPages, p + 1));
-                        window.scrollTo({ top: 0, behavior: 'smooth' });
-                      }}
-                      className="min-h-[42px] px-3.5 rounded-[11px] border border-[#4c3e24] bg-[#1e1910] text-[#f0d89d] text-[12px] font-bold flex items-center gap-1 disabled:opacity-40 whitespace-nowrap"
-                    >
-                      <span>الصفحة التالية</span>
-                      <ChevronLeft size={15} />
-                    </button>
-                  </div>
-
-                  <div className="flex items-center justify-center gap-1.5 flex-wrap">
-                    {Array.from({ length: totalLibraryPages }, (_, i) => i + 1).map(
-                      (pageNum) => {
-                        const active = pageNum === safeLibraryPage;
-                        return (
-                          <button
-                            key={pageNum}
-                            type="button"
-                            onClick={() => {
-                              setLibraryPage(pageNum);
-                              window.scrollTo({ top: 0, behavior: 'smooth' });
-                            }}
-                            className={`min-w-[36px] min-h-[36px] px-2 rounded-[10px] text-[11px] font-bold border transition-colors tabular-nums ${
-                              active
-                                ? 'bg-[#2a2315] border-[#c9ad72] text-[#f4dfb0]'
-                                : 'bg-[#101613] border-[#202c26] text-[#8ea095] hover:text-[#e4ece7]'
-                            }`}
-                          >
-                            {toArDigits(pageNum)}
-                          </button>
-                        );
-                      }
-                    )}
-                  </div>
+                  <button
+                    type="button"
+                    disabled={safeLibraryPage >= totalLibraryPages}
+                    onClick={() => {
+                      setLibraryPage((p) => Math.min(totalLibraryPages, p + 1));
+                      window.scrollTo({ top: 0, behavior: 'smooth' });
+                    }}
+                    className="min-h-[40px] px-3.5 rounded-[11px] border border-[#4c3e24] bg-[#1e1910] text-[#f0d89d] text-[12px] font-bold flex items-center gap-1 disabled:opacity-40 whitespace-nowrap"
+                  >
+                    <span>التالية</span>
+                    <ChevronLeft size={15} />
+                  </button>
                 </div>
               )}
             </section>
@@ -2213,6 +2296,7 @@ export default function App() {
               initialJump={quranInitialJump}
               onNotifyToast={showToast}
               onProgressSaved={() => {
+                refreshContinueReading(sessionUser.id);
                 void triggerGamificationAction('quran_read', {
                   silentIfNoAward: true,
                 });
@@ -2286,10 +2370,12 @@ export default function App() {
 
         <PostReaderModal
           post={selectedPost}
+          userKey={sessionUser.id}
           isFavorite={selectedPost ? favorites.includes(selectedPost.id) : false}
           onClose={() => setSelectedPost(null)}
           onToggleFavorite={toggleFavorite}
           onCopy={copyPost}
+          onReadingProgress={setLastPostRead}
         />
       </main>
     </div>
