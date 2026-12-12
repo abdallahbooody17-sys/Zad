@@ -14,7 +14,7 @@ import {
   User,
   X,
 } from 'lucide-react';
-import { resizeAvatarToDataUrl } from '../lib/imageResize';
+import { AvatarCropModal } from './AvatarCropModal';
 import type { Profile, UserRole } from '../types';
 
 interface AuthScreenProps {
@@ -47,7 +47,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
   const [phone, setPhone] = useState('');
   const [password, setPassword] = useState('');
   const [avatarDataUrl, setAvatarDataUrl] = useState<string | null>(null);
-  const [avatarBusy, setAvatarBusy] = useState(false);
+  const [pendingAvatarFile, setPendingAvatarFile] = useState<File | null>(null);
   const avatarInputRef = useRef<HTMLInputElement | null>(null);
   const [referralCode, setReferralCode] = useState('');
   const [showReferralInput, setShowReferralInput] = useState(false);
@@ -120,23 +120,12 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
     }
   }
 
-  async function handleAvatarChange(e: React.ChangeEvent<HTMLInputElement>) {
+  function handleAvatarChange(e: React.ChangeEvent<HTMLInputElement>) {
     const file = e.target.files?.[0];
     e.target.value = '';
     if (!file) return;
-    setAvatarBusy(true);
     setStatusMessage(null);
-    try {
-      const resized = await resizeAvatarToDataUrl(file);
-      setAvatarDataUrl(resized);
-    } catch (err: unknown) {
-      setStatusMessage({
-        text: err instanceof Error ? err.message : 'تعذر معالجة الصورة المختارة.',
-        tone: 'error',
-      });
-    } finally {
-      setAvatarBusy(false);
-    }
+    setPendingAvatarFile(file);
   }
 
   async function handleMemberSubmit(e: React.FormEvent) {
@@ -485,7 +474,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                       <div className="relative">
                         <button
                           type="button"
-                          disabled={avatarBusy || busy}
+                          disabled={busy}
                           onClick={() => avatarInputRef.current?.click()}
                           aria-label={
                             avatarDataUrl
@@ -498,12 +487,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                               : 'bg-[#080d0b] border-2 border-dashed border-[#2d4a3b] hover:border-[#55c69a] text-[#7c9487]'
                           }`}
                         >
-                          {avatarBusy ? (
-                            <LoaderCircle
-                              size={24}
-                              className="animate-spin text-[#55c69a]"
-                            />
-                          ) : avatarDataUrl ? (
+                          {avatarDataUrl ? (
                             <img
                               src={avatarDataUrl}
                               alt="الصورة الشخصية"
@@ -516,7 +500,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
 
                         <button
                           type="button"
-                          disabled={avatarBusy || busy}
+                          disabled={busy}
                           onClick={() => avatarInputRef.current?.click()}
                           aria-label="اختيار صورة"
                           className="absolute -bottom-0.5 -left-0.5 w-7 h-7 rounded-full bg-[#247656] border-2 border-[#0e1512] text-white grid place-items-center shadow-md"
@@ -524,7 +508,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                           <Camera size={13} />
                         </button>
 
-                        {avatarDataUrl && !avatarBusy && (
+                        {avatarDataUrl && (
                           <button
                             type="button"
                             onClick={() => setAvatarDataUrl(null)}
@@ -537,7 +521,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                       </div>
                       <span className="text-[11px] text-[#8ea095]">
                         {avatarDataUrl
-                          ? 'تم اختيار الصورة الشخصية'
+                          ? 'تم قص وضبط الصورة الشخصية'
                           : 'إضافة صورة شخصية (اختياري)'}
                       </span>
                     </div>
@@ -694,6 +678,15 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
       <p className="text-[11px] text-[#6d7a72] mt-6 z-10">
         © زاد المسلم — رفيق يومك إلى الخير
       </p>
+
+      <AvatarCropModal
+        file={pendingAvatarFile}
+        onCancel={() => setPendingAvatarFile(null)}
+        onConfirm={(croppedDataUrl) => {
+          setAvatarDataUrl(croppedDataUrl);
+          setPendingAvatarFile(null);
+        }}
+      />
     </main>
   );
 };

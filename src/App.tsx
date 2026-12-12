@@ -27,6 +27,7 @@ import {
 } from 'lucide-react';
 import { AdminDashboard } from './components/AdminDashboard';
 import { AuthScreen } from './components/AuthScreen';
+import { AvatarCropModal } from './components/AvatarCropModal';
 import { NotificationSettingsView } from './components/NotificationSettingsView';
 import { OfflineIndicator } from './components/OfflineIndicator';
 import { PointsAndReferralCard } from './components/PointsAndReferralCard';
@@ -36,7 +37,6 @@ import { PrayerAndDateBanner } from './components/PrayerAndDateBanner';
 import { PWAInstallButton } from './components/PWAInstallButton';
 import { QuranSection } from './components/quran/QuranSection';
 import { useWebPush } from './hooks/useWebPush';
-import { resizeAvatarToDataUrl } from './lib/imageResize';
 import { isSupabaseConfigured, supabase } from './lib/supabase';
 import {
   getLastPostReading,
@@ -102,6 +102,7 @@ export default function App() {
   const [editingName, setEditingName] = useState('');
   const [savingName, setSavingName] = useState(false);
   const [uploadingAvatar, setUploadingAvatar] = useState(false);
+  const [pendingAvatarFile, setPendingAvatarFile] = useState<File | null>(null);
 
   const [gamification, setGamification] = useState<GamificationSummary | null>(
     null
@@ -224,7 +225,13 @@ export default function App() {
   );
 
   const loadContent = useCallback(
-    async (overrideToken?: string | null) => {
+    async (overrideToken?: string | null): Promise<{
+      ok: boolean;
+      posts: Post[];
+      notices: Notice[];
+      source?: string;
+      error?: string;
+    }> => {
       const tokenToUse = overrideToken !== undefined ? overrideToken : adminToken;
 
       let adminHeadersToUse: Record<string, string> | null = null;
@@ -245,7 +252,7 @@ export default function App() {
 
       if (adminHeadersToUse) {
         try {
-          const res = await fetch('/api/admin/posts', {
+          let res = await fetch('/api/admin/posts', {
             credentials: 'same-origin',
             cache: 'no-store',
             headers: adminHeadersToUse,
@@ -270,82 +277,148 @@ export default function App() {
               sessionData.token !== tokenToUse
             ) {
               setAdminToken(sessionData.token);
-              return;
+              res = await fetch('/api/admin/posts', {
+                credentials: 'same-origin',
+                cache: 'no-store',
+                headers: {
+                  Authorization: `Bearer ${sessionData.token}`,
+                  'X-Requested-With': 'XMLHttpRequest',
+                },
+              });
+            } else {
+              setAdminToken(null);
+              setSessionUser(null);
+              setProfile(null);
+              const errMsg = 'انتهت جلسة الإدارة، يرجى إعادة إدخال رمز المرور.';
+              showToast(errMsg);
+              return { ok: false, posts: [], notices: [], error: errMsg };
             }
-            setAdminToken(null);
-            setSessionUser(null);
-            setProfile(null);
-            showToast('انتهت جلسة الإدارة، يرجى إعادة إدخال رمز المرور.');
-            return;
           }
           if (res.ok) {
             const payload = (await res.json()) as {
               posts?: Post[];
               notices?: Notice[];
+              source?: string;
             };
             const list = payload.posts ?? [];
+            const noticeList = payload.notices ?? [];
             setPosts(list);
             setHasDatabasePosts(list.length > 0);
-            applyFetchedNotices(payload.notices ?? []);
-            return;
+            applyFetchedNotices(noticeList);
+            return {
+              ok: true,
+              posts: list,
+              notices: noticeList,
+              source: payload.source,
+            };
           }
+          const errPayload = (await res.json().catch(() => ({}))) as {
+            error?: string;
+          };
+          const errMsg =
+            errPayload.error ||
+            `تعذر قراءة المحتوى من لوحة الإدارة (رمز ${res.status}).`;
+          showToast(errMsg);
+          return { ok: false, posts: [], notices: [], error: errMsg };
         } catch {
-          // Fall through to /api/content
+          // Fall through to /api/content on network interruption
         }
       }
 
-      // Unified public server feed (uses service-role Supabase or server-store so all members see admin updates immediately)
+      // Unified public/member server feed (passes Supabase JWT if available so notifications RLS succeeds)
+      let publicHeaders: Record<string, string> = {
+        'X-Requested-With': 'XMLHttpRequest',
+      };
+      if (supabase) {
+        const { data } = await supabase.auth
+          .getSession()
+          .catch(() => ({ data: { session: null } }));
+        if (data.session?.access_token) {
+          publicHeaders = {
+            ...publicHeaders,
+            Authorization: `Bearer ${data.session.access_token}`,
+          };
+        }
+      }
+
       try {
         const res = await fetch('/api/content', {
           credentials: 'same-origin',
           cache: 'no-store',
-          headers: { 'X-Requested-With': 'XMLHttpRequest' },
+          headers: publicHeaders,
         });
         if (res.ok) {
           const payload = (await res.json()) as {
             posts?: Post[];
             notices?: Notice[];
             hasDatabasePosts?: boolean;
+            source?: string;
           };
           const list = payload.posts ?? [];
+          const noticeList = payload.notices ?? [];
           setPosts(list);
           setHasDatabasePosts(
             typeof payload.hasDatabasePosts === 'boolean'
               ? payload.hasDatabasePosts
               : list.some((p) => !p.isSample)
           );
-          applyFetchedNotices(payload.notices ?? []);
-          return;
+          applyFetchedNotices(noticeList);
+          return {
+            ok: true,
+            posts: list,
+            notices: noticeList,
+            source: payload.source,
+          };
         }
       } catch {
-        // Fall through on transient error
+        // Fall through to direct Supabase client on transient error
       }
 
       if (isSupabaseConfigured && supabase) {
-        const [{ data: postsData }, { data: noticesData }] = await Promise.all([
-          supabase
-            .from('posts')
-            .select('*')
-            .order('created_at', { ascending: false }),
-          supabase
-            .from('notifications')
-            .select('*')
-            .order('created_at', { ascending: false })
-            .limit(50),
-        ]);
+        const [{ data: postsData, error: pErr }, { data: noticesData, error: nErr }] =
+          await Promise.all([
+            supabase
+              .from('posts')
+              .select('*')
+              .eq('is_published', true)
+              .order('created_at', { ascending: false }),
+            supabase
+              .from('notifications')
+              .select('*')
+              .order('created_at', { ascending: false })
+              .limit(50),
+          ]);
 
-        if (postsData && postsData.length > 0) {
-          setPosts(postsData as Post[]);
-          setHasDatabasePosts(true);
-        } else {
-          setPosts([]);
-          setHasDatabasePosts(false);
+        if (!pErr) {
+          const list = (postsData ?? []) as Post[];
+          setPosts(list);
+          setHasDatabasePosts(list.length > 0);
+          const noticeList =
+            !nErr && noticesData ? (noticesData as Notice[]) : [];
+          if (!nErr && noticesData) {
+            applyFetchedNotices(noticeList);
+          }
+          return {
+            ok: true,
+            posts: list,
+            notices: noticeList,
+            source: 'supabase-client',
+          };
         }
-
-        if (noticesData) {
-          applyFetchedNotices(noticesData as Notice[]);
-        }
+        return {
+          ok: false,
+          posts: [],
+          notices: [],
+          error: pErr.message || 'تعذر قراءة المحتوى من قاعدة البيانات.',
+        };
       }
+
+      return {
+        ok: false,
+        posts: [],
+        notices: [],
+        error: 'تعذر الاتصال بالخادم لتحديث المحتوى.',
+      };
     },
     [adminToken, profile?.role, applyFetchedNotices, showToast]
   );
@@ -984,13 +1057,20 @@ export default function App() {
   }, [webPush, triggerGamificationAction]);
 
   const handleAvatarSelected = useCallback(
-    async (e: React.ChangeEvent<HTMLInputElement>) => {
+    (e: React.ChangeEvent<HTMLInputElement>) => {
       const file = e.target.files?.[0];
       e.target.value = '';
       if (!file || !sessionUser) return;
+      setPendingAvatarFile(file);
+    },
+    [sessionUser]
+  );
+
+  const uploadCroppedAvatar = useCallback(
+    async (avatarDataUrl: string) => {
+      if (!sessionUser) return;
       setUploadingAvatar(true);
       try {
-        const avatarDataUrl = await resizeAvatarToDataUrl(file);
         const headers = await getUserAuthHeaders();
         const res = await fetch('/api/user/avatar', {
           method: 'POST',
@@ -1014,10 +1094,10 @@ export default function App() {
           prev ? { ...prev, avatar_url: data.avatar_url } : prev
         );
         void loadGamification();
-        showToast('تم تحديث صورتك الشخصية بنجاح.');
+        showToast('تم قص وحفظ صورتك الشخصية بنجاح.');
       } catch (err: unknown) {
         showToast(
-          err instanceof Error ? err.message : 'تعذر معالجة الصورة المختارة.'
+          err instanceof Error ? err.message : 'تعذر حفظ الصورة المقصوصة.'
         );
       } finally {
         setUploadingAvatar(false);
@@ -1069,7 +1149,7 @@ export default function App() {
       if (document.visibilityState === 'visible') {
         void loadContent();
       }
-    }, 25000);
+    }, 12000);
 
     let realtimeChannel: ReturnType<NonNullable<typeof supabase>['channel']> | null =
       null;
@@ -1190,18 +1270,35 @@ export default function App() {
       body: JSON.stringify(payload),
     });
     const data = (await res.json().catch(() => ({}))) as {
+      post?: Post;
       error?: string;
       broadcast?: {
+        noticeWarning?: string | null;
         pushSentCount?: number;
         pushSubscribers?: number;
+        pushWarning?: string | null;
       } | null;
     };
-    if (!res.ok) {
-      showToast(data.error || 'تعذر حفظ المنشور.');
+    if (!res.ok || !data.post?.id) {
+      showToast(data.error || 'تعذر حفظ المنشور في قاعدة البيانات.');
       return false;
     }
-    await loadContent();
-    if (payload.is_published && data.broadcast) {
+
+    const refreshed = await loadContent();
+    const persisted = refreshed.posts.some((p) => p.id === data.post!.id);
+    if (!refreshed.ok || !persisted) {
+      showToast(
+        refreshed.error ||
+          'تعذر التحقق من ظهور المنشور بعد الحفظ. راجع اتصال قاعدة البيانات.'
+      );
+      return false;
+    }
+
+    if (payload.is_published && data.broadcast?.noticeWarning) {
+      showToast(
+        `تم حفظ المنشور ونشره، لكن تعذر حفظ الإشعار المصاحب: ${data.broadcast.noticeWarning}`
+      );
+    } else if (payload.is_published && data.broadcast) {
       const sent = data.broadcast.pushSentCount ?? 0;
       const total = data.broadcast.pushSubscribers ?? 0;
       showToast(
@@ -1230,8 +1327,12 @@ export default function App() {
         body: JSON.stringify({ is_published: nextPublished }),
       }
     );
-    if (!res.ok) {
-      showToast('تعذر تحديث حالة النشر.');
+    const data = (await res.json().catch(() => ({}))) as {
+      post?: Post;
+      error?: string;
+    };
+    if (!res.ok || !data.post?.id) {
+      showToast(data.error || 'تعذر تحديث حالة النشر.');
       return;
     }
     await loadContent();
@@ -1243,8 +1344,9 @@ export default function App() {
     const res = await adminFetch(`/api/admin/posts/${encodeURIComponent(id)}`, {
       method: 'DELETE',
     });
+    const data = (await res.json().catch(() => ({}))) as { error?: string };
     if (!res.ok) {
-      showToast('تعذر حذف المنشور.');
+      showToast(data.error || 'تعذر حذف المنشور.');
       return;
     }
     await loadContent();
@@ -1256,8 +1358,9 @@ export default function App() {
     const res = await adminFetch('/api/admin/posts/seed', {
       method: 'POST',
     });
+    const data = (await res.json().catch(() => ({}))) as { error?: string };
     if (!res.ok) {
-      showToast('تعذر حفظ المحتوى المبدئي.');
+      showToast(data.error || 'تعذر حفظ المحتوى المبدئي.');
       return;
     }
     await loadContent();
@@ -1275,16 +1378,34 @@ export default function App() {
       body: JSON.stringify({ title, body, alsoSendPush }),
     });
     const data = (await res.json().catch(() => ({}))) as {
+      notification?: Notice;
       error?: string;
       pushSentCount?: number;
       pushSubscribers?: number;
+      pushWarning?: string | null;
     };
-    if (!res.ok) {
-      showToast(data.error || 'تعذر إرسال الإشعار.');
+    if (!res.ok || !data.notification?.id) {
+      showToast(data.error || 'تعذر حفظ ونشر الإشعار في قاعدة البيانات.');
       return false;
     }
-    await loadContent();
-    if (alsoSendPush && (data.pushSubscribers ?? 0) > 0) {
+
+    const refreshed = await loadContent();
+    const persisted = refreshed.notices.some(
+      (n) => n.id === data.notification!.id
+    );
+    if (!refreshed.ok || !persisted) {
+      showToast(
+        refreshed.error ||
+          'تعذر التحقق من ظهور الإشعار لجميع المستخدمين بعد الحفظ.'
+      );
+      return false;
+    }
+
+    if (alsoSendPush && data.pushWarning) {
+      showToast(
+        `تم نشر الإشعار داخل التطبيق، لكن تعذر إرسال تنبيه الأجهزة: ${data.pushWarning}`
+      );
+    } else if (alsoSendPush && (data.pushSubscribers ?? 0) > 0) {
       showToast(
         `تم نشر الإشعار للجميع وإرساله إلى ${data.pushSentCount ?? 0} من ${
           data.pushSubscribers ?? 0
@@ -1302,8 +1423,9 @@ export default function App() {
       `/api/admin/notifications/${encodeURIComponent(id)}`,
       { method: 'DELETE' }
     );
+    const data = (await res.json().catch(() => ({}))) as { error?: string };
     if (!res.ok) {
-      showToast('تعذر حذف الإشعار.');
+      showToast(data.error || 'تعذر حذف الإشعار.');
       return;
     }
     await loadContent();
@@ -2380,6 +2502,15 @@ export default function App() {
           onToggleFavorite={toggleFavorite}
           onCopy={copyPost}
           onReadingProgress={setLastPostRead}
+        />
+
+        <AvatarCropModal
+          file={pendingAvatarFile}
+          onCancel={() => setPendingAvatarFile(null)}
+          onConfirm={(croppedDataUrl) => {
+            setPendingAvatarFile(null);
+            void uploadCroppedAvatar(croppedDataUrl);
+          }}
         />
       </main>
     </div>

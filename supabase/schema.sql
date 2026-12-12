@@ -37,8 +37,11 @@ create table if not exists public.notifications (
   id uuid primary key default gen_random_uuid(),
   title text not null,
   body text not null,
+  is_published boolean not null default true,
   created_at timestamptz not null default now()
 );
+
+alter table public.notifications add column if not exists is_published boolean not null default true;
 
 -- 4) دالة إنشاء الملف الشخصي تلقائياً عند تسجيل أي مستخدم جديد (دور عضو دائماً)
 create or replace function public.handle_new_user()
@@ -48,12 +51,13 @@ security definer
 set search_path = public
 as $$
 begin
-  insert into public.profiles (id, email, phone, full_name, role)
+  insert into public.profiles (id, email, phone, full_name, avatar_url, role)
   values (
     new.id,
     new.email,
     coalesce(new.raw_user_meta_data->>'phone', new.phone, ''),
     coalesce(new.raw_user_meta_data->>'full_name', ''),
+    nullif(new.raw_user_meta_data->>'avatar_url', ''),
     'member'
   )
   on conflict (id) do nothing;
@@ -165,17 +169,51 @@ using (public.is_admin());
 drop policy if exists "notifications visible to signed in" on public.notifications;
 create policy "notifications visible to signed in" on public.notifications
 for select to authenticated
-using (true);
+using (is_published = true or public.is_admin());
 
 drop policy if exists "admins publish notifications" on public.notifications;
 create policy "admins publish notifications" on public.notifications
 for insert to authenticated
 with check (public.is_admin());
 
+drop policy if exists "admins update notifications" on public.notifications;
+create policy "admins update notifications" on public.notifications
+for update to authenticated
+using (public.is_admin())
+with check (public.is_admin());
+
 drop policy if exists "admins delete notifications" on public.notifications;
 create policy "admins delete notifications" on public.notifications
 for delete to authenticated
 using (public.is_admin());
+
+-- تفعيل التحديث الفوري (Supabase Realtime) لجدولي posts و notifications
+alter table public.posts replica identity full;
+alter table public.notifications replica identity full;
+
+do $$
+begin
+  if not exists (
+    select 1
+    from pg_publication_tables
+    where pubname = 'supabase_realtime'
+      and schemaname = 'public'
+      and tablename = 'posts'
+  ) then
+    alter publication supabase_realtime add table public.posts;
+  end if;
+
+  if not exists (
+    select 1
+    from pg_publication_tables
+    where pubname = 'supabase_realtime'
+      and schemaname = 'public'
+      and tablename = 'notifications'
+  ) then
+    alter publication supabase_realtime add table public.notifications;
+  end if;
+end
+$$;
 
 -- ملاحظة مهمة:
 -- لا تسمح أبداً بتغيير الدور من الواجهة. ترقية حساب المالك تتم يدوياً من SQL Editor فقط.

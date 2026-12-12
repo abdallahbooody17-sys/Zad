@@ -95,7 +95,7 @@ registerRoute(
       url.pathname === '/api/app-settings/public'),
   new NetworkFirst({
     cacheName: 'zad-api-offline-v1',
-    networkTimeoutSeconds: 4,
+    networkTimeoutSeconds: 8,
   })
 );
 

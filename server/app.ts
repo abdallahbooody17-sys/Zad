@@ -860,6 +860,22 @@ function normalizeSupabaseUrl(raw?: string): string | null {
   }
 }
 
+function isSupabaseUrlConfigured(): boolean {
+  return Boolean(
+    normalizeSupabaseUrl(
+      process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL
+    )
+  );
+}
+
+function isEphemeralServerlessEnv(): boolean {
+  return Boolean(
+    process.env.VERCEL === '1' ||
+      process.env.VERCEL_ENV ||
+      process.env.AWS_LAMBDA_FUNCTION_NAME
+  );
+}
+
 function getSupabaseAdminClient(): SupabaseClient | null {
   const url = normalizeSupabaseUrl(
     process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL
@@ -900,6 +916,55 @@ function getSupabaseAuthClient(): SupabaseClient | null {
   });
 }
 
+function getSupabaseClientFromRequestBearer(req: Request): SupabaseClient | null {
+  const url = normalizeSupabaseUrl(
+    process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL
+  );
+  const anonKey = (
+    process.env.SUPABASE_ANON_KEY ||
+    process.env.VITE_SUPABASE_ANON_KEY ||
+    ''
+  ).trim();
+  if (!url || !anonKey || anonKey.includes('YOUR_SUPABASE') || anonKey.includes('MY_')) {
+    return null;
+  }
+  const header = req.headers.authorization || '';
+  if (!header.startsWith('Bearer ')) return null;
+  const token = header.slice('Bearer '.length).trim();
+  if (!token || verifySessionToken(token)) return null;
+  return createClient(url, anonKey, {
+    global: { headers: { Authorization: `Bearer ${token}` } },
+    auth: { persistSession: false, autoRefreshToken: false },
+  });
+}
+
+function getSupabaseAdminWriteClient(req: Request): SupabaseClient | null {
+  return getSupabaseAdminClient() || getSupabaseClientFromRequestBearer(req);
+}
+
+function formatSupabaseDbError(
+  err: { message?: string; code?: string } | null | undefined,
+  fallback: string
+): { status: number; message: string } {
+  const raw = err?.message || '';
+  const code = err?.code || '';
+  if (
+    code === '42501' ||
+    raw.toLowerCase().includes('row-level security') ||
+    raw.toLowerCase().includes('permission denied')
+  ) {
+    return {
+      status: 403,
+      message:
+        'رفضت قاعدة البيانات العملية بسبب صلاحيات RLS. تأكد من أن حسابك يمتلك role = admin ومن تشغيل ملف الترقية SQL في Supabase.',
+    };
+  }
+  return {
+    status: 500,
+    message: raw ? `${fallback}: ${raw}` : fallback,
+  };
+}
+
 function validatePostBody(raw: unknown): {
   title: string;
   body: string;
@@ -938,10 +1003,22 @@ function validatePostBody(raw: unknown): {
 export function createApiRouter(): express.Router {
   const router = express.Router();
   router.use(express.json({ limit: '1mb' }));
+  router.use((_req: Request, res: Response, next: NextFunction) => {
+    res.setHeader(
+      'Cache-Control',
+      'no-store, no-cache, must-revalidate, proxy-revalidate'
+    );
+    res.setHeader('Pragma', 'no-cache');
+    next();
+  });
 
   // Public content read (serves Supabase first, falls back cleanly to server-store or starter posts)
-  router.get('/content', async (_req: Request, res: Response) => {
-    const sb = getSupabaseAdminClient();
+  router.get('/content', async (req: Request, res: Response) => {
+    const sb =
+      getSupabaseAdminClient() ||
+      getSupabaseClientFromRequestBearer(req) ||
+      getSupabaseAuthClient();
+
     if (sb) {
       try {
         const [{ data: posts, error: pErr }, { data: notices, error: nErr }] =
@@ -957,9 +1034,9 @@ export function createApiRouter(): express.Router {
               .order('created_at', { ascending: false })
               .limit(50),
           ]);
-        if (!pErr && !nErr) {
+
+        if (!pErr) {
           const dbPosts = posts ?? [];
-          const dbNotices = notices ?? [];
           let resolvedPosts = dbPosts;
           if (dbPosts.length === 0) {
             resolvedPosts = DEFAULT_POSTS.map((p) => ({ ...p, isSample: true }));
@@ -1010,16 +1087,23 @@ export function createApiRouter(): express.Router {
               resolvedPosts = upgradedDbPosts;
             }
           }
+
+          const rawNotices = !nErr && Array.isArray(notices)
+            ? notices.filter(
+                (n) => (n as { is_published?: boolean }).is_published !== false
+              )
+            : [];
+
           res.json({
             source: 'supabase',
             hasDatabasePosts: dbPosts.length > 0,
             posts: resolvedPosts,
-            notices: dbNotices.length > 0 ? dbNotices : DEFAULT_NOTICES,
+            notices: rawNotices.length > 0 ? rawNotices : DEFAULT_NOTICES,
           });
           return;
         }
       } catch {
-        // Fall through to server-store on Supabase error
+        // Fall through to server-store on transient Supabase error
       }
     }
 
@@ -1116,7 +1200,7 @@ export function createApiRouter(): express.Router {
   });
 
   // Restore & smoothly refresh current session across reloads / browser reopen
-  router.get('/auth/session', (req: Request, res: Response) => {
+  router.get('/auth/session', async (req: Request, res: Response) => {
     const authHeader = req.headers.authorization || '';
     const bearerToken = authHeader.startsWith('Bearer ')
       ? authHeader.slice('Bearer '.length).trim()
@@ -1171,18 +1255,44 @@ export function createApiRouter(): express.Router {
       (m) => m.id === verified.sub || m.phone === verified.email
     );
     const phone = member?.phone || verified.email || '';
+    const userId = member?.id || verified.sub || phone;
+    let effectiveRole: 'admin' | 'member' = 'member';
+    let dbFullName = member?.full_name || null;
+    let dbAvatar = member?.avatar_url || null;
+
+    const sbAdmin = getSupabaseAdminClient();
+    if (sbAdmin && userId) {
+      try {
+        const { data: prof } = await sbAdmin
+          .from('profiles')
+          .select('role, full_name, avatar_url')
+          .eq('id', userId)
+          .maybeSingle();
+        if (prof) {
+          if (prof.role === 'admin') effectiveRole = 'admin';
+          if (typeof prof.full_name === 'string' && prof.full_name.trim()) {
+            dbFullName = prof.full_name.trim();
+          }
+          if (typeof prof.avatar_url === 'string' && prof.avatar_url) {
+            dbAvatar = prof.avatar_url;
+          }
+        }
+      } catch {
+        // Ignore non-fatal Supabase profile sync failure
+      }
+    }
 
     res.json({
       authenticated: true,
-      role: 'member',
+      role: effectiveRole,
       token: activeToken,
       user: {
-        id: member?.id || verified.sub || phone,
+        id: userId,
         phone,
         email: phone,
-        full_name: member?.full_name || null,
-        avatar_url: member?.avatar_url || null,
-        role: 'member',
+        full_name: dbFullName,
+        avatar_url: dbAvatar,
+        role: effectiveRole,
       },
     });
   });
@@ -1483,8 +1593,33 @@ export function createApiRouter(): express.Router {
         return;
       }
 
+      let effectiveRole: 'admin' | 'member' = 'member';
+      let effectiveName = member.full_name || null;
+      let effectiveAvatar = member.avatar_url || null;
+      const sbAdminForRole = getSupabaseAdminClient();
+      if (sbAdminForRole) {
+        try {
+          const { data: prof } = await sbAdminForRole
+            .from('profiles')
+            .select('role, full_name, avatar_url')
+            .eq('id', member.id)
+            .maybeSingle();
+          if (prof) {
+            if (prof.role === 'admin') effectiveRole = 'admin';
+            if (typeof prof.full_name === 'string' && prof.full_name.trim()) {
+              effectiveName = prof.full_name.trim();
+            }
+            if (typeof prof.avatar_url === 'string' && prof.avatar_url) {
+              effectiveAvatar = prof.avatar_url;
+            }
+          }
+        } catch {
+          // Non-fatal
+        }
+      }
+
       const token = signSessionToken({
-        role: 'member',
+        role: effectiveRole,
         sub: member.id,
         email: member.phone,
       });
@@ -1522,9 +1657,9 @@ export function createApiRouter(): express.Router {
           id: member.id,
           phone: member.phone,
           email: member.phone,
-          full_name: member.full_name || null,
-          avatar_url: member.avatar_url || null,
-          role: 'member',
+          full_name: effectiveName,
+          avatar_url: effectiveAvatar,
+          role: effectiveRole,
         },
       });
     } catch {
@@ -1884,8 +2019,10 @@ export function createApiRouter(): express.Router {
     reminderTypeLabel: string;
     saveNoticeRow: boolean;
     sendPush: boolean;
+    strictNoticeDb?: boolean;
   }): Promise<{
     notice: StoredNotice | null;
+    noticeWarning: string | null;
     pushSentCount: number;
     pushSubscribers: number;
     pushWarning: string | null;
@@ -1898,35 +2035,80 @@ export function createApiRouter(): express.Router {
       reminderTypeLabel,
       saveNoticeRow,
       sendPush,
+      strictNoticeDb = false,
     } = params;
 
     let savedNotice: StoredNotice | null = null;
+    let noticeWarning: string | null = null;
+
     if (saveNoticeRow) {
       if (sb) {
-        try {
-          const { data, error } = await sb
+        const { data, error } = await sb
+          .from('notifications')
+          .insert({ title, body })
+          .select('*')
+          .single();
+
+        if (error || !data?.id) {
+          const formatted = formatSupabaseDbError(
+            error,
+            'تعذر حفظ الإشعار في قاعدة البيانات'
+          );
+          if (strictNoticeDb) {
+            throw Object.assign(new Error(formatted.message), {
+              httpStatus: formatted.status,
+            });
+          }
+          noticeWarning = formatted.message;
+        } else {
+          // Confirmation read-back to ensure the notice is actually persisted & readable
+          const { data: verifiedNotice, error: verifyErr } = await sb
             .from('notifications')
-            .insert({ title, body })
             .select('*')
+            .eq('id', data.id)
             .single();
-          if (!error && data) savedNotice = data as StoredNotice;
-        } catch {
-          // Fallback to local notice store below
+          if (verifyErr || !verifiedNotice?.id) {
+            const msg = 'تعذر التحقق من حفظ الإشعار واسترجاعه من قاعدة البيانات.';
+            if (strictNoticeDb) {
+              throw Object.assign(new Error(msg), { httpStatus: 500 });
+            }
+            noticeWarning = msg;
+          } else {
+            savedNotice = verifiedNotice as StoredNotice;
+          }
         }
-      }
-      if (!savedNotice) {
-        const created: StoredNotice = {
-          id: crypto.randomUUID(),
-          title,
-          body,
-          created_at: new Date().toISOString(),
-        };
-        const contentStore = getContentStore();
-        saveContentStore({
-          ...contentStore,
-          notices: [created, ...contentStore.notices],
-        });
-        savedNotice = created;
+      } else {
+        if (isSupabaseUrlConfigured() || isEphemeralServerlessEnv()) {
+          const msg =
+            'تعذر حفظ الإشعار لأن الخادم غير متصل بقاعدة بيانات Supabase (أضف SUPABASE_SERVICE_ROLE_KEY في إعدادات البيئة أو سجّل بحساب أدمن).';
+          if (strictNoticeDb) {
+            throw Object.assign(new Error(msg), { httpStatus: 503 });
+          }
+          noticeWarning = msg;
+        } else {
+          const created: StoredNotice = {
+            id: crypto.randomUUID(),
+            title,
+            body,
+            created_at: new Date().toISOString(),
+          };
+          const contentStore = getContentStore();
+          saveContentStore({
+            ...contentStore,
+            notices: [created, ...contentStore.notices],
+          });
+          const verifiedLocal =
+            getContentStore().notices.find((n) => n.id === created.id) ?? null;
+          if (!verifiedLocal) {
+            const msg = 'تعذر تأكيد حفظ الإشعار على الخادم.';
+            if (strictNoticeDb) {
+              throw Object.assign(new Error(msg), { httpStatus: 500 });
+            }
+            noticeWarning = msg;
+          } else {
+            savedNotice = verifiedLocal;
+          }
+        }
       }
     }
 
@@ -1957,6 +2139,7 @@ export function createApiRouter(): express.Router {
 
     return {
       notice: savedNotice,
+      noticeWarning,
       pushSentCount,
       pushSubscribers,
       pushWarning,
@@ -1964,8 +2147,8 @@ export function createApiRouter(): express.Router {
   }
 
   // Admin: list all posts (including drafts) & notifications
-  router.get('/admin/posts', requireAdmin, async (_req: Request, res: Response) => {
-    const sb = getSupabaseAdminClient();
+  router.get('/admin/posts', requireAdmin, async (req: Request, res: Response) => {
+    const sb = getSupabaseAdminWriteClient(req);
     if (sb) {
       try {
         const [{ data: posts, error: pErr }, { data: notices, error: nErr }] =
@@ -1977,17 +2160,37 @@ export function createApiRouter(): express.Router {
               .order('created_at', { ascending: false })
               .limit(50),
           ]);
-        if (!pErr && !nErr) {
+        if (!pErr) {
           res.json({
             source: 'supabase',
             posts: posts ?? [],
-            notices: notices ?? [],
+            notices: !nErr && Array.isArray(notices) ? notices : [],
           });
           return;
         }
-      } catch {
-        // Fallback to server-store
+        const formatted = formatSupabaseDbError(
+          pErr,
+          'تعذر قراءة المنشورات من قاعدة البيانات'
+        );
+        res.status(formatted.status).json({ error: formatted.message });
+        return;
+      } catch (err: unknown) {
+        res.status(500).json({
+          error:
+            err instanceof Error
+              ? err.message
+              : 'تعذر الاتصال بقاعدة البيانات لجلب المحتوى.',
+        });
+        return;
       }
+    }
+
+    if (isSupabaseUrlConfigured() || isEphemeralServerlessEnv()) {
+      res.status(503).json({
+        error:
+          'إعدادات قاعدة البيانات على الخادم غير مكتملة: أضف SUPABASE_SERVICE_ROLE_KEY في متغيرات البيئة حتى تتطابق قراءة وكتابة الإدارة مع قاعدة البيانات.',
+      });
+      return;
     }
 
     const store = getContentStore();
@@ -1998,7 +2201,7 @@ export function createApiRouter(): express.Router {
     });
   });
 
-  // Admin: create post (optionally broadcasts in-app notice + Web Push automatically to everyone)
+  // Admin: create post (strict INSERT + confirmation read-back, then optional broadcast)
   router.post('/admin/posts', requireAdmin, async (req: Request, res: Response) => {
     const parsed = validatePostBody(req.body);
     if (!parsed) {
@@ -2010,7 +2213,7 @@ export function createApiRouter(): express.Router {
     const notifyUsers =
       parsed.is_published && obj.notifyUsers !== false;
 
-    const sb = getSupabaseAdminClient();
+    const sb = getSupabaseAdminWriteClient(req);
     let createdPost: StoredPost | null = null;
 
     if (sb) {
@@ -2019,12 +2222,37 @@ export function createApiRouter(): express.Router {
         .insert(parsed)
         .select('*')
         .single();
-      if (error) {
-        res.status(500).json({ error: error.message });
+      if (error || !data?.id) {
+        const formatted = formatSupabaseDbError(
+          error,
+          'تعذر حفظ المنشور في قاعدة البيانات'
+        );
+        res.status(formatted.status).json({ error: formatted.message });
         return;
       }
-      createdPost = data as StoredPost;
+
+      // Confirmation read-back so we never report success unless persisted & readable
+      const { data: verifiedPost, error: verifyErr } = await sb
+        .from('posts')
+        .select('*')
+        .eq('id', data.id)
+        .single();
+      if (verifyErr || !verifiedPost?.id) {
+        res.status(500).json({
+          error: 'تم إرسال الطلب لكن تعذر تأكيد حفظ المنشور في قاعدة البيانات.',
+        });
+        return;
+      }
+      createdPost = verifiedPost as StoredPost;
     } else {
+      if (isSupabaseUrlConfigured() || isEphemeralServerlessEnv()) {
+        res.status(503).json({
+          error:
+            'تعذر حفظ المنشور لأن الخادم غير متصل بـ Supabase (أضف SUPABASE_SERVICE_ROLE_KEY في إعدادات البيئة أو سجّل الدخول بحساب أدمن).',
+        });
+        return;
+      }
+
       const now = new Date().toISOString();
       const created: StoredPost = {
         id: crypto.randomUUID(),
@@ -2037,11 +2265,18 @@ export function createApiRouter(): express.Router {
         ...store,
         posts: [created, ...store.posts],
       });
-      createdPost = created;
+      const verifiedLocal =
+        getContentStore().posts.find((p) => p.id === created.id) ?? null;
+      if (!verifiedLocal) {
+        res.status(500).json({ error: 'تعذر التحقق من حفظ المنشور على الخادم.' });
+        return;
+      }
+      createdPost = verifiedLocal;
     }
 
     let broadcast: {
       notice: StoredNotice | null;
+      noticeWarning: string | null;
       pushSentCount: number;
       pushSubscribers: number;
       pushWarning: string | null;
@@ -2060,20 +2295,36 @@ export function createApiRouter(): express.Router {
         reminderTypeLabel: 'تحديث محتوى',
         saveNoticeRow: true,
         sendPush: true,
+        strictNoticeDb: false,
       });
     }
 
-    res.status(201).json({ post: createdPost, broadcast });
+    res.status(201).json({
+      post: createdPost,
+      verified: true,
+      source: sb ? 'supabase' : 'server-store',
+      broadcast,
+    });
   });
 
   // Admin: seed starter posts into Supabase (inserts only missing curated items)
   router.post(
     '/admin/posts/seed',
     requireAdmin,
-    async (_req: Request, res: Response) => {
-      const sb = getSupabaseAdminClient();
+    async (req: Request, res: Response) => {
+      const sb = getSupabaseAdminWriteClient(req);
       if (sb) {
-        const { data: existingRows } = await sb.from('posts').select('title');
+        const { data: existingRows, error: readErr } = await sb
+          .from('posts')
+          .select('title');
+        if (readErr) {
+          const formatted = formatSupabaseDbError(
+            readErr,
+            'تعذر قراءة المنشورات الحالية من قاعدة البيانات'
+          );
+          res.status(formatted.status).json({ error: formatted.message });
+          return;
+        }
         const existingTitles = new Set(
           (existingRows || []).map((r) => String((r as { title?: string }).title || ''))
         );
@@ -2089,11 +2340,23 @@ export function createApiRouter(): express.Router {
         if (rows.length > 0) {
           const { error } = await sb.from('posts').insert(rows);
           if (error) {
-            res.status(500).json({ error: error.message });
+            const formatted = formatSupabaseDbError(
+              error,
+              'تعذر حفظ المحتوى المبدئي في قاعدة البيانات'
+            );
+            res.status(formatted.status).json({ error: formatted.message });
             return;
           }
         }
         res.status(201).json({ ok: true, inserted: rows.length });
+        return;
+      }
+
+      if (isSupabaseUrlConfigured() || isEphemeralServerlessEnv()) {
+        res.status(503).json({
+          error:
+            'يرجى إضافة SUPABASE_SERVICE_ROLE_KEY في متغيرات البيئة لحفظ المحتوى المبدئي في Supabase.',
+        });
         return;
       }
 
@@ -2107,7 +2370,7 @@ export function createApiRouter(): express.Router {
     }
   );
 
-  // Admin: update post
+  // Admin: update post (strict UPDATE + confirmation read-back)
   router.put('/admin/posts/:id', requireAdmin, async (req: Request, res: Response) => {
     const id = String(req.params.id || '').trim();
     if (!id || id.length > 100) {
@@ -2115,7 +2378,7 @@ export function createApiRouter(): express.Router {
       return;
     }
 
-    const sb = getSupabaseAdminClient();
+    const sb = getSupabaseAdminWriteClient(req);
     const obj = (req.body || {}) as Record<string, unknown>;
 
     // Allow partial toggle of is_published OR full post update
@@ -2130,11 +2393,22 @@ export function createApiRouter(): express.Router {
           .eq('id', id)
           .select('*')
           .single();
-        if (error) {
-          res.status(500).json({ error: error.message });
+        if (error || !data?.id) {
+          const formatted = formatSupabaseDbError(
+            error,
+            'تعذر تحديث حالة نشر المنشور'
+          );
+          res.status(formatted.status).json({ error: formatted.message });
           return;
         }
-        res.json({ post: data });
+        res.json({ post: data, verified: true });
+        return;
+      }
+
+      if (isSupabaseUrlConfigured() || isEphemeralServerlessEnv()) {
+        res.status(503).json({
+          error: 'تعذر تحديث المنشور لأن اتصال الخادم بقاعدة البيانات غير مكتمل.',
+        });
         return;
       }
 
@@ -2150,7 +2424,7 @@ export function createApiRouter(): express.Router {
         updated_at: new Date().toISOString(),
       };
       saveContentStore(store);
-      res.json({ post: store.posts[idx] });
+      res.json({ post: store.posts[idx], verified: true });
       return;
     }
 
@@ -2168,12 +2442,32 @@ export function createApiRouter(): express.Router {
         .eq('id', id)
         .select('*')
         .single();
-      if (error) {
-        res.status(500).json({ error: error.message });
+      if (error || !data?.id) {
+        const formatted = formatSupabaseDbError(
+          error,
+          'تعذر تحديث المنشور في قاعدة البيانات'
+        );
+        res.status(formatted.status).json({ error: formatted.message });
         return;
       }
-      updatedPost = data as StoredPost;
+      const { data: verifiedRow, error: verifyErr } = await sb
+        .from('posts')
+        .select('*')
+        .eq('id', data.id)
+        .single();
+      if (verifyErr || !verifiedRow?.id) {
+        res.status(500).json({ error: 'تعذر تأكيد تحديث المنشور من قاعدة البيانات.' });
+        return;
+      }
+      updatedPost = verifiedRow as StoredPost;
     } else {
+      if (isSupabaseUrlConfigured() || isEphemeralServerlessEnv()) {
+        res.status(503).json({
+          error: 'تعذر تحديث المنشور لأن اتصال الخادم بقاعدة البيانات غير مكتمل.',
+        });
+        return;
+      }
+
       const store = getContentStore();
       const idx = store.posts.findIndex((p) => p.id === id);
       if (idx === -1) {
@@ -2203,10 +2497,11 @@ export function createApiRouter(): express.Router {
         reminderTypeLabel: 'تحديث محتوى',
         saveNoticeRow: true,
         sendPush: true,
+        strictNoticeDb: false,
       });
     }
 
-    res.json({ post: updatedPost, broadcast });
+    res.json({ post: updatedPost, verified: true, broadcast });
   });
 
   // Admin: delete post
@@ -2220,14 +2515,25 @@ export function createApiRouter(): express.Router {
         return;
       }
 
-      const sb = getSupabaseAdminClient();
+      const sb = getSupabaseAdminWriteClient(req);
       if (sb) {
         const { error } = await sb.from('posts').delete().eq('id', id);
         if (error) {
-          res.status(500).json({ error: error.message });
+          const formatted = formatSupabaseDbError(
+            error,
+            'تعذر حذف المنشور من قاعدة البيانات'
+          );
+          res.status(formatted.status).json({ error: formatted.message });
           return;
         }
         res.json({ ok: true });
+        return;
+      }
+
+      if (isSupabaseUrlConfigured() || isEphemeralServerlessEnv()) {
+        res.status(503).json({
+          error: 'تعذر حذف المنشور لأن اتصال الخادم بقاعدة البيانات غير مكتمل.',
+        });
         return;
       }
 
@@ -2240,7 +2546,7 @@ export function createApiRouter(): express.Router {
     }
   );
 
-  // Admin: publish notification (saves in-app notice AND optionally dispatches Web Push)
+  // Admin: publish notification (strict INSERT + verification, then optional Web Push)
   router.post(
     '/admin/notifications',
     requireAdmin,
@@ -2255,23 +2561,41 @@ export function createApiRouter(): express.Router {
         return;
       }
 
-      const sb = getSupabaseAdminClient();
-      const broadcast = await broadcastAdminNoticeAndPush({
-        sb,
-        title,
-        body,
-        url: '/?tab=notifications',
-        reminderTypeLabel: 'إشعار عام',
-        saveNoticeRow: true,
-        sendPush: alsoSendPush,
-      });
+      const sb = getSupabaseAdminWriteClient(req);
+      try {
+        const broadcast = await broadcastAdminNoticeAndPush({
+          sb,
+          title,
+          body,
+          url: '/?tab=notifications',
+          reminderTypeLabel: 'إشعار عام',
+          saveNoticeRow: true,
+          sendPush: alsoSendPush,
+          strictNoticeDb: true,
+        });
 
-      res.status(201).json({
-        notification: broadcast.notice,
-        pushSentCount: broadcast.pushSentCount,
-        pushSubscribers: broadcast.pushSubscribers,
-        pushWarning: broadcast.pushWarning,
-      });
+        res.status(201).json({
+          notification: broadcast.notice,
+          verified: true,
+          pushSentCount: broadcast.pushSentCount,
+          pushSubscribers: broadcast.pushSubscribers,
+          pushWarning: broadcast.pushWarning,
+        });
+      } catch (err: unknown) {
+        const httpStatus =
+          typeof err === 'object' &&
+          err !== null &&
+          'httpStatus' in err &&
+          typeof (err as { httpStatus?: unknown }).httpStatus === 'number'
+            ? (err as { httpStatus: number }).httpStatus
+            : 500;
+        res.status(httpStatus).json({
+          error:
+            err instanceof Error
+              ? err.message
+              : 'تعذر نشر الإشعار في قاعدة البيانات.',
+        });
+      }
     }
   );
 
@@ -2286,14 +2610,25 @@ export function createApiRouter(): express.Router {
         return;
       }
 
-      const sb = getSupabaseAdminClient();
+      const sb = getSupabaseAdminWriteClient(req);
       if (sb) {
         const { error } = await sb.from('notifications').delete().eq('id', id);
         if (error) {
-          res.status(500).json({ error: error.message });
+          const formatted = formatSupabaseDbError(
+            error,
+            'تعذر حذف الإشعار من قاعدة البيانات'
+          );
+          res.status(formatted.status).json({ error: formatted.message });
           return;
         }
         res.json({ ok: true });
+        return;
+      }
+
+      if (isSupabaseUrlConfigured() || isEphemeralServerlessEnv()) {
+        res.status(503).json({
+          error: 'تعذر حذف الإشعار لأن اتصال الخادم بقاعدة البيانات غير مكتمل.',
+        });
         return;
       }
 
@@ -2673,7 +3008,7 @@ export function createApiRouter(): express.Router {
       return;
     }
 
-    const sb = getSupabaseAdminClient();
+    const sb = getSupabaseAdminWriteClient(req);
     try {
       const result = await dispatchWebPushNotifications({
         sb,
@@ -2684,24 +3019,31 @@ export function createApiRouter(): express.Router {
         url,
         reminderKey: 'instant',
         reminderTypeLabel: 'إشعار فوري',
-        alsoSaveInAppNotice,
-        onSaveLocalNotice: (nTitle, nBody) => {
-          const contentStore = getContentStore();
-          saveContentStore({
-            ...contentStore,
-            notices: [
-              {
-                id: crypto.randomUUID(),
-                title: nTitle,
-                body: nBody,
-                created_at: new Date().toISOString(),
-              },
-              ...contentStore.notices,
-            ],
-          });
-        },
+        alsoSaveInAppNotice: false,
       });
-      res.status(201).json(result);
+
+      let notice: StoredNotice | null = null;
+      let noticeWarning: string | null = null;
+      if (alsoSaveInAppNotice) {
+        const noticeRes = await broadcastAdminNoticeAndPush({
+          sb,
+          title,
+          body,
+          url,
+          reminderTypeLabel: 'إشعار فوري',
+          saveNoticeRow: true,
+          sendPush: false,
+          strictNoticeDb: false,
+        });
+        notice = noticeRes.notice;
+        noticeWarning = noticeRes.noticeWarning;
+      }
+
+      res.status(201).json({
+        ...result,
+        notice,
+        noticeWarning,
+      });
     } catch (err: unknown) {
       const message =
         err instanceof Error ? err.message : 'تعذر إرسال الإشعارات الفورية.';

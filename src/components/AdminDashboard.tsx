@@ -40,7 +40,7 @@ interface AdminDashboardProps {
   isDemoMode: boolean;
   getAdminHeaders: () => Promise<Record<string, string>>;
   onNotifyToast: (msg: string) => void;
-  onRefreshContent: () => Promise<void>;
+  onRefreshContent: () => Promise<unknown>;
   onSavePost: (
     payload: {
       title: string;
@@ -171,7 +171,14 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     setPushError(null);
     try {
       const headers = await getAdminHeaders();
-      const res = await fetch('/api/admin/push/overview', { headers });
+      const res = await fetch('/api/admin/push/overview', {
+        credentials: 'same-origin',
+        cache: 'no-store',
+        headers: {
+          'X-Requested-With': 'XMLHttpRequest',
+          ...headers,
+        },
+      });
       const data = (await res.json().catch(() => ({}))) as
         | (PushOverviewResponse & { error?: string })
         | { error?: string };
@@ -361,6 +368,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         sentCount?: number;
         failedCount?: number;
         totalSubscribers?: number;
+        noticeWarning?: string | null;
         error?: string;
       };
       if (!res.ok) {
@@ -368,11 +376,19 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         return;
       }
 
-      onNotifyToast(
-        `تم الإرسال: نجح ${data.sentCount ?? 0} من أصل ${
-          data.totalSubscribers ?? 0
-        } جهاز مشترك.`
-      );
+      if (data.noticeWarning) {
+        onNotifyToast(
+          `تم إرسال التنبيه (${data.sentCount ?? 0} من ${
+            data.totalSubscribers ?? 0
+          })، لكن تعذر حفظه في التطبيق: ${data.noticeWarning}`
+        );
+      } else {
+        onNotifyToast(
+          `تم الإرسال: نجح ${data.sentCount ?? 0} من أصل ${
+            data.totalSubscribers ?? 0
+          } جهاز مشترك.`
+        );
+      }
       setPushTitle('');
       setPushBody('');
       await Promise.all([loadPushOverview(), onRefreshContent()]);
