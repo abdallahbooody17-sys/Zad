@@ -1,5 +1,6 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
+  Camera,
   ChevronLeft,
   ChevronRight,
   Eye,
@@ -10,7 +11,10 @@ import {
   Moon,
   Phone,
   ShieldCheck,
+  User,
+  X,
 } from 'lucide-react';
+import { resizeAvatarToDataUrl } from '../lib/imageResize';
 import type { Profile, UserRole } from '../types';
 
 interface AuthScreenProps {
@@ -42,6 +46,9 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
   const [fullName, setFullName] = useState('');
   const [phone, setPhone] = useState('');
   const [password, setPassword] = useState('');
+  const [avatarDataUrl, setAvatarDataUrl] = useState<string | null>(null);
+  const [avatarBusy, setAvatarBusy] = useState(false);
+  const avatarInputRef = useRef<HTMLInputElement | null>(null);
   const [referralCode, setReferralCode] = useState('');
   const [showReferralInput, setShowReferralInput] = useState(false);
   const [adminPasscode, setAdminPasscode] = useState('');
@@ -113,6 +120,25 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
     }
   }
 
+  async function handleAvatarChange(e: React.ChangeEvent<HTMLInputElement>) {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    setAvatarBusy(true);
+    setStatusMessage(null);
+    try {
+      const resized = await resizeAvatarToDataUrl(file);
+      setAvatarDataUrl(resized);
+    } catch (err: unknown) {
+      setStatusMessage({
+        text: err instanceof Error ? err.message : 'تعذر معالجة الصورة المختارة.',
+        tone: 'error',
+      });
+    } finally {
+      setAvatarBusy(false);
+    }
+  }
+
   async function handleMemberSubmit(e: React.FormEvent) {
     e.preventDefault();
     const cleanPhone = phone.trim();
@@ -162,6 +188,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
               fullName: fullName.trim(),
               phone: cleanPhone,
               password,
+              avatarDataUrl: avatarDataUrl || undefined,
               referralCode: referralCode.trim() || undefined,
             }
           : {
@@ -446,17 +473,87 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
 
               <form onSubmit={handleMemberSubmit} className="space-y-4">
                 {authMode === 'signup' && (
-                  <label className="block text-[11px] text-[#c9d1cb]">
-                    <span className="block mb-1.5">الاسم</span>
-                    <input
-                      type="text"
-                      required
-                      value={fullName}
-                      onChange={(e) => setFullName(e.target.value)}
-                      placeholder="اكتب اسمك الكريم"
-                      className="w-full min-h-[46px] bg-[#080d0b] border border-[#26342c] rounded-[12px] px-3.5 text-[13px] text-[#f1f2ec] placeholder:text-[#5c6b62] focus:outline-none focus:border-[#55c69a]"
-                    />
-                  </label>
+                  <>
+                    <div className="flex flex-col items-center gap-2 pt-0.5 pb-1">
+                      <input
+                        ref={avatarInputRef}
+                        type="file"
+                        accept="image/jpeg,image/png,image/webp"
+                        onChange={(e) => void handleAvatarChange(e)}
+                        className="hidden"
+                      />
+                      <div className="relative">
+                        <button
+                          type="button"
+                          disabled={avatarBusy || busy}
+                          onClick={() => avatarInputRef.current?.click()}
+                          aria-label={
+                            avatarDataUrl
+                              ? 'تغيير الصورة الشخصية'
+                              : 'إضافة صورة شخصية'
+                          }
+                          className={`w-20 h-20 rounded-full grid place-items-center overflow-hidden transition-colors active:scale-[0.98] disabled:opacity-60 ${
+                            avatarDataUrl
+                              ? 'border-2 border-[#55c69a]/80 shadow-[0_10px_26px_rgba(0,0,0,0.45)]'
+                              : 'bg-[#080d0b] border-2 border-dashed border-[#2d4a3b] hover:border-[#55c69a] text-[#7c9487]'
+                          }`}
+                        >
+                          {avatarBusy ? (
+                            <LoaderCircle
+                              size={24}
+                              className="animate-spin text-[#55c69a]"
+                            />
+                          ) : avatarDataUrl ? (
+                            <img
+                              src={avatarDataUrl}
+                              alt="الصورة الشخصية"
+                              className="w-full h-full rounded-full object-cover"
+                            />
+                          ) : (
+                            <User size={28} />
+                          )}
+                        </button>
+
+                        <button
+                          type="button"
+                          disabled={avatarBusy || busy}
+                          onClick={() => avatarInputRef.current?.click()}
+                          aria-label="اختيار صورة"
+                          className="absolute -bottom-0.5 -left-0.5 w-7 h-7 rounded-full bg-[#247656] border-2 border-[#0e1512] text-white grid place-items-center shadow-md"
+                        >
+                          <Camera size={13} />
+                        </button>
+
+                        {avatarDataUrl && !avatarBusy && (
+                          <button
+                            type="button"
+                            onClick={() => setAvatarDataUrl(null)}
+                            aria-label="إزالة الصورة الشخصية"
+                            className="absolute -top-0.5 -right-0.5 w-6 h-6 rounded-full bg-[#2a1618] border border-[#5f2b2f] text-[#f0a5a5] grid place-items-center shadow-md"
+                          >
+                            <X size={12} />
+                          </button>
+                        )}
+                      </div>
+                      <span className="text-[11px] text-[#8ea095]">
+                        {avatarDataUrl
+                          ? 'تم اختيار الصورة الشخصية'
+                          : 'إضافة صورة شخصية (اختياري)'}
+                      </span>
+                    </div>
+
+                    <label className="block text-[11px] text-[#c9d1cb]">
+                      <span className="block mb-1.5">الاسم</span>
+                      <input
+                        type="text"
+                        required
+                        value={fullName}
+                        onChange={(e) => setFullName(e.target.value)}
+                        placeholder="اكتب اسمك الكريم"
+                        className="w-full min-h-[46px] bg-[#080d0b] border border-[#26342c] rounded-[12px] px-3.5 text-[13px] text-[#f1f2ec] placeholder:text-[#5c6b62] focus:outline-none focus:border-[#55c69a]"
+                      />
+                    </label>
+                  </>
                 )}
 
                 <label className="block text-[11px] text-[#c9d1cb]">

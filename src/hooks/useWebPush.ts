@@ -242,6 +242,7 @@ export function useWebPush(userIdentifier?: string | null) {
 
     let resolvedConfigured = Boolean(vapidConfigured);
     let resolvedPublicKey = vapidPublicKey;
+    let fetchFailed = false;
 
     if (!resolvedConfigured || !resolvedPublicKey) {
       try {
@@ -270,15 +271,18 @@ export function useWebPush(userIdentifier?: string | null) {
             setError(msg);
             return { ok: false, message: msg };
           }
+        } else {
+          fetchFailed = true;
         }
       } catch {
-        // Keep current status
+        fetchFailed = true;
       }
     }
 
     if (!resolvedConfigured || !resolvedPublicKey) {
-      const msg =
-        'مفاتيح VAPID غير مفعلة على الخادم بعد. يرجى إضافتها في إعدادات البيئة.';
+      const msg = fetchFailed
+        ? 'تعذر الاتصال بخادم الإشعارات حالياً. تأكد من اتصالك بالإنترنت وحاول مرة أخرى.'
+        : 'مفاتيح VAPID غير مفعلة على الخادم بعد. يرجى إضافتها في إعدادات البيئة.';
       setError(msg);
       return { ok: false, message: msg };
     }

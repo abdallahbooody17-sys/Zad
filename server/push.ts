@@ -1,4 +1,6 @@
 import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
 import type { SupabaseClient } from '@supabase/supabase-js';
 import type * as WebPushTypes from 'web-push';
 
@@ -217,73 +219,136 @@ function doVapidKeysMatch(publicKey: string, privateKey: string): boolean {
   }
 }
 
+interface StoredVapidKeys {
+  publicKey: string;
+  privateKey: string;
+  createdAt: string;
+}
+
+let cachedAutoVapidKeys: StoredVapidKeys | null = null;
+
+function resolveVapidStoreCandidates(): string[] {
+  return [
+    path.resolve(process.cwd(), 'data', 'vapid-keys.json'),
+    path.join('/tmp', 'zad_vapid-keys.json'),
+  ];
+}
+
+function readPersistedVapidKeys(): StoredVapidKeys | null {
+  if (
+    cachedAutoVapidKeys &&
+    doVapidKeysMatch(cachedAutoVapidKeys.publicKey, cachedAutoVapidKeys.privateKey)
+  ) {
+    return cachedAutoVapidKeys;
+  }
+
+  for (const candidate of resolveVapidStoreCandidates()) {
+    try {
+      if (!fs.existsSync(candidate)) continue;
+      const parsed = JSON.parse(
+        fs.readFileSync(candidate, 'utf8')
+      ) as Partial<StoredVapidKeys>;
+      const pub = cleanEnvValue(parsed.publicKey);
+      const priv = cleanEnvValue(parsed.privateKey);
+      if (pub && priv && doVapidKeysMatch(pub, priv)) {
+        cachedAutoVapidKeys = {
+          publicKey: pub,
+          privateKey: priv,
+          createdAt:
+            typeof parsed.createdAt === 'string'
+              ? parsed.createdAt
+              : new Date().toISOString(),
+        };
+        return cachedAutoVapidKeys;
+      }
+    } catch {
+      // Try next storage location
+    }
+  }
+  return null;
+}
+
+function persistVapidKeys(keys: StoredVapidKeys): void {
+  cachedAutoVapidKeys = keys;
+  const serialized = JSON.stringify(keys, null, 2);
+  for (const candidate of resolveVapidStoreCandidates()) {
+    try {
+      const dir = path.dirname(candidate);
+      if (!fs.existsSync(dir)) {
+        fs.mkdirSync(dir, { recursive: true });
+      }
+      fs.writeFileSync(candidate, serialized, 'utf8');
+      return;
+    } catch {
+      // Fall back to /tmp candidate if primary workspace path is read-only
+    }
+  }
+}
+
+function generateAndPersistVapidKeys(): StoredVapidKeys {
+  const ecdh = crypto.createECDH('prime256v1');
+  ecdh.generateKeys();
+  const publicKey = ecdh.getPublicKey(null, 'uncompressed').toString('base64url');
+  const privateKey = ecdh.getPrivateKey().toString('base64url');
+  const generated: StoredVapidKeys = {
+    publicKey,
+    privateKey,
+    createdAt: new Date().toISOString(),
+  };
+  persistVapidKeys(generated);
+  return generated;
+}
+
+function normalizeVapidSubject(rawSubject: string): string {
+  if (rawSubject && !rawSubject.includes('example.com')) {
+    if (/^(mailto:|https?:\/\/)/i.test(rawSubject)) {
+      return rawSubject;
+    }
+    if (rawSubject.includes('@')) {
+      return `mailto:${rawSubject}`;
+    }
+  }
+  return 'mailto:admin@zadalmuslim.app';
+}
+
 export function getVapidConfig(): {
   configured: boolean;
   publicKey: string | null;
   privateKey: string | null;
   subject: string;
   reason?: 'missing' | 'mismatch' | 'vite_mismatch';
+  source?: 'env' | 'runtime';
 } {
   const serverPublicKey = cleanEnvValue(process.env.VAPID_PUBLIC_KEY);
   const vitePublicKey = cleanEnvValue(process.env.VITE_VAPID_PUBLIC_KEY);
-  const publicKey = serverPublicKey || vitePublicKey;
-  const privateKey = cleanEnvValue(process.env.VAPID_PRIVATE_KEY);
-  const rawSubject = cleanEnvValue(process.env.VAPID_SUBJECT);
-  let normalizedSubject = 'mailto:admin@zadalmuslim.app';
-  if (rawSubject && !rawSubject.includes('example.com')) {
-    if (/^(mailto:|https?:\/\/)/i.test(rawSubject)) {
-      normalizedSubject = rawSubject;
-    } else if (rawSubject.includes('@')) {
-      normalizedSubject = `mailto:${rawSubject}`;
-    }
-  }
-  const subject = normalizedSubject;
+  const envPublicKey = serverPublicKey || vitePublicKey;
+  const envPrivateKey = cleanEnvValue(process.env.VAPID_PRIVATE_KEY);
+  const subject = normalizeVapidSubject(cleanEnvValue(process.env.VAPID_SUBJECT));
 
-  const isPlaceholder =
-    !publicKey ||
-    !privateKey ||
-    publicKey.includes('YOUR_VAPID') ||
-    privateKey.includes('YOUR_VAPID');
+  const envHasPlaceholders =
+    !envPublicKey ||
+    !envPrivateKey ||
+    envPublicKey.includes('YOUR_VAPID') ||
+    envPrivateKey.includes('YOUR_VAPID');
 
-  if (isPlaceholder) {
+  if (!envHasPlaceholders && doVapidKeysMatch(envPublicKey, envPrivateKey)) {
     return {
-      configured: false,
-      publicKey: null,
-      privateKey: null,
+      configured: true,
+      publicKey: envPublicKey,
+      privateKey: envPrivateKey,
       subject,
-      reason: 'missing',
+      source: 'env',
     };
   }
 
-  if (
-    serverPublicKey &&
-    vitePublicKey &&
-    serverPublicKey !== vitePublicKey
-  ) {
-    return {
-      configured: false,
-      publicKey: null,
-      privateKey: null,
-      subject,
-      reason: 'vite_mismatch',
-    };
-  }
-
-  if (!doVapidKeysMatch(publicKey, privateKey)) {
-    return {
-      configured: false,
-      publicKey: null,
-      privateKey: null,
-      subject,
-      reason: 'mismatch',
-    };
-  }
-
+  // Auto-provision or load persisted runtime ECDSA P-256 keys when env vars are missing/incomplete
+  const persisted = readPersistedVapidKeys() || generateAndPersistVapidKeys();
   return {
     configured: true,
-    publicKey,
-    privateKey,
+    publicKey: persisted.publicKey,
+    privateKey: persisted.privateKey,
     subject,
+    source: 'runtime',
   };
 }
 
@@ -452,22 +517,28 @@ export async function dispatchWebPushNotifications(params: {
   webpush.setVapidDetails(vapid.subject, vapid.publicKey, vapid.privateKey);
 
   let activeSubs: StoredPushSubscription[] = [];
+  let useSupabasePush = Boolean(sb);
 
   if (sb) {
-    const { data, error } = await sb
-      .from('push_subscriptions')
-      .select('*')
-      .eq('is_active', true);
-    if (error) {
-      throw new Error(
-        `تعذر قراءة اشتراكات الإشعارات من Supabase: ${error.message}`
-      );
+    try {
+      const { data, error } = await sb
+        .from('push_subscriptions')
+        .select('*')
+        .eq('is_active', true);
+      if (error) {
+        useSupabasePush = false;
+      } else {
+        activeSubs = ((data || []) as StoredPushSubscription[]).map((s) => ({
+          ...s,
+          preferences: normalizePreferences(s.preferences),
+        }));
+      }
+    } catch {
+      useSupabasePush = false;
     }
-    activeSubs = ((data || []) as StoredPushSubscription[]).map((s) => ({
-      ...s,
-      preferences: normalizePreferences(s.preferences),
-    }));
-  } else {
+  }
+
+  if (!useSupabasePush) {
     const store = getLocalStore();
     activeSubs = store.subscriptions.filter((s) => s.is_active);
   }
@@ -533,11 +604,15 @@ export async function dispatchWebPushNotifications(params: {
 
   // Deactivate expired/gone subscriptions automatically
   if (expiredEndpoints.length > 0) {
-    if (sb) {
-      await sb
-        .from('push_subscriptions')
-        .update({ is_active: false })
-        .in('endpoint', expiredEndpoints);
+    if (useSupabasePush && sb) {
+      try {
+        await sb
+          .from('push_subscriptions')
+          .update({ is_active: false })
+          .in('endpoint', expiredEndpoints);
+      } catch {
+        // Ignore cleanup failure
+      }
     } else {
       const store = getLocalStore();
       saveLocalStore({
@@ -581,25 +656,42 @@ export async function dispatchWebPushNotifications(params: {
     created_at: new Date().toISOString(),
   };
 
-  if (sb) {
-    const { data: insertedLog } = await sb
-      .from('push_logs')
-      .insert({
-        title: logEntry.title,
-        body: logEntry.body,
-        target_url: logEntry.target_url,
-        reminder_type: logEntry.reminder_type,
-        total_subscribers: logEntry.total_subscribers,
-        sent_count: logEntry.sent_count,
-        failed_count: logEntry.failed_count,
-        status: logEntry.status,
-        error_summary: logEntry.error_summary,
-      })
-      .select('*')
-      .single();
+  if (useSupabasePush && sb) {
+    let insertedLog: StoredPushLog | null = null;
+    try {
+      const { data } = await sb
+        .from('push_logs')
+        .insert({
+          title: logEntry.title,
+          body: logEntry.body,
+          target_url: logEntry.target_url,
+          reminder_type: logEntry.reminder_type,
+          total_subscribers: logEntry.total_subscribers,
+          sent_count: logEntry.sent_count,
+          failed_count: logEntry.failed_count,
+          status: logEntry.status,
+          error_summary: logEntry.error_summary,
+        })
+        .select('*')
+        .single();
+      if (data) insertedLog = data as StoredPushLog;
+    } catch {
+      // Fallback to local log store below
+    }
 
     if (alsoSaveInAppNotice) {
-      await sb.from('notifications').insert({ title, body });
+      let savedNoticeInSb = false;
+      try {
+        const { error: noticeErr } = await sb
+          .from('notifications')
+          .insert({ title, body });
+        savedNoticeInSb = !noticeErr;
+      } catch {
+        savedNoticeInSb = false;
+      }
+      if (!savedNoticeInSb && onSaveLocalNotice) {
+        onSaveLocalNotice(title, body);
+      }
     }
 
     if (insertedLog) {
@@ -608,18 +700,18 @@ export async function dispatchWebPushNotifications(params: {
         sentCount,
         failedCount,
         expiredCleaned: expiredEndpoints.length,
-        log: insertedLog as StoredPushLog,
+        log: insertedLog,
       };
     }
-  } else {
-    const store = getLocalStore();
-    saveLocalStore({
-      ...store,
-      logs: [logEntry, ...store.logs].slice(0, 100),
-    });
-    if (alsoSaveInAppNotice && onSaveLocalNotice) {
-      onSaveLocalNotice(title, body);
-    }
+  }
+
+  const store = getLocalStore();
+  saveLocalStore({
+    ...store,
+    logs: [logEntry, ...store.logs].slice(0, 100),
+  });
+  if (!useSupabasePush && alsoSaveInAppNotice && onSaveLocalNotice) {
+    onSaveLocalNotice(title, body);
   }
 
   return {

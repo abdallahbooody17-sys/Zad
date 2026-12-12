@@ -1226,6 +1226,19 @@ export function createApiRouter(): express.Router {
         return;
       }
 
+      const rawAvatar = obj.avatarDataUrl;
+      let avatarUrl: string | null = null;
+      if (typeof rawAvatar === 'string' && rawAvatar.trim().length > 0) {
+        avatarUrl = validateAndNormalizeAvatarDataUrl(rawAvatar);
+        if (!avatarUrl) {
+          res.status(400).json({
+            error:
+              'يرجى اختيار صورة صالحة بصيغة JPG أو PNG أو WebP وبحجم أقل من 512 كيلوبايت.',
+          });
+          return;
+        }
+      }
+
       const store = getMembersStore();
       if (store.members.some((m) => m.phone === phone)) {
         res.status(409).json({
@@ -1245,7 +1258,11 @@ export function createApiRouter(): express.Router {
             email: phoneToInternalEmail(phone),
             password,
             email_confirm: true,
-            user_metadata: { phone, full_name: fullName },
+            user_metadata: {
+              phone,
+              full_name: fullName,
+              ...(avatarUrl ? { avatar_url: avatarUrl } : {}),
+            },
           });
           if (sbErr) {
             const msg = sbErr.message.toLowerCase();
@@ -1258,6 +1275,16 @@ export function createApiRouter(): express.Router {
             }
           } else if (createdSb.user?.id) {
             memberId = createdSb.user.id;
+            if (avatarUrl) {
+              try {
+                await sbAdmin
+                  .from('profiles')
+                  .update({ avatar_url: avatarUrl })
+                  .eq('id', memberId);
+              } catch {
+                // Non-fatal if profiles trigger or column is pending
+              }
+            }
           }
         } catch {
           // Proceed with local store even if Supabase admin call fails
@@ -1269,7 +1296,7 @@ export function createApiRouter(): express.Router {
         phone,
         email: phone,
         full_name: fullName,
-        avatar_url: null,
+        avatar_url: avatarUrl,
         role: 'member',
         passwordHash: hashSecret(password),
         created_at: new Date().toISOString(),
@@ -1286,7 +1313,7 @@ export function createApiRouter(): express.Router {
         saveLocalStore: saveGamificationStore,
         userId: created.id,
         displayName: created.full_name,
-        avatarUrl: null,
+        avatarUrl,
       });
 
       let referralMessage: string | null = null;
@@ -1297,7 +1324,7 @@ export function createApiRouter(): express.Router {
           saveLocalStore: saveGamificationStore,
           userId: created.id,
           displayName: created.full_name,
-          avatarUrl: null,
+          avatarUrl,
           referralCode: referralInput,
         });
         if (refRes.ok) {
@@ -1346,7 +1373,7 @@ export function createApiRouter(): express.Router {
           phone: created.phone,
           email: created.phone,
           full_name: created.full_name,
-          avatar_url: null,
+          avatar_url: avatarUrl,
           role: 'member',
         },
       });
@@ -1876,13 +1903,18 @@ export function createApiRouter(): express.Router {
     let savedNotice: StoredNotice | null = null;
     if (saveNoticeRow) {
       if (sb) {
-        const { data } = await sb
-          .from('notifications')
-          .insert({ title, body })
-          .select('*')
-          .single();
-        if (data) savedNotice = data as StoredNotice;
-      } else {
+        try {
+          const { data, error } = await sb
+            .from('notifications')
+            .insert({ title, body })
+            .select('*')
+            .single();
+          if (!error && data) savedNotice = data as StoredNotice;
+        } catch {
+          // Fallback to local notice store below
+        }
+      }
+      if (!savedNotice) {
         const created: StoredNotice = {
           id: crypto.randomUUID(),
           title,
@@ -2322,36 +2354,35 @@ export function createApiRouter(): express.Router {
 
     const sb = getSupabaseAdminClient();
     if (sb) {
-      if (oldEndpoint && oldEndpoint !== sub.endpoint) {
-        await sb
-          .from('push_subscriptions')
-          .update({ is_active: false })
-          .eq('endpoint', oldEndpoint);
+      try {
+        if (oldEndpoint && oldEndpoint !== sub.endpoint) {
+          await sb
+            .from('push_subscriptions')
+            .update({ is_active: false })
+            .eq('endpoint', oldEndpoint);
+        }
+
+        const { error } = await sb.from('push_subscriptions').upsert(
+          {
+            endpoint: sub.endpoint,
+            p256dh,
+            auth,
+            user_identifier: userIdentifier,
+            device_label: deviceLabel,
+            user_agent: userAgent,
+            is_active: true,
+            preferences,
+          },
+          { onConflict: 'endpoint' }
+        );
+
+        if (!error) {
+          res.status(201).json({ ok: true, isActive: true, preferences });
+          return;
+        }
+      } catch {
+        // Fallback to server store if Supabase push_subscriptions table is missing
       }
-
-      const { error } = await sb.from('push_subscriptions').upsert(
-        {
-          endpoint: sub.endpoint,
-          p256dh,
-          auth,
-          user_identifier: userIdentifier,
-          device_label: deviceLabel,
-          user_agent: userAgent,
-          is_active: true,
-          preferences,
-        },
-        { onConflict: 'endpoint' }
-      );
-
-      if (error) {
-        res.status(500).json({
-          error: `تعذر حفظ اشتراك الجهاز في Supabase: ${error.message}`,
-        });
-        return;
-      }
-
-      res.status(201).json({ ok: true, isActive: true, preferences });
-      return;
     }
 
     const store = getPushStore();
@@ -2405,16 +2436,18 @@ export function createApiRouter(): express.Router {
 
     const sb = getSupabaseAdminClient();
     if (sb) {
-      const { error } = await sb
-        .from('push_subscriptions')
-        .update({ is_active: false })
-        .eq('endpoint', obj.endpoint);
-      if (error) {
-        res.status(500).json({ error: error.message });
-        return;
+      try {
+        const { error } = await sb
+          .from('push_subscriptions')
+          .update({ is_active: false })
+          .eq('endpoint', obj.endpoint);
+        if (!error) {
+          res.json({ ok: true, isActive: false });
+          return;
+        }
+      } catch {
+        // Fallback to server store
       }
-      res.json({ ok: true, isActive: false });
-      return;
     }
 
     const store = getPushStore();
@@ -2441,22 +2474,24 @@ export function createApiRouter(): express.Router {
     const sb = getSupabaseAdminClient();
 
     if (sb) {
-      const patch: Record<string, unknown> = { preferences };
-      if (hasIsActive) patch.is_active = obj.isActive;
-      const { error } = await sb
-        .from('push_subscriptions')
-        .update(patch)
-        .eq('endpoint', obj.endpoint);
-      if (error) {
-        res.status(500).json({ error: error.message });
-        return;
+      try {
+        const patch: Record<string, unknown> = { preferences };
+        if (hasIsActive) patch.is_active = obj.isActive;
+        const { error } = await sb
+          .from('push_subscriptions')
+          .update(patch)
+          .eq('endpoint', obj.endpoint);
+        if (!error) {
+          res.json({
+            ok: true,
+            isActive: hasIsActive ? Boolean(obj.isActive) : true,
+            preferences,
+          });
+          return;
+        }
+      } catch {
+        // Fallback to server store
       }
-      res.json({
-        ok: true,
-        isActive: hasIsActive ? Boolean(obj.isActive) : true,
-        preferences,
-      });
-      return;
     }
 
     const store = getPushStore();
@@ -2493,26 +2528,32 @@ export function createApiRouter(): express.Router {
 
     const sb = getSupabaseAdminClient();
     if (sb) {
-      const { data } = await sb
-        .from('push_subscriptions')
-        .select('is_active, preferences')
-        .eq('endpoint', obj.endpoint)
-        .maybeSingle();
+      try {
+        const { data, error } = await sb
+          .from('push_subscriptions')
+          .select('is_active, preferences')
+          .eq('endpoint', obj.endpoint)
+          .maybeSingle();
 
-      if (!data) {
-        res.json({
-          subscribed: false,
-          isActive: false,
-          preferences: DEFAULT_PUSH_PREFERENCES,
-        });
-        return;
+        if (!error) {
+          if (!data) {
+            res.json({
+              subscribed: false,
+              isActive: false,
+              preferences: DEFAULT_PUSH_PREFERENCES,
+            });
+            return;
+          }
+          res.json({
+            subscribed: true,
+            isActive: Boolean(data.is_active),
+            preferences: normalizePreferences(data.preferences),
+          });
+          return;
+        }
+      } catch {
+        // Fallback to server store
       }
-      res.json({
-        subscribed: true,
-        isActive: Boolean(data.is_active),
-        preferences: normalizePreferences(data.preferences),
-      });
-      return;
     }
 
     const store = getPushStore();
@@ -2602,13 +2643,8 @@ export function createApiRouter(): express.Router {
           source: 'supabase',
         });
         return;
-      } catch (err: unknown) {
-        const message =
-          err instanceof Error
-            ? err.message
-            : 'تعذر قراءة جداول الإشعارات من Supabase.';
-        res.status(500).json({ error: message });
-        return;
+      } catch {
+        // Fallback to server-store if Supabase push tables aren't migrated yet
       }
     }
 
@@ -2707,26 +2743,28 @@ export function createApiRouter(): express.Router {
 
     const sb = getSupabaseAdminClient();
     if (sb) {
-      const { data, error } = await sb
-        .from('daily_reminders')
-        .update({
-          title,
-          message,
-          send_time: sendTimeRaw,
-          timezone,
-          is_enabled: isEnabled,
-          target_url: targetUrl,
-        })
-        .eq('id', id)
-        .select('*')
-        .single();
+      try {
+        const { data, error } = await sb
+          .from('daily_reminders')
+          .update({
+            title,
+            message,
+            send_time: sendTimeRaw,
+            timezone,
+            is_enabled: isEnabled,
+            target_url: targetUrl,
+          })
+          .eq('id', id)
+          .select('*')
+          .single();
 
-      if (error) {
-        res.status(500).json({ error: error.message });
-        return;
+        if (!error && data) {
+          res.json({ reminder: data });
+          return;
+        }
+      } catch {
+        // Fallback to server store
       }
-      res.json({ reminder: data });
-      return;
     }
 
     const store = getPushStore();
@@ -2763,17 +2801,20 @@ export function createApiRouter(): express.Router {
       let reminder: StoredDailyReminder | null = null;
 
       if (sb) {
-        const { data, error } = await sb
-          .from('daily_reminders')
-          .select('*')
-          .eq('id', id)
-          .maybeSingle();
-        if (error) {
-          res.status(500).json({ error: error.message });
-          return;
+        try {
+          const { data, error } = await sb
+            .from('daily_reminders')
+            .select('*')
+            .eq('id', id)
+            .maybeSingle();
+          if (!error && data) {
+            reminder = data as StoredDailyReminder;
+          }
+        } catch {
+          // Fallback to local store
         }
-        reminder = (data as StoredDailyReminder | null) ?? null;
-      } else {
+      }
+      if (!reminder) {
         const store = getPushStore();
         reminder = store.reminders.find((r) => r.id === id) ?? null;
       }
@@ -2849,11 +2890,8 @@ export function createApiRouter(): express.Router {
     if (sb) {
       try {
         reminders = await ensureSupabaseReminders(sb);
-      } catch (err: unknown) {
-        res.status(500).json({
-          error: err instanceof Error ? err.message : 'تعذر قراءة التذكيرات.',
-        });
-        return;
+      } catch {
+        reminders = getPushStore().reminders;
       }
     } else {
       reminders = getPushStore().reminders;

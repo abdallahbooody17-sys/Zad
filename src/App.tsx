@@ -1416,7 +1416,11 @@ export default function App() {
             onClick={() => setTab('الرئيسية')}
             className="flex items-center gap-2 text-right min-h-[44px] min-w-0"
           >
-            <div className="w-8 h-8 rounded-[11px] grid place-items-center text-[#c9ad72] bg-gradient-to-br from-[#193d30] to-[#0f1915] border border-[#2f5b47] shrink-0 overflow-hidden">
+            <div
+              className={`w-8 h-8 grid place-items-center text-[#c9ad72] bg-gradient-to-br from-[#193d30] to-[#0f1915] border border-[#2f5b47] shrink-0 overflow-hidden ${
+                profile?.avatar_url ? 'rounded-full' : 'rounded-[11px]'
+              }`}
+            >
               {profile?.avatar_url ? (
                 <img
                   src={profile.avatar_url}
