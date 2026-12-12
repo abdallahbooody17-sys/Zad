@@ -136,6 +136,19 @@ export function createInitialQuizStore(): QuizStore {
 
 let supabaseSeededInProcess = false;
 
+const userQuizLocks = new Map<string, Promise<unknown>>();
+function withUserQuizLock<T>(userId: string, task: () => Promise<T>): Promise<T> {
+  const previous = userQuizLocks.get(userId) || Promise.resolve();
+  const next = previous.catch(() => undefined).then(task);
+  const cleanup = next.finally(() => {
+    if (userQuizLocks.get(userId) === cleanup) {
+      userQuizLocks.delete(userId);
+    }
+  });
+  userQuizLocks.set(userId, cleanup);
+  return next;
+}
+
 function normalizePromptKey(text: string): string {
   return text.replace(/\s+/g, ' ').trim();
 }
@@ -456,6 +469,16 @@ export async function getDailyQuizState(params: {
   userId: string;
   dayDateOverride?: string;
 }): Promise<ClientDailyQuizState> {
+  return withUserQuizLock(params.userId, () => getDailyQuizStateInternal(params));
+}
+
+async function getDailyQuizStateInternal(params: {
+  sb: SupabaseClient | null;
+  getQuizStore: () => QuizStore;
+  saveQuizStore: (next: QuizStore) => void;
+  userId: string;
+  dayDateOverride?: string;
+}): Promise<ClientDailyQuizState> {
   const { sb, getQuizStore, saveQuizStore, userId, dayDateOverride } = params;
   const today = dayDateOverride || getCairoDateString();
 
@@ -530,11 +553,30 @@ export async function getDailyQuizState(params: {
               ? progress.question_ids.map(String)
               : [];
             // Filter out IDs whose questions were hard-deleted, keeping answered or active ones
-            const validIds = rawIds.filter((id) => {
+            let validIds = rawIds.filter((id) => {
               const q = questionById.get(id);
               if (!q) return false;
               return q.is_active || userAnswerByQuestionId.has(id);
             });
+
+            // Self-heal if progress row had empty/broken IDs while unanswered active questions exist
+            if (validIds.length === 0 && progress.answered_count === 0) {
+              const healedIds = selectBalancedDailyIds({
+                userId,
+                dayDate: today,
+                activeQuestions,
+                answeredIds,
+              });
+              if (healedIds.length > 0) {
+                validIds = healedIds;
+                await sb
+                  .from('quiz_daily_progress')
+                  .update({ question_ids: healedIds })
+                  .eq('user_id', userId)
+                  .eq('day_date', today);
+              }
+            }
+
             const clientQuestions = buildClientQuestions({
               questionIds: validIds,
               questionById,
@@ -630,11 +672,31 @@ export async function getDailyQuizState(params: {
     });
   }
 
-  const validIds = progress.question_ids.filter((id) => {
+  let validIds = progress.question_ids.filter((id) => {
     const q = questionById.get(id);
     if (!q) return false;
     return q.is_active || userAnswerByQuestionId.has(id);
   });
+
+  if (validIds.length === 0 && progress.answered_count === 0) {
+    const healedIds = selectBalancedDailyIds({
+      userId,
+      dayDate: today,
+      activeQuestions,
+      answeredIds,
+    });
+    if (healedIds.length > 0) {
+      validIds = healedIds;
+      saveQuizStore({
+        ...store,
+        dailyProgress: store.dailyProgress.map((p) =>
+          p.user_id === userId && p.day_date === today
+            ? { ...p, question_ids: healedIds, updated_at: new Date().toISOString() }
+            : p
+        ),
+      });
+    }
+  }
 
   const clientQuestions = buildClientQuestions({
     questionIds: validIds,
@@ -710,6 +772,38 @@ export async function submitQuizAnswer(params: {
   daily: ClientDailyQuizState;
   gamificationRecord: StoredUserGamification;
 }> {
+  return withUserQuizLock(params.userId, () => submitQuizAnswerInternal(params));
+}
+
+async function submitQuizAnswerInternal(params: {
+  sb: SupabaseClient | null;
+  getQuizStore: () => QuizStore;
+  saveQuizStore: (next: QuizStore) => void;
+  getGamificationStore: () => GamificationStore;
+  saveGamificationStore: (next: GamificationStore) => void;
+  userId: string;
+  displayName?: string | null;
+  avatarUrl?: string | null;
+  questionId: string;
+  selectedIndex: number;
+  dayDateOverride?: string;
+}): Promise<{
+  ok: boolean;
+  error?: string;
+  statusCode?: number;
+  alreadyAnswered: boolean;
+  isCorrect: boolean;
+  pointsAwarded: number;
+  feedbackTitle: string;
+  correctIndex: 0 | 1 | 2 | 3;
+  explanation: string;
+  wrongOptionsNote: string | null;
+  reference: string;
+  dailyCompleted: boolean;
+  goalJustReached: boolean;
+  daily: ClientDailyQuizState;
+  gamificationRecord: StoredUserGamification;
+}> {
   const {
     sb,
     getQuizStore,
@@ -735,8 +829,8 @@ export async function submitQuizAnswer(params: {
 
   const today = dayDateOverride || getCairoDateString();
 
-  // Ensure today's daily state exists first
-  const initialDaily = await getDailyQuizState({
+  // Ensure today's daily state exists first (internal to avoid re-entering per-user lock)
+  const initialDaily = await getDailyQuizStateInternal({
     sb,
     getQuizStore,
     saveQuizStore,
@@ -816,7 +910,7 @@ export async function submitQuizAnswer(params: {
     if (insErr) {
       if (insErr.code === '23505') {
         // Concurrent double-submit caught at DB unique constraint -> 0 duplicate points!
-        const refreshed = await getDailyQuizState({
+        const refreshed = await getDailyQuizStateInternal({
           sb,
           getQuizStore,
           saveQuizStore,
@@ -855,7 +949,7 @@ export async function submitQuizAnswer(params: {
       });
     }
 
-    const updatedDaily = await getDailyQuizState({
+    const updatedDaily = await getDailyQuizStateInternal({
       sb,
       getQuizStore,
       saveQuizStore,
@@ -972,25 +1066,24 @@ export async function submitQuizAnswer(params: {
   };
 
   const nextAnswers = [...store.answers, newAnswer];
-  const nextStoreTmp: QuizStore = {
+  const nextStoreWithAnswer: QuizStore = {
     ...store,
     answers: nextAnswers,
   };
-  saveQuizStore(nextStoreTmp);
 
-  const updatedDaily = await getDailyQuizState({
+  // Compute updated daily state deterministically in memory, then persist answers + dailyProgress in ONE atomic save
+  const updatedDaily = await getDailyQuizStateInternal({
     sb: null,
-    getQuizStore,
-    saveQuizStore,
+    getQuizStore: () => nextStoreWithAnswer,
+    saveQuizStore: () => undefined,
     userId,
     dayDateOverride: today,
   });
 
   const dailyCompleted = updatedDaily.status === 'completed';
-  const latestStore = getQuizStore();
   saveQuizStore({
-    ...latestStore,
-    dailyProgress: latestStore.dailyProgress.map((p) =>
+    ...nextStoreWithAnswer,
+    dailyProgress: nextStoreWithAnswer.dailyProgress.map((p) =>
       p.user_id === userId && p.day_date === today
         ? {
             ...p,

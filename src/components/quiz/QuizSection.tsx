@@ -49,28 +49,51 @@ export const QuizSection: React.FC<QuizSectionProps> = ({
   onUpdateQuizState,
   onNotifyToast,
 }) => {
-  const [activeIndex, setActiveIndex] = useState(0);
-  const [submitting, setSubmitting] = useState(false);
+  const [activeQuestionId, setActiveQuestionId] = useState<string | null>(null);
+  const [lastSyncedDay, setLastSyncedDay] = useState<string | null>(null);
+  const [submittingIndex, setSubmittingIndex] = useState<0 | 1 | 2 | 3 | null>(null);
+  const [submitError, setSubmitError] = useState<string | null>(null);
   const [reviewMode, setReviewMode] = useState(false);
+  const [awaitingCompletionSummary, setAwaitingCompletionSummary] = useState(false);
 
-  // Sync activeIndex when daily challenge loads or jumps to the first unanswered question
+  const submitting = submittingIndex !== null;
+
+  // Sync only when day changes or activeQuestionId has not been initialized yet
   useEffect(() => {
     if (!daily) return;
-    if (daily.status === 'completed') {
-      setReviewMode(false);
+    const dayChanged = lastSyncedDay !== daily.dayDate;
+    const stillExists =
+      activeQuestionId !== null &&
+      daily.questions.some((q) => q.id === activeQuestionId);
+
+    if (dayChanged || !stillExists) {
+      setLastSyncedDay(daily.dayDate);
+      if (dayChanged) {
+        setReviewMode(false);
+        setAwaitingCompletionSummary(false);
+        setSubmitError(null);
+      }
+      const firstUnanswered = daily.questions.find((q) => !q.answered);
+      if (firstUnanswered) {
+        setActiveQuestionId(firstUnanswered.id);
+      } else {
+        setActiveQuestionId(daily.questions[0]?.id ?? null);
+      }
     }
-    const firstUnanswered = daily.questions.findIndex((q) => !q.answered);
-    if (firstUnanswered >= 0) {
-      setActiveIndex(firstUnanswered);
-    } else {
-      setActiveIndex(0);
+  }, [daily, activeQuestionId, lastSyncedDay]);
+
+  const activeIndex = useMemo(() => {
+    if (!daily || daily.questions.length === 0) return 0;
+    if (activeQuestionId) {
+      const idx = daily.questions.findIndex((q) => q.id === activeQuestionId);
+      if (idx >= 0) return idx;
     }
-  }, [daily?.dayDate]);
+    return 0;
+  }, [daily, activeQuestionId]);
 
   const currentQuestion = useMemo(() => {
     if (!daily || daily.questions.length === 0) return null;
-    const safeIdx = Math.max(0, Math.min(activeIndex, daily.questions.length - 1));
-    return daily.questions[safeIdx];
+    return daily.questions[activeIndex] ?? daily.questions[0];
   }, [daily, activeIndex]);
 
   if (loading && !daily) {
@@ -115,7 +138,9 @@ export const QuizSection: React.FC<QuizSectionProps> = ({
 
   async function handleSelectOption(selectedIndex: 0 | 1 | 2 | 3) {
     if (!currentQuestion || currentQuestion.answered || submitting) return;
-    setSubmitting(true);
+    setSubmittingIndex(selectedIndex);
+    setSubmitError(null);
+    const submittedQuestionId = currentQuestion.id;
     try {
       const headers = await getAuthHeaders();
       const res = await fetch('/api/quiz/answer', {
@@ -126,7 +151,7 @@ export const QuizSection: React.FC<QuizSectionProps> = ({
           ...headers,
         },
         body: JSON.stringify({
-          questionId: currentQuestion.id,
+          questionId: submittedQuestionId,
           selectedIndex,
         }),
       });
@@ -135,8 +160,16 @@ export const QuizSection: React.FC<QuizSectionProps> = ({
         | { error?: string };
 
       if (!res.ok || !('ok' in data) || !data.ok) {
-        onNotifyToast(('error' in data && data.error) || 'تعذر تسجيل الإجابة.');
+        const msg = ('error' in data && data.error) || 'تعذر تسجيل الإجابة.';
+        setSubmitError(msg);
+        onNotifyToast(msg);
         return;
+      }
+
+      // Keep user on the exact answered question so they read grading, explanation, and reference
+      setActiveQuestionId(submittedQuestionId);
+      if (data.dailyCompleted && !reviewMode) {
+        setAwaitingCompletionSummary(true);
       }
 
       onUpdateQuizState(data.daily, data.summary);
@@ -146,29 +179,41 @@ export const QuizSection: React.FC<QuizSectionProps> = ({
         onNotifyToast(`إجابة صحيحة! +${toAr(data.pointsAwarded)} نقاط`);
       }
     } catch {
-      onNotifyToast('تعذر الاتصال بالخادم، يرجى المحاولة مرة أخرى.');
+      const msg = 'تعذر الاتصال بالخادم، يرجى المحاولة مرة أخرى.';
+      setSubmitError(msg);
+      onNotifyToast(msg);
     } finally {
-      setSubmitting(false);
+      setSubmittingIndex(null);
     }
   }
 
   function handleNextQuestion() {
     if (!daily) return;
-    // If all 25 questions are answered, show the daily completion card unless in explicit review navigation
-    if (daily.status === 'completed' && !reviewMode) return;
+    setSubmitError(null);
 
-    if (activeIndex + 1 < daily.questions.length) {
-      setActiveIndex(activeIndex + 1);
+    if (daily.status === 'completed' && awaitingCompletionSummary) {
+      setAwaitingCompletionSummary(false);
+      setReviewMode(false);
       window.scrollTo({ top: 0, behavior: 'smooth' });
       return;
     }
 
-    const nextUnanswered = daily.questions.findIndex((q) => !q.answered);
-    if (nextUnanswered >= 0) {
-      setActiveIndex(nextUnanswered);
+    if (daily.status === 'completed' && !reviewMode) return;
+
+    if (activeIndex + 1 < daily.questions.length) {
+      const nextQ = daily.questions[activeIndex + 1];
+      if (nextQ) setActiveQuestionId(nextQ.id);
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+      return;
+    }
+
+    const nextUnanswered = daily.questions.find((q) => !q.answered);
+    if (nextUnanswered) {
+      setActiveQuestionId(nextUnanswered.id);
       window.scrollTo({ top: 0, behavior: 'smooth' });
     } else {
       setReviewMode(false);
+      setAwaitingCompletionSummary(false);
       window.scrollTo({ top: 0, behavior: 'smooth' });
     }
   }
@@ -253,7 +298,7 @@ export const QuizSection: React.FC<QuizSectionProps> = ({
       </div>
 
       {/* شاشة إتمام تحدي اليوم (25 / 25) */}
-      {daily.status === 'completed' && !reviewMode ? (
+      {daily.status === 'completed' && !reviewMode && !awaitingCompletionSummary ? (
         <div className="rounded-[22px] border border-[#3e6b53] bg-gradient-to-b from-[#13261d] to-[#0c120f] p-6 text-center space-y-4">
           <div className="w-16 h-16 mx-auto rounded-[20px] bg-[#1b3d2d] border border-[#448062] text-[#f0d89d] grid place-items-center shadow-[0_12px_30px_rgba(36,118,86,0.3)]">
             <Trophy size={30} />
@@ -301,7 +346,8 @@ export const QuizSection: React.FC<QuizSectionProps> = ({
             <button
               type="button"
               onClick={() => {
-                setActiveIndex(0);
+                setAwaitingCompletionSummary(false);
+                setActiveQuestionId(daily.questions[0]?.id ?? null);
                 setReviewMode(true);
               }}
               className="w-full min-h-[46px] rounded-[13px] border border-[#32664b] bg-[#162f23] text-[#a5e1bd] text-[12px] font-bold flex items-center justify-center gap-2"
@@ -325,43 +371,86 @@ export const QuizSection: React.FC<QuizSectionProps> = ({
       ) : currentQuestion ? (
         <div className="space-y-3.5">
           {/* شريط التنقل السريع بين أسئلة اليوم الـ 25 */}
-          <div className="rounded-[16px] border border-[#1f2b24] bg-[#0d1210] p-2.5 flex items-center justify-between gap-2">
-            <button
-              type="button"
-              disabled={activeIndex <= 0}
-              onClick={() => setActiveIndex((i) => Math.max(0, i - 1))}
-              className="min-h-[36px] px-2.5 rounded-[10px] border border-[#24322b] bg-[#121915] text-[#c7d3cb] text-[11px] font-semibold flex items-center gap-1 disabled:opacity-40"
-            >
-              <ChevronRight size={14} />
-              <span>السابق</span>
-            </button>
+          <div className="rounded-[16px] border border-[#1f2b24] bg-[#0d1210] p-2.5 space-y-2">
+            <div className="flex items-center justify-between gap-2">
+              <button
+                type="button"
+                disabled={activeIndex <= 0}
+                onClick={() => {
+                  const prevQ = daily.questions[Math.max(0, activeIndex - 1)];
+                  if (prevQ) setActiveQuestionId(prevQ.id);
+                  setSubmitError(null);
+                }}
+                className="min-h-[36px] px-2.5 rounded-[10px] border border-[#24322b] bg-[#121915] text-[#c7d3cb] text-[11px] font-semibold flex items-center gap-1 disabled:opacity-40"
+              >
+                <ChevronRight size={14} />
+                <span>السابق</span>
+              </button>
 
-            <div className="flex items-center gap-2 text-[11px] font-bold text-[#e5ebe7] tabular-nums">
-              <span>
-                سؤال {toAr(activeIndex + 1)} من {toAr(daily.questions.length)}
-              </span>
-              {reviewMode && (
-                <button
-                  type="button"
-                  onClick={() => setReviewMode(false)}
-                  className="px-2 py-0.5 rounded-[7px] bg-[#2a2315] border border-[#564726] text-[#f0d89d] text-[10px]"
-                >
-                  ملخص اليوم
-                </button>
-              )}
+              <div className="flex items-center gap-2 text-[11px] font-bold text-[#e5ebe7] tabular-nums">
+                <span>
+                  سؤال {toAr(activeIndex + 1)} من {toAr(daily.questions.length)}
+                </span>
+                {(reviewMode || awaitingCompletionSummary) && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setAwaitingCompletionSummary(false);
+                      setReviewMode(false);
+                    }}
+                    className="px-2 py-0.5 rounded-[7px] bg-[#2a2315] border border-[#564726] text-[#f0d89d] text-[10px]"
+                  >
+                    ملخص اليوم
+                  </button>
+                )}
+              </div>
+
+              <button
+                type="button"
+                disabled={activeIndex >= daily.questions.length - 1}
+                onClick={() => {
+                  const nextQ =
+                    daily.questions[
+                      Math.min(daily.questions.length - 1, activeIndex + 1)
+                    ];
+                  if (nextQ) setActiveQuestionId(nextQ.id);
+                  setSubmitError(null);
+                }}
+                className="min-h-[36px] px-2.5 rounded-[10px] border border-[#24322b] bg-[#121915] text-[#c7d3cb] text-[11px] font-semibold flex items-center gap-1 disabled:opacity-40"
+              >
+                <span>التالي</span>
+                <ChevronLeft size={14} />
+              </button>
             </div>
 
-            <button
-              type="button"
-              disabled={activeIndex >= daily.questions.length - 1}
-              onClick={() =>
-                setActiveIndex((i) => Math.min(daily.questions.length - 1, i + 1))
-              }
-              className="min-h-[36px] px-2.5 rounded-[10px] border border-[#24322b] bg-[#121915] text-[#c7d3cb] text-[11px] font-semibold flex items-center gap-1 disabled:opacity-40"
-            >
-              <span>التالي</span>
-              <ChevronLeft size={14} />
-            </button>
+            <div className="flex items-center gap-1 overflow-x-auto no-scrollbar pb-0.5">
+              {daily.questions.map((qItem, idx) => {
+                const isCurrent = qItem.id === currentQuestion.id;
+                let pillStyle =
+                  'border-[#1f2c25] bg-[#0a0f0d] text-[#7c8a81]';
+                if (qItem.answered) {
+                  pillStyle = qItem.isCorrect
+                    ? 'border-[#336b4f] bg-[#142d21] text-[#83d2a7]'
+                    : 'border-[#6b3438] bg-[#251315] text-[#e8a3a5]';
+                }
+                if (isCurrent) {
+                  pillStyle += ' ring-1 ring-[#c9ad72] border-[#c9ad72] text-[#f4ead5]';
+                }
+                return (
+                  <button
+                    key={qItem.id}
+                    type="button"
+                    onClick={() => {
+                      setActiveQuestionId(qItem.id);
+                      setSubmitError(null);
+                    }}
+                    className={`min-w-[28px] h-7 px-1.5 rounded-[8px] border text-[10px] font-bold tabular-nums shrink-0 transition-colors ${pillStyle}`}
+                  >
+                    {toAr(idx + 1)}
+                  </button>
+                );
+              })}
+            </div>
           </div>
 
           {/* بطاقة السؤال والاختيارات */}
@@ -426,10 +515,10 @@ export const QuizSection: React.FC<QuizSectionProps> = ({
                       </span>
                     </div>
 
-                    {submitting && !isAnswered && (
+                    {submittingIndex === optionIdx && !isAnswered && (
                       <LoaderCircle
-                        size={15}
-                        className="animate-spin text-[#55c69a] shrink-0 opacity-40"
+                        size={16}
+                        className="animate-spin text-[#55c69a] shrink-0"
                       />
                     )}
                     {isCorrectOption && (
@@ -442,6 +531,12 @@ export const QuizSection: React.FC<QuizSectionProps> = ({
                 );
               })}
             </div>
+
+            {submitError && !currentQuestion.answered && (
+              <div className="rounded-[12px] border border-[#633034] bg-[#221214] px-3 py-2 text-[11px] text-[#f3c6c8]">
+                {submitError}
+              </div>
+            )}
 
             {/* التقييم الفوري + التفسير + سبب خطأ باقي الاختيارات + المرجع */}
             {currentQuestion.answered && (
@@ -520,7 +615,7 @@ export const QuizSection: React.FC<QuizSectionProps> = ({
                   className="w-full min-h-[48px] rounded-[13px] bg-gradient-to-l from-[#247656] to-[#3ca77a] text-white text-[13px] font-bold flex items-center justify-center gap-2 shadow-[0_8px_22px_rgba(29,118,88,0.28)]"
                 >
                   <span>
-                    {daily.status === 'completed' && !reviewMode
+                    {daily.status === 'completed' && (awaitingCompletionSummary || !reviewMode)
                       ? 'عرض نتيجة تحدي اليوم'
                       : activeIndex + 1 < daily.questions.length
                       ? 'السؤال التالي'

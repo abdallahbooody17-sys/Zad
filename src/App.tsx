@@ -130,6 +130,9 @@ export default function App() {
   const avatarInputRef = useRef<HTMLInputElement>(null);
   const knownNoticeIdsRef = useRef<Set<string>>(new Set());
   const noticesInitializedRef = useRef(false);
+  const quizReqSeqRef = useRef(0);
+  const quizMutationEpochRef = useRef(0);
+  const gamificationReqSeqRef = useRef(0);
 
   const webPush = useWebPush(sessionUser?.phone || sessionUser?.id || null);
 
@@ -231,13 +234,17 @@ export default function App() {
   );
 
   const loadContent = useCallback(
-    async (overrideToken?: string | null): Promise<{
+    async (
+      overrideToken?: string | null,
+      options?: { silent?: boolean }
+    ): Promise<{
       ok: boolean;
       posts: Post[];
       notices: Notice[];
       source?: string;
       error?: string;
     }> => {
+      const silent = Boolean(options?.silent);
       const tokenToUse = overrideToken !== undefined ? overrideToken : adminToken;
 
       let adminHeadersToUse: Record<string, string> | null = null;
@@ -296,7 +303,7 @@ export default function App() {
               setSessionUser(null);
               setProfile(null);
               const errMsg = 'انتهت جلسة الإدارة، يرجى إعادة إدخال رمز المرور.';
-              showToast(errMsg);
+              if (!silent) showToast(errMsg);
               return { ok: false, posts: [], notices: [], error: errMsg };
             }
           }
@@ -308,8 +315,10 @@ export default function App() {
             };
             const list = payload.posts ?? [];
             const noticeList = payload.notices ?? [];
-            setPosts(list);
-            setHasDatabasePosts(list.length > 0);
+            if (list.length > 0 || posts.length === 0) {
+              setPosts(list);
+              setHasDatabasePosts(list.length > 0);
+            }
             applyFetchedNotices(noticeList);
             return {
               ok: true,
@@ -318,14 +327,7 @@ export default function App() {
               source: payload.source,
             };
           }
-          const errPayload = (await res.json().catch(() => ({}))) as {
-            error?: string;
-          };
-          const errMsg =
-            errPayload.error ||
-            `تعذر قراءة المحتوى من لوحة الإدارة (رمز ${res.status}).`;
-          showToast(errMsg);
-          return { ok: false, posts: [], notices: [], error: errMsg };
+          // Fall through cleanly to /api/content so public Library, Adhkar & Prophet Stories stay intact
         } catch {
           // Fall through to /api/content on network interruption
         }
@@ -933,8 +935,12 @@ export default function App() {
     return { 'X-Requested-With': 'XMLHttpRequest' };
   }, [memberToken, adminToken]);
 
+  const sessionUserId = sessionUser?.id ?? null;
+
   const loadGamification = useCallback(async () => {
-    if (!sessionUser) return;
+    if (!sessionUserId) return;
+    const reqSeq = ++gamificationReqSeqRef.current;
+    const epochAtStart = quizMutationEpochRef.current;
     setGamificationLoading(true);
     try {
       const headers = await getUserAuthHeaders();
@@ -945,17 +951,26 @@ export default function App() {
       });
       if (res.ok) {
         const data = (await res.json()) as GamificationSummary;
-        setGamification(data);
+        if (
+          gamificationReqSeqRef.current === reqSeq &&
+          quizMutationEpochRef.current === epochAtStart
+        ) {
+          setGamification(data);
+        }
       }
     } catch {
       // Non-fatal
     } finally {
-      setGamificationLoading(false);
+      if (gamificationReqSeqRef.current === reqSeq) {
+        setGamificationLoading(false);
+      }
     }
-  }, [sessionUser, getUserAuthHeaders]);
+  }, [sessionUserId, getUserAuthHeaders]);
 
   const loadDailyQuiz = useCallback(async () => {
-    if (!sessionUser) return;
+    if (!sessionUserId) return;
+    const reqSeq = ++quizReqSeqRef.current;
+    const epochAtStart = quizMutationEpochRef.current;
     setDailyQuizLoading(true);
     try {
       const headers = await getUserAuthHeaders();
@@ -969,15 +984,22 @@ export default function App() {
           daily?: ClientDailyQuizState;
           summary?: GamificationSummary;
         };
-        if (data.daily) setDailyQuiz(data.daily);
-        if (data.summary) setGamification(data.summary);
+        if (
+          quizReqSeqRef.current === reqSeq &&
+          quizMutationEpochRef.current === epochAtStart
+        ) {
+          if (data.daily) setDailyQuiz(data.daily);
+          if (data.summary) setGamification(data.summary);
+        }
       }
     } catch {
       // Non-fatal
     } finally {
-      setDailyQuizLoading(false);
+      if (quizReqSeqRef.current === reqSeq) {
+        setDailyQuizLoading(false);
+      }
     }
-  }, [sessionUser, getUserAuthHeaders]);
+  }, [sessionUserId, getUserAuthHeaders]);
 
   const triggerGamificationAction = useCallback(
     async (
@@ -1137,26 +1159,26 @@ export default function App() {
   }, [sessionUser, uploadingAvatar, getUserAuthHeaders, loadGamification, showToast]);
 
   useEffect(() => {
-    if (!sessionUser) return;
+    if (!sessionUserId) return;
     void loadGamification();
     void loadDailyQuiz();
-  }, [sessionUser, loadGamification, loadDailyQuiz]);
+  }, [sessionUserId, loadGamification, loadDailyQuiz]);
 
   // Keep posts & admin updates/duas/notices live across all users automatically
   useEffect(() => {
-    if (!sessionUser) return;
+    if (!sessionUserId) return;
     const onFocusOrVisible = () => {
       if (document.visibilityState === 'visible') {
-        void loadContent();
+        void loadContent(undefined, { silent: true });
       }
     };
     window.addEventListener('focus', onFocusOrVisible);
     document.addEventListener('visibilitychange', onFocusOrVisible);
     const intervalId = window.setInterval(() => {
       if (document.visibilityState === 'visible') {
-        void loadContent();
+        void loadContent(undefined, { silent: true });
       }
-    }, 12000);
+    }, 20000);
 
     let realtimeChannel: ReturnType<NonNullable<typeof supabase>['channel']> | null =
       null;
@@ -1167,14 +1189,14 @@ export default function App() {
           'postgres_changes',
           { event: '*', schema: 'public', table: 'posts' },
           () => {
-            void loadContent();
+            void loadContent(undefined, { silent: true });
           }
         )
         .on(
           'postgres_changes',
           { event: '*', schema: 'public', table: 'notifications' },
           () => {
-            void loadContent();
+            void loadContent(undefined, { silent: true });
           }
         )
         .subscribe();
@@ -1188,25 +1210,25 @@ export default function App() {
         void supabase.removeChannel(realtimeChannel);
       }
     };
-  }, [sessionUser, loadContent]);
+  }, [sessionUserId, loadContent]);
 
   useEffect(() => {
-    if (!sessionUser) return;
+    if (!sessionUserId) return;
     if (
       tab === 'الرئيسية' ||
       tab === 'المكتبة' ||
       tab === 'الإشعارات' ||
       tab === 'لوحة الإدارة'
     ) {
-      void loadContent();
-    }
-    if (tab === 'الرئيسية' || tab === 'اختبر دينك') {
-      void loadDailyQuiz();
+      void loadContent(undefined, { silent: true });
     }
     if (tab === 'الرئيسية') {
-      refreshContinueReading(sessionUser.id);
+      void loadDailyQuiz();
+      refreshContinueReading(sessionUserId);
+    } else if (tab === 'اختبر دينك' && !dailyQuiz) {
+      void loadDailyQuiz();
     }
-  }, [tab, sessionUser, loadContent, loadDailyQuiz, refreshContinueReading]);
+  }, [tab, sessionUserId, dailyQuiz, loadContent, loadDailyQuiz, refreshContinueReading]);
 
   async function adminFetch(url: string, init: RequestInit = {}) {
     const baseHeaders = await getAdminHeaders();
@@ -2549,6 +2571,7 @@ export default function App() {
               getAuthHeaders={getUserAuthHeaders}
               onRefreshDaily={loadDailyQuiz}
               onUpdateQuizState={(nextDaily, nextSummary) => {
+                quizMutationEpochRef.current += 1;
                 setDailyQuiz(nextDaily);
                 setGamification(nextSummary);
               }}
