@@ -1,11 +1,15 @@
 import crypto from 'node:crypto';
 import type { SupabaseClient } from '@supabase/supabase-js';
 
+export const GOAL_POINTS_TARGET = 5000;
+export const QUIZ_CORRECT_POINTS = 10;
+
 export interface StoredPointTransaction {
   id: string;
   action_key: string;
   label: string;
   points: number;
+  source_ref?: string | null;
   created_at: string;
 }
 
@@ -23,6 +27,9 @@ export interface StoredUserGamification {
   daily_tasbih_awards_count: number;
   daily_quran_award_date: string | null;
   push_bonus_awarded: boolean;
+  goal_5000_reached_at?: string | null;
+  last_achievement_label?: string | null;
+  last_achievement_at?: string | null;
   transactions: StoredPointTransaction[];
   updated_at: string;
 }
@@ -38,11 +45,31 @@ export type GamificationActionType =
   | 'enable_push';
 
 const BADGE_TIERS = [
-  { min: 0, title: 'طالب خير' },
-  { min: 100, title: 'ذاكر مواظب' },
-  { min: 300, title: 'سابق بالخيرات' },
-  { min: 700, title: 'قدوة في الخير' },
+  { min: 0, title: 'طالب علم' },
+  { min: 250, title: 'ذاكر مواظب' },
+  { min: 1000, title: 'سابق بالخيرات' },
+  { min: 2500, title: 'نور المعرفة' },
+  { min: 5000, title: 'حافظ الزاد (هدف ٥٠٠٠)' },
 ];
+
+export function computeGoalProgress(points: number): {
+  goal_target: number;
+  goal_progress_percent: number;
+  points_to_goal: number;
+  goal_reached: boolean;
+} {
+  const safePoints = Math.max(0, Number(points) || 0);
+  const reached = safePoints >= GOAL_POINTS_TARGET;
+  const percent = reached
+    ? 100
+    : Math.max(0, Math.min(99, Math.round((safePoints / GOAL_POINTS_TARGET) * 100)));
+  return {
+    goal_target: GOAL_POINTS_TARGET,
+    goal_progress_percent: percent,
+    points_to_goal: Math.max(0, GOAL_POINTS_TARGET - safePoints),
+    goal_reached: reached,
+  };
+}
 
 export function computeBadgeProgress(points: number): {
   badge_title: string;
@@ -66,7 +93,7 @@ export function computeBadgeProgress(points: number): {
   }
   const span = nextTier.min - currentTier.min;
   const gained = points - currentTier.min;
-  const percent = Math.max(4, Math.min(100, Math.round((gained / span) * 100)));
+  const percent = Math.max(0, Math.min(100, Math.round((gained / span) * 100)));
   return {
     badge_title: currentTier.title,
     next_badge_title: nextTier.title,
@@ -120,7 +147,7 @@ function createInitialRecord(params: {
     user_id: params.userId,
     display_name: params.displayName?.trim() || 'عضو زاد المسلم',
     avatar_url: params.avatarUrl || null,
-    points: 10,
+    points: 0,
     referral_code: deriveReferralCode(params.userId),
     referred_by: null,
     referrals_count: 0,
@@ -130,15 +157,10 @@ function createInitialRecord(params: {
     daily_tasbih_awards_count: 0,
     daily_quran_award_date: null,
     push_bonus_awarded: false,
-    transactions: [
-      {
-        id: crypto.randomUUID(),
-        action_key: 'welcome',
-        label: 'نقاط الترحيب بالانضمام لمنصة زاد المسلم',
-        points: 10,
-        created_at: now,
-      },
-    ],
+    goal_5000_reached_at: null,
+    last_achievement_label: null,
+    last_achievement_at: null,
+    transactions: [],
     updated_at: now,
   };
 }
@@ -165,19 +187,31 @@ export async function ensureUserGamification(params: {
         let row = existing as Omit<StoredUserGamification, 'transactions'> | null;
         if (!row) {
           const initial = createInitialRecord({ userId, displayName, avatarUrl });
-          const { transactions: initialTx, ...rowPayload } = initial;
-          const { data: inserted, error: insertErr } = await sb
+          const { transactions: _initialTx, ...fullPayload } = initial;
+          let { data: inserted, error: insertErr } = await sb
             .from('user_gamification')
-            .insert(rowPayload)
+            .insert(fullPayload)
             .select('*')
             .single();
+
+          if (insertErr) {
+            // Fallback in case older DB schema lacks newer optional columns
+            const {
+              goal_5000_reached_at: _g,
+              last_achievement_label: _l,
+              last_achievement_at: _la,
+              ...legacyPayload
+            } = fullPayload;
+            const retry = await sb
+              .from('user_gamification')
+              .insert(legacyPayload)
+              .select('*')
+              .single();
+            inserted = retry.data;
+            insertErr = retry.error;
+          }
+
           if (!insertErr && inserted) {
-            await sb.from('point_transactions').insert({
-              user_id: userId,
-              action_key: initialTx[0].action_key,
-              label: initialTx[0].label,
-              points: initialTx[0].points,
-            });
             row = inserted as Omit<StoredUserGamification, 'transactions'>;
           }
         } else if (
@@ -199,16 +233,31 @@ export async function ensureUserGamification(params: {
         }
 
         if (row) {
-          const { data: txs } = await sb
+          let txs: StoredPointTransaction[] = [];
+          const { data: txData, error: txErr } = await sb
             .from('point_transactions')
-            .select('id, action_key, label, points, created_at')
+            .select('id, action_key, label, points, source_ref, created_at')
             .eq('user_id', userId)
             .order('created_at', { ascending: false })
             .limit(25);
+          if (!txErr && Array.isArray(txData)) {
+            txs = txData as StoredPointTransaction[];
+          } else {
+            const { data: legacyTxData } = await sb
+              .from('point_transactions')
+              .select('id, action_key, label, points, created_at')
+              .eq('user_id', userId)
+              .order('created_at', { ascending: false })
+              .limit(25);
+            txs = (legacyTxData || []) as StoredPointTransaction[];
+          }
           return {
             record: {
               ...row,
-              transactions: (txs || []) as StoredPointTransaction[],
+              goal_5000_reached_at: row.goal_5000_reached_at ?? null,
+              last_achievement_label: row.last_achievement_label ?? null,
+              last_achievement_at: row.last_achievement_at ?? null,
+              transactions: txs,
             },
             source: 'supabase',
           };
@@ -298,6 +347,95 @@ export async function getLeaderboard(params: {
     }));
 }
 
+async function persistGamificationPatchAndTx(params: {
+  sb: SupabaseClient | null;
+  source: 'supabase' | 'server-store';
+  getLocalStore: () => GamificationStore;
+  saveLocalStore: (next: GamificationStore) => void;
+  record: StoredUserGamification;
+  patch: Partial<StoredUserGamification>;
+  nextPoints: number;
+  tx: StoredPointTransaction | null;
+}): Promise<StoredUserGamification> {
+  const { sb, source, getLocalStore, saveLocalStore, record, patch, nextPoints, tx } = params;
+  const now = new Date().toISOString();
+
+  if (source === 'supabase' && sb) {
+    const updatePayload: Record<string, unknown> = {
+      ...patch,
+      points: nextPoints,
+    };
+    let { data: updated, error: updErr } = await sb
+      .from('user_gamification')
+      .update(updatePayload)
+      .eq('user_id', record.user_id)
+      .select('*')
+      .single();
+
+    if (updErr) {
+      // Retry without newly-added optional columns if migration is pending
+      const {
+        goal_5000_reached_at: _g,
+        last_achievement_label: _l,
+        last_achievement_at: _la,
+        ...legacyPatch
+      } = updatePayload;
+      const retry = await sb
+        .from('user_gamification')
+        .update(legacyPatch)
+        .eq('user_id', record.user_id)
+        .select('*')
+        .single();
+      updated = retry.data;
+    }
+
+    if (tx) {
+      const txInsert = await sb.from('point_transactions').insert({
+        user_id: record.user_id,
+        action_key: tx.action_key,
+        label: tx.label,
+        points: tx.points,
+        ...(tx.source_ref ? { source_ref: tx.source_ref } : {}),
+      });
+      if (txInsert.error && tx.source_ref) {
+        // Fallback if source_ref column is not yet added, unless unique violation (23505)
+        if (txInsert.error.code !== '23505') {
+          await sb.from('point_transactions').insert({
+            user_id: record.user_id,
+            action_key: tx.action_key,
+            label: tx.label,
+            points: tx.points,
+          });
+        }
+      }
+    }
+
+    return {
+      ...record,
+      ...(updated || patch),
+      points: nextPoints,
+      transactions: tx ? [tx, ...record.transactions].slice(0, 25) : record.transactions,
+      updated_at: now,
+    };
+  }
+
+  const store = getLocalStore();
+  const nextRecord: StoredUserGamification = {
+    ...record,
+    ...patch,
+    points: nextPoints,
+    transactions: tx ? [tx, ...record.transactions].slice(0, 25) : record.transactions,
+    updated_at: now,
+  };
+  saveLocalStore({
+    users: {
+      ...store.users,
+      [record.user_id]: nextRecord,
+    },
+  });
+  return nextRecord;
+}
+
 export async function awardGamificationAction(params: {
   sb: SupabaseClient | null;
   getLocalStore: () => GamificationStore;
@@ -328,29 +466,48 @@ export async function awardGamificationAction(params: {
   const today = getCairoDateString();
   const yesterday = getYesterdayCairoDateString();
 
-  let pointsAdded = 0;
-  let label = '';
-  const patch: Partial<StoredUserGamification> = {};
-  let message = '';
-
+  // daily_checkin NO LONGER awards points — prevents automatic +10 inflation on login/open/refresh!
   if (action === 'daily_checkin') {
     if (record.last_checkin_date === today) {
       return {
         awarded: false,
         pointsAdded: 0,
-        message: 'تم تسجيل حضورك اليومي بالفعل لهذا اليوم.',
+        message: 'حضورك اليومي مسجّل بالفعل (النقاط تُكتسب من الإجابات الصحيحة في اختبر دينك والأذكار والقرآن).',
         record,
         source,
       };
     }
-    pointsAdded = 10;
-    label = 'مكافأة الدخول والورد اليومي';
     const nextStreak =
       record.last_checkin_date === yesterday ? record.streak_days + 1 : 1;
-    patch.last_checkin_date = today;
-    patch.streak_days = nextStreak;
-    message = `حصلت على +${pointsAdded} نقاط لتسجيل حضورك اليوم (سلسلة ${nextStreak} يوم)!`;
-  } else if (action === 'tasbih_round') {
+    const nextRecord = await persistGamificationPatchAndTx({
+      sb,
+      source,
+      getLocalStore,
+      saveLocalStore,
+      record,
+      patch: {
+        last_checkin_date: today,
+        streak_days: nextStreak,
+      },
+      nextPoints: record.points,
+      tx: null,
+    });
+    return {
+      awarded: false,
+      pointsAdded: 0,
+      message: `تم توثيق حضورك لليوم (${nextStreak} يوم متواصل). النقاط تُحتسب من اختبر دينك والأذكار والقرآن.`,
+      record: nextRecord,
+      source,
+    };
+  }
+
+  let pointsAdded = 0;
+  let label = '';
+  const patch: Partial<StoredUserGamification> = {};
+  let message = '';
+  let sourceRef: string | null = null;
+
+  if (action === 'tasbih_round') {
     const countToday =
       record.daily_tasbih_awards_date === today
         ? record.daily_tasbih_awards_count
@@ -366,6 +523,7 @@ export async function awardGamificationAction(params: {
     }
     pointsAdded = 5;
     label = 'إتمام ورد تسبيح (33 تسبيحة)';
+    sourceRef = `tasbih:${today}:${countToday + 1}`;
     patch.daily_tasbih_awards_date = today;
     patch.daily_tasbih_awards_count = countToday + 1;
     message = `ما شاء الله! حصلت على +${pointsAdded} نقاط لإتمام ورد التسبيح.`;
@@ -381,6 +539,7 @@ export async function awardGamificationAction(params: {
     }
     pointsAdded = 10;
     label = 'ورد القراءة اليومي من القرآن الكريم';
+    sourceRef = `quran:${today}`;
     patch.daily_quran_award_date = today;
     message = `تقبل الله تلاوتك! حصلت على +${pointsAdded} نقاط لورد القرآن اليومي.`;
   } else if (action === 'enable_push') {
@@ -395,73 +554,214 @@ export async function awardGamificationAction(params: {
     }
     pointsAdded = 20;
     label = 'تفعيل إشعارات التذكير اليومي';
+    sourceRef = 'enable_push_once';
     patch.push_bonus_awarded = true;
     message = `حصلت على +${pointsAdded} نقطة لتفعيل التذكيرات الإيمانية!`;
   }
 
   const nextPoints = record.points + pointsAdded;
+  const now = new Date().toISOString();
+  if (nextPoints >= GOAL_POINTS_TARGET && !record.goal_5000_reached_at) {
+    patch.goal_5000_reached_at = now;
+  }
+  patch.last_achievement_label = label;
+  patch.last_achievement_at = now;
+
   const tx: StoredPointTransaction = {
     id: crypto.randomUUID(),
     action_key: action,
     label,
     points: pointsAdded,
-    created_at: new Date().toISOString(),
+    source_ref: sourceRef,
+    created_at: now,
   };
 
-  if (source === 'supabase' && sb) {
-    const { data: updated } = await sb
-      .from('user_gamification')
-      .update({
-        ...patch,
-        points: nextPoints,
-      })
-      .eq('user_id', userId)
-      .select('*')
-      .single();
-    await sb.from('point_transactions').insert({
-      user_id: userId,
-      action_key: tx.action_key,
-      label: tx.label,
-      points: tx.points,
-    });
-    const nextRecord: StoredUserGamification = {
-      ...record,
-      ...(updated || patch),
-      points: nextPoints,
-      transactions: [tx, ...record.transactions].slice(0, 25),
-      updated_at: new Date().toISOString(),
-    };
-    return {
-      awarded: true,
-      pointsAdded,
-      message,
-      record: nextRecord,
-      source: 'supabase',
-    };
-  }
-
-  const store = getLocalStore();
-  const nextRecord: StoredUserGamification = {
-    ...record,
-    ...patch,
-    points: nextPoints,
-    transactions: [tx, ...record.transactions].slice(0, 25),
-    updated_at: new Date().toISOString(),
-  };
-  saveLocalStore({
-    users: {
-      ...store.users,
-      [userId]: nextRecord,
-    },
+  const nextRecord = await persistGamificationPatchAndTx({
+    sb,
+    source,
+    getLocalStore,
+    saveLocalStore,
+    record,
+    patch,
+    nextPoints,
+    tx,
   });
+
   return {
     awarded: true,
     pointsAdded,
     message,
     record: nextRecord,
-    source: 'server-store',
+    source,
   };
 }
+
+export async function awardQuizPoints(params: {
+  sb: SupabaseClient | null;
+  getLocalStore: () => GamificationStore;
+  saveLocalStore: (next: GamificationStore) => void;
+  userId: string;
+  displayName?: string | null;
+  avatarUrl?: string | null;
+  questionId: string;
+  category: string;
+  isCorrect: boolean;
+  dailyCompleted: boolean;
+  dailyCorrectCount: number;
+}): Promise<{
+  awarded: boolean;
+  pointsAdded: number;
+  goalJustReached: boolean;
+  record: StoredUserGamification;
+  source: 'supabase' | 'server-store';
+}> {
+  const {
+    sb,
+    getLocalStore,
+    saveLocalStore,
+    userId,
+    displayName,
+    avatarUrl,
+    questionId,
+    category,
+    isCorrect,
+    dailyCompleted,
+    dailyCorrectCount,
+  } = params;
+
+  const { record, source } = await ensureUserGamification({
+    sb,
+    getLocalStore,
+    saveLocalStore,
+    userId,
+    displayName,
+    avatarUrl,
+  });
+
+  const now = new Date().toISOString();
+  let achievementLabel = record.last_achievement_label || null;
+  if (dailyCompleted) {
+    achievementLabel = `إتمام تحدي اليوم (٢٥ سؤالاً — ${dailyCorrectCount} إجابة صحيحة)`;
+  } else if (isCorrect) {
+    achievementLabel = `إجابة صحيحة في «${category}» (+${QUIZ_CORRECT_POINTS} نقاط)`;
+  }
+
+  if (!isCorrect) {
+    if (dailyCompleted) {
+      const nextRec = await persistGamificationPatchAndTx({
+        sb,
+        source,
+        getLocalStore,
+        saveLocalStore,
+        record,
+        patch: {
+          last_achievement_label: achievementLabel,
+          last_achievement_at: now,
+        },
+        nextPoints: record.points,
+        tx: null,
+      });
+      return {
+        awarded: false,
+        pointsAdded: 0,
+        goalJustReached: false,
+        record: nextRec,
+        source,
+      };
+    }
+    return {
+      awarded: false,
+      pointsAdded: 0,
+      goalJustReached: false,
+      record,
+      source,
+    };
+  }
+
+  // Idempotency guard: ensure questionId wasn't already credited
+  if (source === 'supabase' && sb) {
+    try {
+      const { data: dupTx } = await sb
+        .from('point_transactions')
+        .select('id')
+        .eq('user_id', userId)
+        .eq('action_key', 'quiz_correct')
+        .eq('source_ref', questionId)
+        .maybeSingle();
+      if (dupTx) {
+        return {
+          awarded: false,
+          pointsAdded: 0,
+          goalJustReached: false,
+          record,
+          source,
+        };
+      }
+    } catch {
+      // Legacy fallback check below in memory/transactions
+    }
+  }
+
+  if (
+    record.transactions.some(
+      (t) => t.action_key === 'quiz_correct' && t.source_ref === questionId
+    )
+  ) {
+    return {
+      awarded: false,
+      pointsAdded: 0,
+      goalJustReached: false,
+      record,
+      source,
+    };
+  }
+
+  const pointsAdded = QUIZ_CORRECT_POINTS;
+  const nextPoints = record.points + pointsAdded;
+  const goalJustReached =
+    record.points < GOAL_POINTS_TARGET && nextPoints >= GOAL_POINTS_TARGET;
+
+  const finalAchievement = goalJustReached
+    ? 'الوصول إلى هدف ٥٠٠٠ نقطة في زاد المسلم'
+    : achievementLabel;
+
+  const patch: Partial<StoredUserGamification> = {
+    last_achievement_label: finalAchievement,
+    last_achievement_at: now,
+  };
+  if (nextPoints >= GOAL_POINTS_TARGET && !record.goal_5000_reached_at) {
+    patch.goal_5000_reached_at = now;
+  }
+
+  const tx: StoredPointTransaction = {
+    id: crypto.randomUUID(),
+    action_key: 'quiz_correct',
+    label: `إجابة صحيحة في اختبر دينك (${category})`,
+    points: pointsAdded,
+    source_ref: questionId,
+    created_at: now,
+  };
+
+  const nextRecord = await persistGamificationPatchAndTx({
+    sb,
+    source,
+    getLocalStore,
+    saveLocalStore,
+    record,
+    patch,
+    nextPoints,
+    tx,
+  });
+
+  return {
+    awarded: true,
+    pointsAdded,
+    goalJustReached,
+    record: nextRecord,
+    source,
+  };
+}
+
 
 export async function claimFriendReferral(params: {
   sb: SupabaseClient | null;

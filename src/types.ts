@@ -55,6 +55,7 @@ export const CATEGORIES: Array<'الكل' | ContentCategory> = [
 export type AppTab =
   | 'الرئيسية'
   | 'القرآن'
+  | 'اختبر دينك'
   | 'المكتبة'
   | 'المفضلة'
   | 'الإشعارات'
@@ -501,6 +502,13 @@ export interface GamificationSummary {
   next_badge_title: string | null;
   points_to_next_badge: number;
   progress_percent: number;
+  goal_target: number;
+  goal_progress_percent: number;
+  points_to_goal: number;
+  goal_reached: boolean;
+  goal_5000_reached_at?: string | null;
+  last_achievement_label?: string | null;
+  last_achievement_at?: string | null;
   referral_code: string;
   referred_by: string | null;
   referrals_count: number;
@@ -509,5 +517,131 @@ export interface GamificationSummary {
   push_bonus_awarded: boolean;
   transactions: PointTransaction[];
   leaderboard: LeaderboardEntry[];
+  source: 'supabase' | 'server-store';
+}
+
+// ============================================================================
+// أنواع وثوابت قسم «اختبر دينك» (1000 سؤال + تحدي 25 سؤال يومياً)
+// ============================================================================
+
+export type QuizCategory =
+  | 'القرآن الكريم وعلومه'
+  | 'تفسير القرآن ومعاني الآيات'
+  | 'الحديث النبوي'
+  | 'السيرة النبوية'
+  | 'الصحابة والتابعون'
+  | 'العقيدة والتوحيد'
+  | 'الفقه وأحكام العبادات'
+  | 'الأنبياء والقصص القرآني'
+  | 'الأخلاق والآداب الإسلامية'
+  | 'التاريخ الإسلامي والمعلومات الدينية العامة';
+
+export type QuizDifficulty = 'سهل' | 'متوسط' | 'متقدم';
+
+export const QUIZ_CATEGORIES: QuizCategory[] = [
+  'القرآن الكريم وعلومه',
+  'تفسير القرآن ومعاني الآيات',
+  'الحديث النبوي',
+  'السيرة النبوية',
+  'الصحابة والتابعون',
+  'العقيدة والتوحيد',
+  'الفقه وأحكام العبادات',
+  'الأنبياء والقصص القرآني',
+  'الأخلاق والآداب الإسلامية',
+  'التاريخ الإسلامي والمعلومات الدينية العامة',
+];
+
+export interface ClientQuizQuestion {
+  id: string;
+  order: number;
+  category: QuizCategory;
+  difficulty: QuizDifficulty;
+  question: string;
+  options: [string, string, string, string];
+  answered: boolean;
+  selectedIndex?: 0 | 1 | 2 | 3;
+  isCorrect?: boolean;
+  pointsAwarded?: number;
+  answeredAt?: string;
+  correctIndex?: 0 | 1 | 2 | 3;
+  explanation?: string;
+  wrongOptionsNote?: string | null;
+  reference?: string;
+}
+
+export interface ClientDailyQuizState {
+  dayDate: string;
+  timezone: 'Africa/Cairo';
+  dailyTarget: number;
+  status: 'not_started' | 'in_progress' | 'completed';
+  statusArabic: 'لم تبدأ' | 'مستمر' | 'اكتمل تحدي اليوم';
+  answeredCount: number;
+  correctCount: number;
+  wrongCount: number;
+  todayPointsEarned: number;
+  currentQuestionIndex: number;
+  completedAt: string | null;
+  completionMessage: string | null;
+  questions: ClientQuizQuestion[];
+  stats: {
+    totalAnsweredEver: number;
+    totalCorrectEver: number;
+    totalBankActive: number;
+  };
+  source: 'supabase' | 'server-store';
+}
+
+export interface QuizAnswerResponse {
+  ok: boolean;
+  alreadyAnswered: boolean;
+  isCorrect: boolean;
+  pointsAwarded: number;
+  feedbackTitle: string;
+  correctIndex: 0 | 1 | 2 | 3;
+  explanation: string;
+  wrongOptionsNote: string | null;
+  reference: string;
+  dailyCompleted: boolean;
+  goalJustReached: boolean;
+  daily: ClientDailyQuizState;
+  summary: GamificationSummary;
+}
+
+export interface AdminQuizQuestion {
+  id: string;
+  seed_key: string | null;
+  category: QuizCategory;
+  difficulty: QuizDifficulty;
+  question: string;
+  options: [string, string, string, string];
+  correct_index: 0 | 1 | 2 | 3;
+  explanation: string;
+  wrong_options_note: string | null;
+  reference: string;
+  is_active: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface AdminQuizAnalytics {
+  totalQuestions: number;
+  activeQuestions: number;
+  disabledQuestions: number;
+  totalParticipants: number;
+  totalAnswersEver: number;
+  totalCorrectEver: number;
+  accuracyPercent: number;
+  todayCompletions: number;
+  todayActiveUsers: number;
+  goal5000Achievers: number;
+  byCategory: Record<string, { total: number; active: number }>;
+  recentParticipants: Array<{
+    userId: string;
+    displayName: string;
+    totalPoints: number;
+    answeredToday: number;
+    correctToday: number;
+    status: string;
+  }>;
   source: 'supabase' | 'server-store';
 }

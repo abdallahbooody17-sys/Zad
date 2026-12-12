@@ -7,7 +7,7 @@ import {
   Gift,
   LoaderCircle,
   Share2,
-  Sparkles,
+  Target,
   Trophy,
   UserPlus,
   UserRound,
@@ -17,7 +17,6 @@ import type { GamificationSummary } from '../types';
 interface PointsAndReferralCardProps {
   summary: GamificationSummary | null;
   loading: boolean;
-  onClaimDailyCheckin: () => Promise<void>;
   onClaimReferral: (code: string) => Promise<boolean>;
   onNotifyToast: (msg: string) => void;
 }
@@ -25,12 +24,10 @@ interface PointsAndReferralCardProps {
 export const PointsAndReferralCard: React.FC<PointsAndReferralCardProps> = ({
   summary,
   loading,
-  onClaimDailyCheckin,
   onClaimReferral,
   onNotifyToast,
 }) => {
   const [friendCodeInput, setFriendCodeInput] = useState('');
-  const [claimingCheckin, setClaimingCheckin] = useState(false);
   const [claimingRef, setClaimingRef] = useState(false);
   const [copiedType, setCopiedType] = useState<'code' | 'link' | null>(null);
   const [showAllTx, setShowAllTx] = useState(false);
@@ -77,15 +74,6 @@ export const PointsAndReferralCard: React.FC<PointsAndReferralCardProps> = ({
       }
     }
     await copyText(shareText, 'link', 'تم نسخ رسالة ورابط الدعوة لمشاركتها مع أصدقائك!');
-  }
-
-  async function handleCheckinClick() {
-    setClaimingCheckin(true);
-    try {
-      await onClaimDailyCheckin();
-    } finally {
-      setClaimingCheckin(false);
-    }
   }
 
   async function handleReferralSubmit(e: React.FormEvent) {
@@ -152,6 +140,37 @@ export const PointsAndReferralCard: React.FC<PointsAndReferralCardProps> = ({
           </div>
         </div>
 
+        {/* هدف 5000 نقطة */}
+        <div className="rounded-[14px] border border-[#2d382d] bg-[#0b100e] p-3 space-y-1.5">
+          <div className="flex items-center justify-between text-[11px]">
+            <span className="flex items-center gap-1.5 text-[#f0d89d] font-semibold">
+              <Target size={13} className="text-[#c9ad72]" />
+              <span>الهدف الكبير: {summary.goal_target ?? 5000} نقطة</span>
+            </span>
+            <span className="text-[#55c69a] font-bold tabular-nums">
+              {summary.points} / {summary.goal_target ?? 5000} ({summary.goal_progress_percent ?? 0}%)
+            </span>
+          </div>
+          <div className="w-full h-2 rounded-full bg-[#060807] border border-[#222d26] overflow-hidden">
+            <div
+              className="h-full rounded-full bg-gradient-to-l from-[#e0bc66] to-[#55c69a] transition-all duration-500"
+              style={{ width: `${summary.goal_progress_percent ?? 0}%` }}
+            />
+          </div>
+          <p className="text-[10px] text-[#8d9d93]">
+            {summary.goal_reached
+              ? 'مبارك! حققت هدف ٥٠٠٠ نقطة ويستمر رصيدك في الزيادة مع كل إنجاز.'
+              : `متبقي ${summary.points_to_goal ?? Math.max(0, 5000 - summary.points)} نقطة لتحقيق الهدف.`}
+          </p>
+        </div>
+
+        {summary.last_achievement_label && (
+          <div className="rounded-[12px] border border-[#283a30] bg-[#0d1511] px-3 py-2 flex items-center gap-2 text-[11px] text-[#cbe3d5]">
+            <Trophy size={14} className="text-[#c9ad72] shrink-0" />
+            <span className="truncate">آخر إنجاز: {summary.last_achievement_label}</span>
+          </div>
+        )}
+
         <div className="grid grid-cols-2 gap-2">
           <div className="rounded-[13px] border border-[#223029] bg-[#0d1310] p-2.5 flex items-center gap-2.5">
             <Flame size={17} className="text-[#c9ad72] shrink-0" />
@@ -173,25 +192,9 @@ export const PointsAndReferralCard: React.FC<PointsAndReferralCardProps> = ({
           </div>
         </div>
 
-        {summary.can_claim_daily_checkin && (
-          <button
-            type="button"
-            disabled={claimingCheckin}
-            onClick={() => void handleCheckinClick()}
-            className="w-full min-h-[44px] rounded-[12px] bg-gradient-to-l from-[#247656] to-[#3ca77a] text-white text-[12px] font-bold flex items-center justify-center gap-2 shadow-[0_8px_20px_rgba(29,118,88,0.28)]"
-          >
-            {claimingCheckin ? (
-              <LoaderCircle size={15} className="animate-spin" />
-            ) : (
-              <Sparkles size={15} />
-            )}
-            <span>استلم مكافأة الحضور اليومي (+10 نقاط)</span>
-          </button>
-        )}
-
         <div className="rounded-[12px] border border-[#1d2822] bg-[#0a0f0d] p-3 text-[11px] text-[#9eb0a5] leading-[1.85]">
           <strong className="block text-[#d7e2db] mb-1">طرق كسب النقاط:</strong>
-          <span>• الحضور اليومي: +10 · ورد القرآن اليومي: +10 · كل 33 تسبيحة: +5 · تفعيل الإشعارات: +20 · دعوة صديق: +50 لك و+25 لصديقك.</span>
+          <span>• كل إجابة صحيحة في اختبر دينك: +10 · ورد القرآن اليومي: +10 · كل 33 تسبيحة: +5 · تفعيل الإشعارات: +20 · دعوة صديق: +50 لك و+25 لصديقك.</span>
         </div>
       </div>
 

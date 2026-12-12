@@ -47,6 +47,7 @@ import {
   awardGamificationAction,
   claimFriendReferral,
   computeBadgeProgress,
+  computeGoalProgress,
   ensureUserGamification,
   getCairoDateString,
   getLeaderboard,
@@ -54,6 +55,18 @@ import {
   type GamificationActionType,
   type GamificationStore,
 } from './gamification.ts';
+import {
+  adminBulkImportQuizQuestions,
+  adminCreateQuizQuestion,
+  adminDeleteOrDeactivateQuizQuestion,
+  adminGetQuizAnalytics,
+  adminListQuizQuestions,
+  adminToggleQuizQuestion,
+  adminUpdateQuizQuestion,
+  getDailyQuizState,
+  submitQuizAnswer,
+  type QuizStore,
+} from './quiz.ts';
 
 export type ContentCategory =
   | 'أدعية'
@@ -173,6 +186,12 @@ let memoryAppSettings: AppPublicSettings = {
 };
 let memoryGamificationStore: GamificationStore = {
   users: {},
+};
+let memoryQuizStore: QuizStore = {
+  seeded: false,
+  questions: [],
+  answers: [],
+  dailyProgress: [],
 };
 
 function resolveStorePath(filename: string): string {
@@ -375,6 +394,23 @@ function getGamificationStore(): GamificationStore {
 function saveGamificationStore(next: GamificationStore): void {
   memoryGamificationStore = next;
   writeJsonStore('gamification-store.json', next);
+}
+
+function getQuizStore(): QuizStore {
+  const loaded = readJsonStore<Partial<QuizStore>>('quiz-store.json', memoryQuizStore);
+  const normalized: QuizStore = {
+    seeded: Boolean(loaded?.seeded),
+    questions: Array.isArray(loaded?.questions) ? loaded.questions : [],
+    answers: Array.isArray(loaded?.answers) ? loaded.answers : [],
+    dailyProgress: Array.isArray(loaded?.dailyProgress) ? loaded.dailyProgress : [],
+  };
+  memoryQuizStore = normalized;
+  return normalized;
+}
+
+function saveQuizStore(next: QuizStore): void {
+  memoryQuizStore = next;
+  writeJsonStore('quiz-store.json', next);
 }
 
 function validateAndNormalizeAvatarDataUrl(raw: unknown): string | null {
@@ -1865,7 +1901,7 @@ export function createApiRouter(): express.Router {
       currentUserId: user.userId,
     });
     const badge = computeBadgeProgress(record.points);
-    const today = getCairoDateString();
+    const goal = computeGoalProgress(record.points);
 
     return {
       points: record.points,
@@ -1873,11 +1909,18 @@ export function createApiRouter(): express.Router {
       next_badge_title: badge.next_badge_title,
       points_to_next_badge: badge.points_to_next_badge,
       progress_percent: badge.progress_percent,
+      goal_target: goal.goal_target,
+      goal_progress_percent: goal.goal_progress_percent,
+      points_to_goal: goal.points_to_goal,
+      goal_reached: goal.goal_reached,
+      goal_5000_reached_at: record.goal_5000_reached_at ?? null,
+      last_achievement_label: record.last_achievement_label ?? null,
+      last_achievement_at: record.last_achievement_at ?? null,
       referral_code: record.referral_code,
       referred_by: record.referred_by,
       referrals_count: record.referrals_count,
       streak_days: record.streak_days,
-      can_claim_daily_checkin: record.last_checkin_date !== today,
+      can_claim_daily_checkin: false,
       push_bonus_awarded: record.push_bonus_awarded,
       transactions: record.transactions,
       leaderboard,
@@ -1973,6 +2016,270 @@ export function createApiRouter(): express.Router {
       pointsAdded: outcome.pointsAdded,
       summary,
     });
+  });
+
+  // ============================================================================
+  // «اختبر دينك» Daily Islamic Quiz & Admin Question Bank Routes
+  // ============================================================================
+
+  router.get('/quiz/daily', async (req: Request, res: Response) => {
+    const sb = getSupabaseAdminClient();
+    const authUser = await resolveAuthenticatedUser(req, sb);
+    if (!authUser) {
+      res.status(401).json({ error: 'يرجى تسجيل الدخول لبدء تحدي اختبر دينك.' });
+      return;
+    }
+
+    try {
+      const [daily, summary] = await Promise.all([
+        getDailyQuizState({
+          sb,
+          getQuizStore,
+          saveQuizStore,
+          userId: authUser.userId,
+        }),
+        buildGamificationResponse(sb, authUser),
+      ]);
+      res.json({ daily, summary });
+    } catch {
+      res.status(500).json({ error: 'تعذر تحميل أسئلة تحدي اليوم.' });
+    }
+  });
+
+  router.post('/quiz/answer', async (req: Request, res: Response) => {
+    const sb = getSupabaseAdminClient();
+    const authUser = await resolveAuthenticatedUser(req, sb);
+    if (!authUser) {
+      res.status(401).json({ error: 'يرجى تسجيل الدخول للإجابة عن الأسئلة.' });
+      return;
+    }
+
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<
+      string,
+      unknown
+    >;
+    const questionId = typeof body.questionId === 'string' ? body.questionId.trim() : '';
+    const selectedIndex = Number(body.selectedIndex);
+
+    if (!questionId || ![0, 1, 2, 3].includes(selectedIndex)) {
+      res.status(400).json({ error: 'بيانات الإجابة غير مكتملة أو غير صالحة.' });
+      return;
+    }
+
+    try {
+      const outcome = await submitQuizAnswer({
+        sb,
+        getQuizStore,
+        saveQuizStore,
+        getGamificationStore,
+        saveGamificationStore,
+        userId: authUser.userId,
+        displayName: authUser.displayName,
+        avatarUrl: authUser.avatarUrl,
+        questionId,
+        selectedIndex,
+      });
+
+      const summary = await buildGamificationResponse(sb, authUser);
+      res.json({
+        ok: true,
+        alreadyAnswered: outcome.alreadyAnswered,
+        isCorrect: outcome.isCorrect,
+        pointsAwarded: outcome.pointsAwarded,
+        feedbackTitle: outcome.feedbackTitle,
+        correctIndex: outcome.correctIndex,
+        explanation: outcome.explanation,
+        wrongOptionsNote: outcome.wrongOptionsNote,
+        reference: outcome.reference,
+        dailyCompleted: outcome.dailyCompleted,
+        goalJustReached: outcome.goalJustReached,
+        daily: outcome.daily,
+        summary,
+      });
+    } catch (err: unknown) {
+      const status =
+        err && typeof err === 'object' && 'httpStatus' in err
+          ? Number((err as { httpStatus?: number }).httpStatus) || 400
+          : 500;
+      const message =
+        err instanceof Error ? err.message : 'تعذر تسجيل إجابتك حالياً.';
+      res.status(status).json({ error: message });
+    }
+  });
+
+  router.get('/admin/quiz/questions', requireAdmin, async (req: Request, res: Response) => {
+    const sb = getSupabaseAdminClient();
+    try {
+      const data = await adminListQuizQuestions({
+        sb,
+        getQuizStore,
+        saveQuizStore,
+        category: typeof req.query.category === 'string' ? req.query.category : undefined,
+        difficulty:
+          typeof req.query.difficulty === 'string' ? req.query.difficulty : undefined,
+        status: typeof req.query.status === 'string' ? req.query.status : undefined,
+        search: typeof req.query.search === 'string' ? req.query.search : undefined,
+        page: req.query.page ? Number(req.query.page) : 1,
+        limit: req.query.limit ? Number(req.query.limit) : 20,
+      });
+      res.json(data);
+    } catch {
+      res.status(500).json({ error: 'تعذر تحميل بنك الأسئلة.' });
+    }
+  });
+
+  router.post('/admin/quiz/questions', requireAdmin, async (req: Request, res: Response) => {
+    const sb = getSupabaseAdminClient();
+    try {
+      const result = await adminCreateQuizQuestion({
+        sb,
+        getQuizStore,
+        saveQuizStore,
+        input: req.body,
+      });
+      res.status(201).json(result);
+    } catch (err: unknown) {
+      const status =
+        err && typeof err === 'object' && 'httpStatus' in err
+          ? Number((err as { httpStatus?: number }).httpStatus) || 400
+          : 500;
+      res.status(status).json({
+        error: err instanceof Error ? err.message : 'تعذر إضافة السؤال.',
+      });
+    }
+  });
+
+  router.put('/admin/quiz/questions/:id', requireAdmin, async (req: Request, res: Response) => {
+    const sb = getSupabaseAdminClient();
+    const id = String(req.params.id || '').trim();
+    if (!id) {
+      res.status(400).json({ error: 'معرف السؤال غير صالح.' });
+      return;
+    }
+    try {
+      const result = await adminUpdateQuizQuestion({
+        sb,
+        getQuizStore,
+        saveQuizStore,
+        id,
+        input: req.body,
+      });
+      res.json(result);
+    } catch (err: unknown) {
+      const status =
+        err && typeof err === 'object' && 'httpStatus' in err
+          ? Number((err as { httpStatus?: number }).httpStatus) || 400
+          : 500;
+      res.status(status).json({
+        error: err instanceof Error ? err.message : 'تعذر تعديل السؤال.',
+      });
+    }
+  });
+
+  router.patch(
+    '/admin/quiz/questions/:id/toggle',
+    requireAdmin,
+    async (req: Request, res: Response) => {
+      const sb = getSupabaseAdminClient();
+      const id = String(req.params.id || '').trim();
+      if (!id) {
+        res.status(400).json({ error: 'معرف السؤال غير صالح.' });
+        return;
+      }
+      try {
+        const isActive =
+          req.body && typeof (req.body as Record<string, unknown>).is_active === 'boolean'
+            ? ((req.body as Record<string, unknown>).is_active as boolean)
+            : undefined;
+        const result = await adminToggleQuizQuestion({
+          sb,
+          getQuizStore,
+          saveQuizStore,
+          id,
+          isActive,
+        });
+        res.json(result);
+      } catch (err: unknown) {
+        const status =
+          err && typeof err === 'object' && 'httpStatus' in err
+            ? Number((err as { httpStatus?: number }).httpStatus) || 400
+            : 500;
+        res.status(status).json({
+          error: err instanceof Error ? err.message : 'تعذر تغيير حالة السؤال.',
+        });
+      }
+    }
+  );
+
+  router.delete(
+    '/admin/quiz/questions/:id',
+    requireAdmin,
+    async (req: Request, res: Response) => {
+      const sb = getSupabaseAdminClient();
+      const id = String(req.params.id || '').trim();
+      if (!id) {
+        res.status(400).json({ error: 'معرف السؤال غير صالح.' });
+        return;
+      }
+      try {
+        const result = await adminDeleteOrDeactivateQuizQuestion({
+          sb,
+          getQuizStore,
+          saveQuizStore,
+          id,
+        });
+        res.json(result);
+      } catch (err: unknown) {
+        const status =
+          err && typeof err === 'object' && 'httpStatus' in err
+            ? Number((err as { httpStatus?: number }).httpStatus) || 400
+            : 500;
+        res.status(status).json({
+          error: err instanceof Error ? err.message : 'تعذر حذف السؤال.',
+        });
+      }
+    }
+  );
+
+  router.post('/admin/quiz/import', requireAdmin, async (req: Request, res: Response) => {
+    const sb = getSupabaseAdminClient();
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<
+      string,
+      unknown
+    >;
+    const items = Array.isArray(body.items) ? body.items : Array.isArray(req.body) ? req.body : [];
+    try {
+      const result = await adminBulkImportQuizQuestions({
+        sb,
+        getQuizStore,
+        saveQuizStore,
+        items,
+      });
+      res.status(201).json(result);
+    } catch (err: unknown) {
+      const status =
+        err && typeof err === 'object' && 'httpStatus' in err
+          ? Number((err as { httpStatus?: number }).httpStatus) || 400
+          : 500;
+      res.status(status).json({
+        error: err instanceof Error ? err.message : 'تعذر استيراد الأسئلة.',
+      });
+    }
+  });
+
+  router.get('/admin/quiz/analytics', requireAdmin, async (_req: Request, res: Response) => {
+    const sb = getSupabaseAdminClient();
+    try {
+      const analytics = await adminGetQuizAnalytics({
+        sb,
+        getQuizStore,
+        saveQuizStore,
+        getGamificationStore,
+      });
+      res.json(analytics);
+    } catch {
+      res.status(500).json({ error: 'تعذر تحميل إحصائيات اختبر دينك.' });
+    }
   });
 
   // Optional Supabase instant-confirm signup helper when SUPABASE_SERVICE_ROLE_KEY is configured

@@ -12,6 +12,7 @@ import {
   ChevronRight,
   Flame,
   Heart,
+  HelpCircle,
   House,
   LoaderCircle,
   LogOut,
@@ -21,7 +22,9 @@ import {
   Settings,
   ShieldCheck,
   Sparkles,
+  Target,
   Trash2,
+  Trophy,
   UserRound,
   X,
 } from 'lucide-react';
@@ -36,6 +39,7 @@ import { PostReaderModal } from './components/PostReaderModal';
 import { PrayerAndDateBanner } from './components/PrayerAndDateBanner';
 import { PWAInstallButton } from './components/PWAInstallButton';
 import { QuranSection } from './components/quran/QuranSection';
+import { QuizSection } from './components/quiz/QuizSection';
 import { useWebPush } from './hooks/useWebPush';
 import { isSupabaseConfigured, supabase } from './lib/supabase';
 import {
@@ -46,6 +50,7 @@ import {
 import {
   CATEGORIES,
   type AppTab,
+  type ClientDailyQuizState,
   type ContentCategory,
   type GamificationSummary,
   type Notice,
@@ -108,6 +113,8 @@ export default function App() {
     null
   );
   const [gamificationLoading, setGamificationLoading] = useState(false);
+  const [dailyQuiz, setDailyQuiz] = useState<ClientDailyQuizState | null>(null);
+  const [dailyQuizLoading, setDailyQuizLoading] = useState(false);
 
   const [loading, setLoading] = useState(true);
   const [toast, setToast] = useState<string | null>(null);
@@ -123,7 +130,6 @@ export default function App() {
   const avatarInputRef = useRef<HTMLInputElement>(null);
   const knownNoticeIdsRef = useRef<Set<string>>(new Set());
   const noticesInitializedRef = useRef(false);
-  const autoCheckinUserRef = useRef<string | null>(null);
 
   const webPush = useWebPush(sessionUser?.phone || sessionUser?.id || null);
 
@@ -616,6 +622,9 @@ export default function App() {
           });
         }
         setTab('القرآن');
+      } else if (tabParam === 'quiz') {
+        setShowNotificationSettings(false);
+        setTab('اختبر دينك');
       } else if (tabParam === 'library') {
         setShowNotificationSettings(false);
         setTab('المكتبة');
@@ -815,7 +824,7 @@ export default function App() {
     setSessionUser(null);
     setProfile(null);
     setGamification(null);
-    autoCheckinUserRef.current = null;
+    setDailyQuiz(null);
     noticesInitializedRef.current = false;
     knownNoticeIdsRef.current = new Set();
     setTab('الرئيسية');
@@ -937,41 +946,38 @@ export default function App() {
       if (res.ok) {
         const data = (await res.json()) as GamificationSummary;
         setGamification(data);
-        if (
-          data.can_claim_daily_checkin &&
-          autoCheckinUserRef.current !== sessionUser.id
-        ) {
-          autoCheckinUserRef.current = sessionUser.id;
-          const checkinRes = await fetch('/api/gamification/action', {
-            method: 'POST',
-            credentials: 'same-origin',
-            headers: {
-              'Content-Type': 'application/json',
-              ...headers,
-            },
-            body: JSON.stringify({ action: 'daily_checkin' }),
-          });
-          if (checkinRes.ok) {
-            const payload = (await checkinRes.json()) as {
-              awarded?: boolean;
-              message?: string;
-              summary?: GamificationSummary;
-            };
-            if (payload.summary) {
-              setGamification(payload.summary);
-            }
-            if (payload.awarded && payload.message) {
-              showToast(payload.message);
-            }
-          }
-        }
       }
     } catch {
       // Non-fatal
     } finally {
       setGamificationLoading(false);
     }
-  }, [sessionUser, getUserAuthHeaders, showToast]);
+  }, [sessionUser, getUserAuthHeaders]);
+
+  const loadDailyQuiz = useCallback(async () => {
+    if (!sessionUser) return;
+    setDailyQuizLoading(true);
+    try {
+      const headers = await getUserAuthHeaders();
+      const res = await fetch('/api/quiz/daily', {
+        credentials: 'same-origin',
+        cache: 'no-store',
+        headers,
+      });
+      if (res.ok) {
+        const data = (await res.json()) as {
+          daily?: ClientDailyQuizState;
+          summary?: GamificationSummary;
+        };
+        if (data.daily) setDailyQuiz(data.daily);
+        if (data.summary) setGamification(data.summary);
+      }
+    } catch {
+      // Non-fatal
+    } finally {
+      setDailyQuizLoading(false);
+    }
+  }, [sessionUser, getUserAuthHeaders]);
 
   const triggerGamificationAction = useCallback(
     async (
@@ -1133,7 +1139,8 @@ export default function App() {
   useEffect(() => {
     if (!sessionUser) return;
     void loadGamification();
-  }, [sessionUser, loadGamification]);
+    void loadDailyQuiz();
+  }, [sessionUser, loadGamification, loadDailyQuiz]);
 
   // Keep posts & admin updates/duas/notices live across all users automatically
   useEffect(() => {
@@ -1193,10 +1200,13 @@ export default function App() {
     ) {
       void loadContent();
     }
+    if (tab === 'الرئيسية' || tab === 'اختبر دينك') {
+      void loadDailyQuiz();
+    }
     if (tab === 'الرئيسية') {
       refreshContinueReading(sessionUser.id);
     }
-  }, [tab, sessionUser, loadContent, refreshContinueReading]);
+  }, [tab, sessionUser, loadContent, loadDailyQuiz, refreshContinueReading]);
 
   async function adminFetch(url: string, init: RequestInit = {}) {
     const baseHeaders = await getAdminHeaders();
@@ -1517,16 +1527,17 @@ export default function App() {
     icon: React.ReactNode;
     badge?: number;
   }> = [
-    { name: 'الرئيسية', icon: <House size={19} /> },
-    { name: 'القرآن', icon: <BookText size={19} /> },
-    { name: 'المكتبة', icon: <BookOpen size={19} /> },
-    { name: 'المفضلة', icon: <Heart size={19} /> },
+    { name: 'الرئيسية', icon: <House size={18} /> },
+    { name: 'القرآن', icon: <BookText size={18} /> },
+    { name: 'اختبر دينك', icon: <HelpCircle size={18} /> },
+    { name: 'المكتبة', icon: <BookOpen size={18} /> },
+    { name: 'المفضلة', icon: <Heart size={18} /> },
     {
       name: 'الإشعارات',
-      icon: <Bell size={19} />,
+      icon: <Bell size={18} />,
       badge: unreadNoticesCount > 0 ? unreadNoticesCount : undefined,
     },
-    { name: 'حسابي', icon: <UserRound size={19} /> },
+    { name: 'حسابي', icon: <UserRound size={18} /> },
   ];
 
   return (
@@ -1742,6 +1753,124 @@ export default function App() {
                     </div>
                   );
                 })()}
+              </section>
+
+              {/* بطاقة «اختبر دينك» وتحدي الـ 25 سؤالاً اليومي + هدف 5000 نقطة */}
+              <section
+                aria-label="اختبر دينك"
+                className="rounded-[22px] border border-[#2f5b46] bg-gradient-to-b from-[#13261d] via-[#0f1713] to-[#0c110f] p-4 space-y-3.5"
+              >
+                <div className="flex items-start justify-between gap-2.5">
+                  <div className="flex items-start gap-2.5 min-w-0">
+                    <span className="w-10 h-10 rounded-[13px] bg-[#1b3d2d] border border-[#3a7558] text-[#55c69a] grid place-items-center shrink-0">
+                      <HelpCircle size={20} />
+                    </span>
+                    <div className="min-w-0">
+                      <h2 className="text-[16px] font-bold text-[#f1f2ec]">
+                        اختبر دينك
+                      </h2>
+                      <p className="text-[11px] text-[#9eb4a7] leading-[1.6] mt-0.5">
+                        25 سؤالًا كل يوم.. زِد علمك وارفع رصيدك من الحسنات
+                      </p>
+                    </div>
+                  </div>
+
+                  <span
+                    className={`shrink-0 px-2.5 py-1 rounded-[9px] border text-[10px] font-bold ${
+                      dailyQuiz?.status === 'completed'
+                        ? 'border-[#3e7356] bg-[#163124] text-[#83d2a7]'
+                        : dailyQuiz?.status === 'in_progress'
+                        ? 'border-[#614e25] bg-[#241d0f] text-[#f0d89d]'
+                        : 'border-[#26352d] bg-[#111915] text-[#9cb0a4]'
+                    }`}
+                  >
+                    {dailyQuiz?.statusArabic || 'لم تبدأ'}
+                  </span>
+                </div>
+
+                {/* التقدم اليومي X / 25 */}
+                <div className="space-y-1.5">
+                  <div className="flex items-center justify-between text-[11px]">
+                    <span className="text-[#c6d3cb] font-medium">
+                      تقدم اليوم:{' '}
+                      <b className="text-[#f1f2ec] tabular-nums">
+                        {toArDigits(dailyQuiz?.answeredCount ?? 0)} /{' '}
+                        {toArDigits(dailyQuiz?.dailyTarget ?? 25)}
+                      </b>
+                    </span>
+                    <span className="text-[#55c69a] font-bold tabular-nums">
+                      صحيح: {toArDigits(dailyQuiz?.correctCount ?? 0)} · +
+                      {toArDigits(dailyQuiz?.todayPointsEarned ?? 0)} نقطة
+                    </span>
+                  </div>
+                  <div className="w-full h-2 rounded-full bg-[#080c0a] border border-[#1f2d26] overflow-hidden">
+                    <div
+                      className="h-full rounded-full bg-gradient-to-l from-[#3ca77a] to-[#55c69a] transition-all duration-300"
+                      style={{
+                        width: `${
+                          dailyQuiz && dailyQuiz.dailyTarget > 0
+                            ? Math.round(
+                                (dailyQuiz.answeredCount / dailyQuiz.dailyTarget) * 100
+                              )
+                            : 0
+                        }%`,
+                      }}
+                    />
+                  </div>
+                </div>
+
+                {/* نقاط المستخدم + هدف 5000 نقطة */}
+                {gamification && (
+                  <div className="rounded-[14px] border border-[#2a382e] bg-[#0a100d] p-3 space-y-1.5">
+                    <div className="flex items-center justify-between text-[11px]">
+                      <span className="flex items-center gap-1.5 text-[#f0d89d] font-semibold">
+                        <Target size={13} className="text-[#c9ad72]" />
+                        <span>هدف ٥٠٠٠ نقطة</span>
+                      </span>
+                      <span className="text-[#c9ad72] font-bold tabular-nums">
+                        {toArDigits(gamification.points)} / {toArDigits(gamification.goal_target ?? 5000)} (
+                        {toArDigits(gamification.goal_progress_percent ?? 0)}%)
+                      </span>
+                    </div>
+                    <div className="w-full h-1.5 rounded-full bg-[#060908] overflow-hidden">
+                      <div
+                        className="h-full rounded-full bg-gradient-to-l from-[#e0bc66] to-[#55c69a] transition-all duration-500"
+                        style={{ width: `${gamification.goal_progress_percent ?? 0}%` }}
+                      />
+                    </div>
+                  </div>
+                )}
+
+                {/* آخر إنجاز للمستخدم */}
+                <div className="rounded-[12px] border border-[#223128] bg-[#0b120f] px-3 py-2 flex items-center gap-2 text-[11px] text-[#bfd2c6]">
+                  <Trophy size={14} className="text-[#c9ad72] shrink-0" />
+                  <span className="truncate">
+                    آخر إنجاز:{' '}
+                    {gamification?.last_achievement_label ||
+                      (dailyQuiz?.stats.totalAnsweredEver
+                        ? `أجبت على ${toArDigits(dailyQuiz.stats.totalAnsweredEver)} سؤالاً في اختبر دينك`
+                        : 'ابدأ أول تحدٍ يومي واكسب +١٠ نقاط لكل إجابة صحيحة')}
+                  </span>
+                </div>
+
+                <div className="grid grid-cols-1 gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setTab('اختبر دينك')}
+                    className="w-full min-h-[46px] rounded-[13px] bg-gradient-to-l from-[#247656] to-[#3ca77a] text-white text-[13px] font-bold flex items-center justify-center gap-2 shadow-[0_8px_22px_rgba(29,118,88,0.28)]"
+                  >
+                    <span>
+                      {dailyQuiz?.status === 'in_progress'
+                        ? `أكمل من حيث توقفت (${toArDigits(
+                            (dailyQuiz.answeredCount || 0) + 1
+                          )}/${toArDigits(dailyQuiz.dailyTarget)})`
+                        : dailyQuiz?.status === 'completed'
+                        ? 'عرض نتيجة ومراجعة تحدي اليوم'
+                        : 'ابدأ تحدي اليوم'}
+                    </span>
+                    <ChevronLeft size={16} />
+                  </button>
+                </div>
               </section>
 
               {gamification && (
@@ -2316,9 +2445,6 @@ export default function App() {
               <PointsAndReferralCard
                 summary={gamification}
                 loading={gamificationLoading}
-                onClaimDailyCheckin={() =>
-                  triggerGamificationAction('daily_checkin')
-                }
                 onClaimReferral={handleClaimReferralCode}
                 onNotifyToast={showToast}
               />
@@ -2415,6 +2541,21 @@ export default function App() {
             </section>
           )}
 
+          {tab === 'اختبر دينك' && (
+            <QuizSection
+              daily={dailyQuiz}
+              loading={dailyQuizLoading}
+              summary={gamification}
+              getAuthHeaders={getUserAuthHeaders}
+              onRefreshDaily={loadDailyQuiz}
+              onUpdateQuizState={(nextDaily, nextSummary) => {
+                setDailyQuiz(nextDaily);
+                setGamification(nextSummary);
+              }}
+              onNotifyToast={showToast}
+            />
+          )}
+
           {tab === 'القرآن' && (
             <QuranSection
               userKey={sessionUser.id}
@@ -2462,7 +2603,7 @@ export default function App() {
 
         <nav
           aria-label="التنقل الرئيسي"
-          className="fixed bottom-0 left-1/2 -translate-x-1/2 z-30 w-full max-w-[480px] h-16 pb-safe px-1.5 grid grid-cols-6 items-center bg-[#0b0f0d]/92 backdrop-blur-lg border-t border-[#1e2a23]"
+          className="fixed bottom-0 left-1/2 -translate-x-1/2 z-30 w-full max-w-[480px] h-16 pb-safe px-1 grid grid-cols-7 items-center bg-[#0b0f0d]/92 backdrop-blur-lg border-t border-[#1e2a23]"
         >
           {bottomNavItems.map((item) => {
             const active = tab === item.name;
@@ -2486,7 +2627,7 @@ export default function App() {
                     </span>
                   )}
                 </span>
-                <span className="text-[10px] font-medium whitespace-nowrap">
+                <span className="text-[9.5px] font-medium whitespace-nowrap">
                   {item.name}
                 </span>
               </button>

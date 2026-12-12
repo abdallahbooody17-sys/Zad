@@ -9,6 +9,7 @@ import {
   Database,
   Eye,
   EyeOff,
+  HelpCircle,
   History,
   Link2,
   LoaderCircle,
@@ -31,6 +32,7 @@ import {
   type PushLogEntry,
   type PushOverviewResponse,
 } from '../types';
+import { AdminQuizManager } from './AdminQuizManager';
 import { CustomSelectSheet } from './CustomSelectSheet';
 
 interface AdminDashboardProps {
@@ -97,7 +99,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   onDeleteNotice,
 }) => {
   const [adminTab, setAdminTab] = useState<
-    'posts' | 'notices' | 'push' | 'reminders' | 'calendar'
+    'posts' | 'quiz' | 'notices' | 'push' | 'reminders' | 'calendar'
   >('posts');
 
   // Content management state
@@ -614,17 +616,37 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
         <button
           type="button"
+          onClick={() => setAdminTab('quiz')}
+          className={`min-h-[42px] rounded-[11px] text-[12px] font-semibold flex items-center justify-center gap-1.5 transition-colors ${
+            adminTab === 'quiz'
+              ? 'bg-[#1b3b2d] text-[#a7e6c4]'
+              : 'text-[#93a098] hover:text-[#f1f2ec]'
+          }`}
+        >
+          <HelpCircle size={14} />
+          <span>بنك اختبر دينك</span>
+        </button>
+
+        <button
+          type="button"
           onClick={() => setAdminTab('calendar')}
-          className={`col-span-2 min-h-[42px] rounded-[11px] text-[12px] font-semibold flex items-center justify-center gap-1.5 transition-colors ${
+          className={`min-h-[42px] rounded-[11px] text-[12px] font-semibold flex items-center justify-center gap-1.5 transition-colors ${
             adminTab === 'calendar'
               ? 'bg-[#2a2315] border border-[#c9ad72]/70 text-[#f0d89d]'
               : 'text-[#c9ad72]/85 hover:text-[#f0d89d]'
           }`}
         >
           <CalendarDays size={14} />
-          <span>ضبط التاريخ الهجري ({hijriOffset > 0 ? `+${hijriOffset}` : hijriOffset} يوم)</span>
+          <span>التاريخ الهجري ({hijriOffset > 0 ? `+${hijriOffset}` : hijriOffset})</span>
         </button>
       </div>
+
+      {adminTab === 'quiz' && (
+        <AdminQuizManager
+          getAdminHeaders={getAdminHeaders}
+          onNotifyToast={onNotifyToast}
+        />
+      )}
 
       {adminTab === 'posts' && (
         <div className="space-y-4">
