@@ -56,6 +56,7 @@ export type AppTab =
   | 'الرئيسية'
   | 'القرآن'
   | 'اختبر دينك'
+  | 'التذكيرات الإسلامية'
   | 'المكتبة'
   | 'المفضلة'
   | 'الإشعارات'
@@ -725,4 +726,156 @@ export interface AdminUsersResponse {
   totalCount: number;
   diagnostics: AdminSupabaseDiagnostics;
 }
+
+// ============================================================================
+// أنواع وثوابت نظام «التذكيرات الإسلامية التلقائية» المستقل
+// ============================================================================
+
+export type IslamicReminderCategory =
+  | 'morning_adhkar'
+  | 'evening_adhkar'
+  | 'daily_quran'
+  | 'salawat'
+  | 'istighfar'
+  | 'five_prayers';
+
+export type IslamicPrayerSlotKey = 'fajr' | 'dhuhr' | 'asr' | 'maghrib' | 'isha';
+
+export interface IslamicReminderPreferences {
+  user_id: string;
+  master_enabled: boolean;
+  timezone: string;
+  city_key: string | null;
+  city_name: string;
+  latitude: number;
+  longitude: number;
+  calculation_method: number;
+
+  morning_adhkar_enabled: boolean;
+  morning_adhkar_time: string;
+
+  evening_adhkar_enabled: boolean;
+  evening_adhkar_time: string;
+
+  daily_quran_enabled: boolean;
+  daily_quran_time: string;
+
+  salawat_enabled: boolean;
+  salawat_interval_hours: number;
+  salawat_start_time: string;
+
+  istighfar_enabled: boolean;
+  istighfar_interval_hours: number;
+  istighfar_start_time: string;
+
+  prayers_enabled: boolean;
+  fajr_enabled: boolean;
+  dhuhr_enabled: boolean;
+  asr_enabled: boolean;
+  maghrib_enabled: boolean;
+  isha_enabled: boolean;
+
+  created_at?: string;
+  updated_at?: string;
+}
+
+export interface IslamicCalculatedPrayerTimes {
+  localDate: string;
+  timezone: string;
+  calculationMethod: number;
+  methodNameAr: string;
+  cityName: string;
+  fajr: string;
+  dhuhr: string;
+  asr: string;
+  maghrib: string;
+  isha: string;
+  fromCache?: boolean;
+}
+
+export interface IslamicReminderJobView {
+  id: string;
+  dedupe_key: string;
+  reminder_type: IslamicReminderCategory;
+  slot_key: string;
+  local_date: string;
+  timezone: string;
+  scheduled_hhmm: string;
+  scheduled_at_utc: string;
+  title: string;
+  body: string;
+  target_url: string;
+  status: 'pending' | 'processing' | 'sent' | 'skipped' | 'failed';
+  sent_at?: string | null;
+}
+
+export interface IslamicReminderLogView {
+  id: string;
+  dedupe_key: string;
+  reminder_type: IslamicReminderCategory | 'test';
+  slot_key: string;
+  local_date: string;
+  timezone: string;
+  scheduled_hhmm: string;
+  title: string;
+  body: string;
+  devices_targeted: number;
+  devices_sent: number;
+  devices_failed: number;
+  expired_cleaned: number;
+  status: 'sent' | 'partial' | 'no_devices' | 'skipped' | 'failed';
+  error_message?: string | null;
+  sent_at: string;
+}
+
+export interface IslamicReminderStateResponse {
+  preferences: IslamicReminderPreferences;
+  prayerTimes: IslamicCalculatedPrayerTimes | null;
+  todayJobs: IslamicReminderJobView[];
+  recentLogs: IslamicReminderLogView[];
+  activeDevicesCount: number;
+  localClock: {
+    localDate: string;
+    hhmm: string;
+  };
+  source: 'supabase' | 'server-store';
+}
+
+export const ISLAMIC_CALCULATION_METHOD_OPTIONS: Array<{
+  id: number;
+  nameAr: string;
+}> = [
+  { id: 5, nameAr: 'الهيئة المصرية العامة للمساحة' },
+  { id: 4, nameAr: 'جامعة أم القرى — مكة المكرمة' },
+  { id: 3, nameAr: 'رابطة العالم الإسلامي' },
+  { id: 2, nameAr: 'الجمعية الإسلامية لأمريكا الشمالية (ISNA)' },
+  { id: 1, nameAr: 'جامعة العلوم الإسلامية — كراتشي' },
+  { id: 8, nameAr: 'منطقة الخليج' },
+  { id: 9, nameAr: 'دولة الكويت' },
+  { id: 10, nameAr: 'دولة قطر' },
+  { id: 11, nameAr: 'سنغافورة (MUIS)' },
+  { id: 12, nameAr: 'فرنسا (UOIF)' },
+  { id: 13, nameAr: 'تركيا (ديانت)' },
+];
+
+export const ISLAMIC_TIMEZONE_OPTIONS: Array<{
+  value: string;
+  labelAr: string;
+}> = [
+  { value: 'Africa/Cairo', labelAr: 'القاهرة / مصر (Africa/Cairo)' },
+  { value: 'Asia/Riyadh', labelAr: 'مكة والرياض / السعودية (Asia/Riyadh)' },
+  { value: 'Asia/Dubai', labelAr: 'دبي وأبوظبي / الإمارات (Asia/Dubai)' },
+  { value: 'Asia/Kuwait', labelAr: 'الكويت (Asia/Kuwait)' },
+  { value: 'Asia/Qatar', labelAr: 'الدوحة / قطر (Asia/Qatar)' },
+  { value: 'Asia/Amman', labelAr: 'عمّان / الأردن (Asia/Amman)' },
+  { value: 'Asia/Baghdad', labelAr: 'بغداد / العراق (Asia/Baghdad)' },
+  { value: 'Africa/Casablanca', labelAr: 'الرباط / المغرب (Africa/Casablanca)' },
+  { value: 'Africa/Algiers', labelAr: 'الجزائر (Africa/Algiers)' },
+  { value: 'Africa/Tunis', labelAr: 'تونس (Africa/Tunis)' },
+  { value: 'Europe/London', labelAr: 'لندن / بريطانيا (Europe/London)' },
+  { value: 'Europe/Paris', labelAr: 'باريس / أوروبا (Europe/Paris)' },
+  { value: 'Europe/Istanbul', labelAr: 'إسطنبول / تركيا (Europe/Istanbul)' },
+  { value: 'America/New_York', labelAr: 'نيويورك / أمريكا (America/New_York)' },
+];
+
 

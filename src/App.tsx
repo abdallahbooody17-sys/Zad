@@ -31,6 +31,7 @@ import {
 import { AdminDashboard } from './components/AdminDashboard';
 import { AuthScreen } from './components/AuthScreen';
 import { AvatarCropModal } from './components/AvatarCropModal';
+import { IslamicRemindersView } from './components/IslamicRemindersView';
 import { NotificationSettingsView } from './components/NotificationSettingsView';
 import {
   ConnectionStatusBadge,
@@ -990,6 +991,9 @@ export default function App() {
       } else if (tabParam === 'notification-settings') {
         setTab('الإشعارات');
         setShowNotificationSettings(true);
+      } else if (tabParam === 'islamic-reminders') {
+        setShowNotificationSettings(false);
+        setTab('التذكيرات الإسلامية');
       } else if (tabParam === 'account') {
         setShowNotificationSettings(false);
         setTab('حسابي');
@@ -2762,34 +2766,24 @@ export default function App() {
                 </button>
               </section>
 
-              {!webPush.loading && !webPush.isSubscribed && (
-                <section className="rounded-[20px] border border-[#28503c] bg-gradient-to-l from-[#12261d] to-[#0d1411] p-4 flex items-center justify-between gap-3">
-                  <div className="min-w-0 flex-1">
-                    <b className="block text-[13px] font-bold text-[#f1f2ec]">
-                      تذكيرات زاد المسلم اليومية
-                    </b>
-                    <p className="text-[11px] text-[#9eb2a6] leading-[1.6] mt-0.5">
-                      أذكار الصباح والمساء وآيات وتذكير بالصلاة يومياً.
-                    </p>
-                  </div>
-                  <button
-                    type="button"
-                    disabled={webPush.busy}
-                    onClick={async () => {
-                      const res = await handleEnablePushWithPoints();
-                      showToast(res.message);
-                    }}
-                    className="shrink-0 min-h-[42px] px-3.5 rounded-[12px] bg-gradient-to-l from-[#247656] to-[#3ca77a] text-white text-[12px] font-bold flex items-center gap-1.5"
-                  >
-                    {webPush.busy ? (
-                      <LoaderCircle size={14} className="animate-spin" />
-                    ) : (
-                      <BellRing size={14} />
-                    )}
-                    <span>تفعيل</span>
-                  </button>
-                </section>
-              )}
+              <section className="rounded-[20px] border border-[#28503c] bg-gradient-to-l from-[#12261d] to-[#0d1411] p-4 flex items-center justify-between gap-3">
+                <div className="min-w-0 flex-1">
+                  <b className="block text-[13px] font-bold text-[#f1f2ec]">
+                    التذكيرات الإسلامية التلقائية
+                  </b>
+                  <p className="text-[11px] text-[#9eb2a6] leading-[1.6] mt-0.5">
+                    أذكار الصباح والمساء وورد القرآن والصلاة على النبي والاستغفار والصلوات الخمس.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setTab('التذكيرات الإسلامية')}
+                  className="shrink-0 min-h-[42px] px-3.5 rounded-[12px] bg-gradient-to-l from-[#247656] to-[#3ca77a] text-white text-[12px] font-bold flex items-center gap-1.5 whitespace-nowrap"
+                >
+                  <BellRing size={14} />
+                  <span>إدارة التذكيرات</span>
+                </button>
+              </section>
 
               <section className="space-y-3">
                 <div className="flex items-end justify-between">
@@ -3031,14 +3025,25 @@ export default function App() {
                       </h1>
                     </div>
 
-                    <button
-                      type="button"
-                      onClick={() => setShowNotificationSettings(true)}
-                      className="min-h-[38px] px-3 rounded-[11px] border border-[#2a4537] bg-[#122019] text-[#9be0bc] text-[11px] font-semibold flex items-center gap-1.5"
-                    >
-                      <Settings size={14} />
-                      <span>إعدادات الإشعارات</span>
-                    </button>
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => setTab('التذكيرات الإسلامية')}
+                        className="min-h-[38px] px-3 rounded-[11px] border border-[#564726] bg-[#1c170e] text-[#f0d89d] text-[11px] font-semibold flex items-center gap-1.5 whitespace-nowrap"
+                      >
+                        <BellRing size={14} />
+                        <span>التذكيرات الإسلامية</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => setShowNotificationSettings(true)}
+                        className="min-h-[38px] px-3 rounded-[11px] border border-[#2a4537] bg-[#122019] text-[#9be0bc] text-[11px] font-semibold flex items-center gap-1.5 whitespace-nowrap"
+                      >
+                        <Settings size={14} />
+                        <span>الإعدادات</span>
+                      </button>
+                    </div>
                   </div>
 
                   {!webPush.loading && !webPush.isSubscribed && (
@@ -3292,6 +3297,27 @@ export default function App() {
 
               <button
                 type="button"
+                onClick={() => setTab('التذكيرات الإسلامية')}
+                className="w-full flex items-center justify-between gap-3 text-right p-4 rounded-[18px] border border-[#4a3e23] bg-[#14120c] hover:border-[#c9ad72]/60 transition-colors"
+              >
+                <div className="flex items-center gap-3 min-w-0">
+                  <span className="w-10 h-10 rounded-[12px] bg-[#272011] text-[#c9ad72] grid place-items-center shrink-0">
+                    <Sparkles size={18} />
+                  </span>
+                  <div className="min-w-0">
+                    <b className="block text-[13px] font-bold text-[#f4ead5]">
+                      التذكيرات الإسلامية
+                    </b>
+                    <small className="block text-[11px] text-[#9eb0a5] mt-0.5">
+                      أذكار الصباح والمساء، ورد القرآن، الاستغفار، ومواقيت الصلاة التلقائية
+                    </small>
+                  </div>
+                </div>
+                <ChevronLeft size={18} className="text-[#c9ad72] shrink-0" />
+              </button>
+
+              <button
+                type="button"
                 onClick={() => {
                   setTab('الإشعارات');
                   setShowNotificationSettings(true);
@@ -3375,6 +3401,21 @@ export default function App() {
                   silentIfNoAward: true,
                 });
               }}
+            />
+          )}
+
+          {tab === 'التذكيرات الإسلامية' && (
+            <IslamicRemindersView
+              supported={webPush.supported}
+              isIOSNeedsInstall={webPush.isIOSNeedsInstall}
+              permission={webPush.permission}
+              isSubscribed={webPush.isSubscribed}
+              currentEndpoint={webPush.currentEndpoint}
+              pushBusy={webPush.busy}
+              onEnablePush={handleEnablePushWithPoints}
+              getAuthHeaders={getUserAuthHeaders}
+              onNotifyToast={showToast}
+              onBack={() => setTab('الرئيسية')}
             />
           )}
 

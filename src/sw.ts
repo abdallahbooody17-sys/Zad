@@ -107,6 +107,7 @@ const CACHEABLE_API_PATHS = new Set([
   '/api/quiz/offline-pack',
   '/api/gamification/me',
   '/api/auth/session',
+  '/api/islamic-reminders/state',
 ]);
 
 async function getOfflinePageFallback(): Promise<Response | undefined> {

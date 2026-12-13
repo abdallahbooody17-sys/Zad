@@ -73,6 +73,14 @@ import {
   submitQuizAnswer,
   type QuizStore,
 } from './quiz.ts';
+import {
+  getIslamicReminderUserState,
+  getOrCreateUserIslamicPreferences,
+  runIslamicRemindersScheduler,
+  sanitizePreferencesPatch,
+  saveUserIslamicPreferences,
+  sendTestIslamicReminderForUser,
+} from './islamicReminders.ts';
 
 export type ContentCategory =
   | 'أدعية'
@@ -5996,6 +6004,186 @@ export function createApiRouter(): express.Router {
       });
     }
   });
+
+  // ============================================================================
+  // Standalone Automatic Islamic Reminders («التذكيرات الإسلامية») API & Cron
+  // Completely independent of manual admin notifications (`public.notifications`)
+  // ============================================================================
+
+  router.get('/islamic-reminders/state', async (req: Request, res: Response) => {
+    const sb = getSupabaseAdminClient();
+    const authUser = await resolveAuthenticatedUser(req, sb);
+    if (!authUser) {
+      res.status(401).json({
+        error: 'يرجى تسجيل الدخول لإدارة التذكيرات الإسلامية الخاصة بحسابك.',
+      });
+      return;
+    }
+
+    const appSettings = await loadPersistedAppSettings(sb);
+    const state = await getIslamicReminderUserState({
+      sb,
+      userId: authUser.userId,
+      hijriOffset: appSettings.hijriOffset,
+      getLocalPushStore: getPushStore,
+    });
+    res.json(state);
+  });
+
+  router.put(
+    '/islamic-reminders/preferences',
+    async (req: Request, res: Response) => {
+      const sb = getSupabaseAdminClient();
+      const authUser = await resolveAuthenticatedUser(req, sb);
+      if (!authUser) {
+        res.status(401).json({
+          error: 'يرجى تسجيل الدخول لحفظ إعدادات التذكيرات الإسلامية.',
+        });
+        return;
+      }
+
+      if (!req.body || typeof req.body !== 'object' || Array.isArray(req.body)) {
+        res.status(400).json({ error: 'بيانات التفضيلات غير صالحة.' });
+        return;
+      }
+
+      const { preferences: existing } = await getOrCreateUserIslamicPreferences({
+        sb,
+        userId: authUser.userId,
+      });
+
+      const updatedPrefs = sanitizePreferencesPatch(
+        existing,
+        req.body as Record<string, unknown>
+      );
+
+      await saveUserIslamicPreferences({
+        sb,
+        preferences: updatedPrefs,
+      });
+
+      // Keep active push subscriptions belonging to THIS user synced with timezone/city for consistency
+      if (sb) {
+        try {
+          await sb
+            .from('push_subscriptions')
+            .update({
+              timezone: updatedPrefs.timezone,
+              prayer_lat: updatedPrefs.latitude,
+              prayer_lon: updatedPrefs.longitude,
+              prayer_city_key: updatedPrefs.city_key,
+            })
+            .or(`user_id.eq.${authUser.userId},user_identifier.eq.${authUser.userId}`)
+            .eq('is_active', true);
+        } catch {
+          // Non-fatal location sync
+        }
+      }
+
+      const appSettings = await loadPersistedAppSettings(sb);
+      const nextState = await getIslamicReminderUserState({
+        sb,
+        userId: authUser.userId,
+        hijriOffset: appSettings.hijriOffset,
+        getLocalPushStore: getPushStore,
+      });
+      res.json(nextState);
+    }
+  );
+
+  router.post('/islamic-reminders/test', async (req: Request, res: Response) => {
+    const sb = getSupabaseAdminClient();
+    const authUser = await resolveAuthenticatedUser(req, sb);
+    if (!authUser) {
+      res.status(401).json({
+        error: 'يرجى تسجيل الدخول لإرسال إشعار تجريبي.',
+      });
+      return;
+    }
+
+    const body = (req.body || {}) as Record<string, unknown>;
+    const endpoint = isValidPushEndpoint(body.endpoint) ? body.endpoint : null;
+
+    try {
+      const result = await sendTestIslamicReminderForUser({
+        sb,
+        userId: authUser.userId,
+        endpoint,
+        getLocalPushStore: getPushStore,
+        saveLocalPushStore: savePushStore,
+      });
+
+      if (result.devicesTargeted === 0) {
+        res.status(400).json({
+          ...result,
+          ok: false,
+          error:
+            'لم يتم العثور على اشتراك إشعارات مفعّل لحسابك على هذا الجهاز. اضغط على «تفعيل إذن الإشعارات» أولاً ثم أعد المحاولة.',
+        });
+        return;
+      }
+
+      res.json(result);
+    } catch (err: unknown) {
+      const msg =
+        err instanceof Error ? err.message : 'تعذر إرسال الإشعار التجريبي.';
+      res.status(400).json({ ok: false, error: msg });
+    }
+  });
+
+  async function handleCronIslamicReminders(
+    req: Request,
+    res: Response
+  ): Promise<void> {
+    const cronSecret = (process.env.CRON_SECRET || '').trim();
+    const authHeader = req.headers.authorization || '';
+    const bearerToken = authHeader.startsWith('Bearer ')
+      ? authHeader.slice('Bearer '.length).trim()
+      : '';
+
+    const isAdminCaller = bearerToken
+      ? await isAuthorizedAdminToken(bearerToken)
+      : false;
+    const isCronSecretValid = Boolean(
+      cronSecret && bearerToken && timingSafeTextMatch(bearerToken, cronSecret)
+    );
+    const isVercelCronHeader = Boolean(req.headers['x-vercel-cron']);
+
+    if (cronSecret) {
+      if (!isCronSecretValid && !isAdminCaller) {
+        res.status(401).json({ error: 'غير مصرح بتشغيل مجدول التذكيرات الإسلامية.' });
+        return;
+      }
+    } else if (!isVercelCronHeader && !isAdminCaller) {
+      res.status(401).json({
+        error: 'يرجى ضبط CRON_SECRET في متغيرات البيئة أو التسجيل كأدمن.',
+      });
+      return;
+    }
+
+    const vapid = getVapidConfig();
+    if (!vapid.configured) {
+      res.status(400).json({ error: 'مفاتيح VAPID غير مضبوطة على الخادم بعد.' });
+      return;
+    }
+
+    const sb = getSupabaseAdminClient();
+    const appSettings = await loadPersistedAppSettings(sb);
+    const summary = await runIslamicRemindersScheduler({
+      sb,
+      hijriOffset: appSettings.hijriOffset,
+      getLocalPushStore: getPushStore,
+      saveLocalPushStore: savePushStore,
+    });
+
+    res.json({
+      ok: true,
+      ...summary,
+    });
+  }
+
+  router.get('/cron/islamic-reminders', handleCronIslamicReminders);
+  router.post('/cron/islamic-reminders', handleCronIslamicReminders);
 
   // Always return JSON for unmatched API routes or parser/server errors (never HTML)
   router.use((_req: Request, res: Response) => {

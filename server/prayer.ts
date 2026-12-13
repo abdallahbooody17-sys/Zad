@@ -49,6 +49,21 @@ export const DEFAULT_APP_PUBLIC_SETTINGS: AppPublicSettings = {
   calculationMethod: 5,
 };
 
+export const PRAYER_CALCULATION_METHODS: Record<number, string> = {
+  5: 'الهيئة المصرية العامة للمساحة',
+  4: 'جامعة أم القرى — مكة المكرمة',
+  3: 'رابطة العالم الإسلامي',
+  2: 'الجمعية الإسلامية لأمريكا الشمالية (ISNA)',
+  1: 'جامعة العلوم الإسلامية — كراتشي',
+  8: 'منطقة الخليج',
+  9: 'دولة الكويت',
+  10: 'دولة قطر',
+  11: 'مجلس أوغاما الإسلامي — سنغافورة',
+  12: 'اتحاد المنظمات الإسلامية — فرنسا',
+  13: 'رئاسة الشؤون الدينية — تركيا',
+  14: 'الإدارة الدينية لمسلمي روسيا',
+};
+
 interface AladhanTimingsResponse {
   code: number;
   data?: {
@@ -252,27 +267,74 @@ export async function reverseGeocodeCityName(
   return `${nearest.name}، ${nearest.country}`;
 }
 
+export interface PrayerTimesDatesResult {
+  isoDate: string;
+  timezone: string;
+  latitude: number;
+  longitude: number;
+  cityName: string;
+  method: number;
+  methodNameAr: string;
+  hijriOffset: number;
+  hijri: {
+    day: string;
+    monthNumber: number;
+    monthAr: string;
+    year: string;
+    weekdayAr: string;
+  };
+  gregorian: {
+    day: number;
+    monthName: string;
+    year: number;
+    weekdayAr: string;
+    formatted: string;
+  };
+  timings: {
+    Fajr: string;
+    Sunrise: string;
+    Dhuhr: string;
+    Asr: string;
+    Maghrib: string;
+    Isha: string;
+  };
+  tomorrowFajr: string;
+  updatedAt: string;
+}
+
 export async function fetchPrayerTimesAndDates(params: {
   lat: number;
   lon: number;
   cityName: string;
   hijriOffset: number;
   method?: number;
-}) {
+  timeZone?: string;
+}): Promise<PrayerTimesDatesResult> {
   const lat = Math.max(-90, Math.min(90, Number(params.lat)));
   const lon = Math.max(-180, Math.min(180, Number(params.lon)));
   const hijriOffset = Math.max(-2, Math.min(2, Math.round(params.hijriOffset)));
-  const method = params.method || 5; // 5 = Egyptian General Authority of Survey
+  const method =
+    typeof params.method === 'number' && PRAYER_CALCULATION_METHODS[params.method]
+      ? params.method
+      : 5; // 5 = Egyptian General Authority of Survey
 
   const now = new Date();
-  const baseTz = 'Africa/Cairo';
+  let baseTz = 'Africa/Cairo';
+  if (params.timeZone) {
+    try {
+      new Intl.DateTimeFormat('en-US', { timeZone: params.timeZone }).format(now);
+      baseTz = params.timeZone;
+    } catch {
+      baseTz = 'Africa/Cairo';
+    }
+  }
   const todayInfo = formatDateDDMMYYYY(now, baseTz);
   const tomorrowInfo = formatDateDDMMYYYY(addDays(now, 1), baseTz);
 
   const cacheKey = `prayer:${todayInfo.isoDate}:${lat.toFixed(3)}:${lon.toFixed(
     3
   )}:${method}:${hijriOffset}`;
-  const cached = getCached<Record<string, unknown>>(cacheKey);
+  const cached = getCached<PrayerTimesDatesResult>(cacheKey);
   if (cached) {
     return {
       ...cached,
@@ -302,7 +364,7 @@ export async function fetchPrayerTimesAndDates(params: {
     throw new Error('لم تُرجع خدمة مواقيت الصلاة بيانات صالحة.');
   }
 
-  const resolvedTz = todayJson.data?.meta?.timezone || 'Africa/Cairo';
+  const resolvedTz = todayJson.data?.meta?.timezone || baseTz;
   const tzToday = formatDateDDMMYYYY(now, resolvedTz);
   const greg = formatArabicGregorian(now, resolvedTz);
 
@@ -329,14 +391,15 @@ export async function fetchPrayerTimesAndDates(params: {
           weekdayAr: greg.weekdayAr,
         };
 
-  const payload = {
+  const payload: PrayerTimesDatesResult = {
     isoDate: tzToday.isoDate,
     timezone: resolvedTz,
     latitude: lat,
     longitude: lon,
     cityName: params.cityName,
-    method: 5,
-    methodNameAr: 'الهيئة المصرية العامة للمساحة',
+    method,
+    methodNameAr:
+      PRAYER_CALCULATION_METHODS[method] || 'الهيئة المصرية العامة للمساحة',
     hijriOffset,
     hijri,
     gregorian: greg,
