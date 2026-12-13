@@ -284,45 +284,170 @@ export default function App() {
     };
   }, [sessionUser?.id, refreshContinueReading]);
 
-  const loadProfile = useCallback(async (userId: string) => {
-    if (!supabase) return null;
-    let profileData: Profile | null = null;
+  const loadProfile = useCallback(
+    async (userId: string) => {
+      let profileData: Profile | null = null;
+      let metaFullName: string | null = null;
+      let metaAvatar: string | null = null;
+      let metaPhone: string | undefined;
+      let metaEmail = '';
 
-    const { data, error } = await supabase
-      .from('profiles')
-      .select('id, email, phone, full_name, avatar_url, role, created_at')
-      .eq('id', userId)
-      .maybeSingle();
+      if (supabase) {
+        const { data, error } = await supabase
+          .from('profiles')
+          .select('id, email, phone, full_name, avatar_url, role, created_at')
+          .eq('id', userId)
+          .maybeSingle();
 
-    if (!error && data) {
-      profileData = data as Profile;
-    } else if (error) {
-      const { data: legacyData } = await supabase
-        .from('profiles')
-        .select('id, email, phone, full_name, role, created_at')
-        .eq('id', userId)
-        .maybeSingle();
-      if (legacyData) {
-        profileData = legacyData as Profile;
+        if (!error && data) {
+          profileData = data as Profile;
+        } else if (error) {
+          const { data: legacyData } = await supabase
+            .from('profiles')
+            .select('id, email, phone, full_name, role, created_at')
+            .eq('id', userId)
+            .maybeSingle();
+          if (legacyData) {
+            profileData = legacyData as Profile;
+          }
+        }
+
+        const missingName =
+          !profileData?.full_name ||
+          !profileData.full_name.trim() ||
+          profileData.full_name.trim() === 'عضو زاد المسلم' ||
+          profileData.full_name.trim() === 'مستخدم زاد المسلم';
+        const missingAvatar = !profileData?.avatar_url;
+
+        if (!profileData || missingName || missingAvatar) {
+          try {
+            const { data: userRes } = await supabase.auth.getUser();
+            const meta = (userRes.user?.user_metadata || {}) as Record<
+              string,
+              unknown
+            >;
+            if (typeof meta.full_name === 'string' && meta.full_name.trim()) {
+              metaFullName = meta.full_name.trim();
+            }
+            if (typeof meta.avatar_url === 'string' && meta.avatar_url) {
+              metaAvatar = meta.avatar_url;
+            }
+            if (typeof meta.phone === 'string' && meta.phone.trim()) {
+              metaPhone = meta.phone.trim();
+            }
+            metaEmail = metaPhone || userRes.user?.email || '';
+          } catch {
+            // Non-fatal
+          }
+        }
       }
-    }
 
-    if (profileData && !profileData.avatar_url) {
-      try {
-        const { data: userRes } = await supabase.auth.getUser();
-        const metaAvatar = userRes.user?.user_metadata?.avatar_url;
-        if (typeof metaAvatar === 'string' && metaAvatar) {
+      // Also check server /api/auth/session or offline cache so real name & avatar are never lost
+      const needsServerFallback =
+        !profileData ||
+        !profileData.full_name?.trim() ||
+        !profileData.avatar_url;
+      if (needsServerFallback) {
+        try {
+          const headers = await getUserAuthHeaders();
+          const res = await fetch('/api/auth/session', {
+            credentials: 'same-origin',
+            cache: 'no-store',
+            headers,
+          });
+          if (res.ok) {
+            const sData = (await res.json()) as {
+              authenticated?: boolean;
+              user?: Profile;
+            };
+            if (sData.authenticated && sData.user) {
+              if (!profileData) {
+                profileData = sData.user;
+              } else {
+                if (
+                  (!profileData.full_name || !profileData.full_name.trim()) &&
+                  sData.user.full_name?.trim()
+                ) {
+                  profileData = {
+                    ...profileData,
+                    full_name: sData.user.full_name.trim(),
+                  };
+                }
+                if (!profileData.avatar_url && sData.user.avatar_url) {
+                  profileData = {
+                    ...profileData,
+                    avatar_url: sData.user.avatar_url,
+                  };
+                }
+              }
+            }
+          }
+        } catch {
+          // Ignore network failure during fallback
+        }
+      }
+
+      if (!profileData && (metaFullName || metaAvatar || metaEmail)) {
+        profileData = {
+          id: userId,
+          email: metaEmail,
+          phone: metaPhone,
+          full_name: metaFullName,
+          avatar_url: metaAvatar,
+          role: 'member',
+        };
+      } else if (profileData) {
+        if (
+          (!profileData.full_name || !profileData.full_name.trim()) &&
+          metaFullName
+        ) {
+          profileData = { ...profileData, full_name: metaFullName };
+        }
+        if (!profileData.avatar_url && metaAvatar) {
           profileData = { ...profileData, avatar_url: metaAvatar };
         }
-      } catch {
-        // Non-fatal
       }
-    }
 
-    setProfile(profileData);
-    setEditingName(profileData?.full_name ?? '');
-    return profileData;
-  }, []);
+      const offlineSnap = await loadOfflineSession().catch(() => null);
+      if (offlineSnap?.user?.id === userId && offlineSnap.profile) {
+        if (!profileData) {
+          profileData = offlineSnap.profile;
+        } else {
+          if (
+            (!profileData.full_name || !profileData.full_name.trim()) &&
+            offlineSnap.profile.full_name?.trim()
+          ) {
+            profileData = {
+              ...profileData,
+              full_name: offlineSnap.profile.full_name.trim(),
+            };
+          }
+          if (!profileData.avatar_url && offlineSnap.profile.avatar_url) {
+            profileData = {
+              ...profileData,
+              avatar_url: offlineSnap.profile.avatar_url,
+            };
+          }
+        }
+      }
+
+      if (profileData) {
+        setProfile((prev) => {
+          if (!prev || prev.id !== profileData!.id) return profileData;
+          return {
+            ...prev,
+            ...profileData,
+            full_name:
+              profileData!.full_name?.trim() || prev.full_name || null,
+            avatar_url: profileData!.avatar_url || prev.avatar_url || null,
+          };
+        });
+        setEditingName(profileData.full_name ?? '');
+      }
+      return profileData;
+    },
+    [getUserAuthHeaders]
+  );
 
   const applyFetchedNotices = useCallback(
     (incomingNotices: Notice[]) => {
@@ -1083,6 +1208,11 @@ export default function App() {
   async function handleUpdateName(e: React.FormEvent) {
     e.preventDefault();
     if (!sessionUser || isPasscodeAdmin) return;
+    const trimmed = editingName.trim();
+    if (trimmed.length < 2) {
+      showToast('يرجى إدخال اسم لا يقل عن حرفين.');
+      return;
+    }
     setSavingName(true);
     try {
       const headers = await getUserAuthHeaders();
@@ -1093,22 +1223,36 @@ export default function App() {
           'Content-Type': 'application/json',
           ...headers,
         },
-        body: JSON.stringify({ fullName: editingName.trim() }),
+        body: JSON.stringify({ fullName: trimmed }),
       });
       const data = (await res.json().catch(() => ({}))) as {
         user?: Profile;
         error?: string;
       };
       if (res.ok && data.user) {
-        setProfile((prev) =>
-          prev
-            ? {
-                ...prev,
-                full_name: data.user!.full_name,
-                avatar_url: data.user!.avatar_url ?? prev.avatar_url,
-              }
-            : data.user!
-        );
+        const updatedProfile: Profile = profile
+          ? {
+              ...profile,
+              full_name: data.user.full_name || trimmed,
+              avatar_url: data.user.avatar_url ?? profile.avatar_url,
+            }
+          : data.user;
+        setProfile(updatedProfile);
+        setEditingName(updatedProfile.full_name ?? trimmed);
+        void saveOfflineSession({
+          user: sessionUser,
+          profile: updatedProfile,
+          authSource:
+            authSourceRef.current === 'none'
+              ? 'member-cookie'
+              : authSourceRef.current,
+          savedAt: new Date().toISOString(),
+        });
+        if (supabase && authSourceRef.current === 'supabase') {
+          void supabase.auth
+            .updateUser({ data: { full_name: trimmed } })
+            .catch(() => undefined);
+        }
         void loadGamification();
         showToast('تم تحديث اسمك بنجاح.');
         return;
@@ -1116,12 +1260,25 @@ export default function App() {
       if (!memberToken && supabase) {
         const { error } = await supabase
           .from('profiles')
-          .update({ full_name: editingName.trim() })
-          .eq('id', sessionUser.id);
+          .upsert(
+            { id: sessionUser.id, full_name: trimmed },
+            { onConflict: 'id' }
+          );
         if (error) {
           showToast('تعذر تحديث الاسم: ' + error.message);
         } else {
-          await loadProfile(sessionUser.id);
+          await supabase.auth
+            .updateUser({ data: { full_name: trimmed } })
+            .catch(() => undefined);
+          const refreshed = await loadProfile(sessionUser.id);
+          if (refreshed) {
+            void saveOfflineSession({
+              user: sessionUser,
+              profile: refreshed,
+              authSource: 'supabase',
+              savedAt: new Date().toISOString(),
+            });
+          }
           void loadGamification();
           showToast('تم تحديث اسمك بنجاح.');
         }
@@ -1158,6 +1315,53 @@ export default function App() {
 
   const sessionUserId = sessionUser?.id ?? null;
 
+  const mergeGamificationSummarySafe = useCallback(
+    (
+      prev: GamificationSummary | null,
+      incoming: GamificationSummary
+    ): GamificationSummary => {
+      const quizEarnedFloor = Math.max(
+        0,
+        Number(dailyQuizRef.current?.todayPointsEarned) || 0
+      );
+      const prevPoints = Math.max(0, Number(prev?.points) || 0);
+      const incomingPoints = Math.max(0, Number(incoming.points) || 0);
+
+      // Never allow an ephemeral server-store 0-point response (e.g. cold start) to wipe
+      // previously verified points or earned today's quiz points on the Account screen.
+      if (
+        incoming.source === 'server-store' &&
+        incomingPoints < Math.max(prevPoints, quizEarnedFloor)
+      ) {
+        const preservedPoints = Math.max(prevPoints, quizEarnedFloor);
+        const goalTarget = incoming.goal_target || prev?.goal_target || 5000;
+        return {
+          ...(prev || incoming),
+          ...incoming,
+          points: preservedPoints,
+          goal_target: goalTarget,
+          goal_progress_percent: Math.min(
+            100,
+            Math.round((preservedPoints / goalTarget) * 100)
+          ),
+          points_to_goal: Math.max(0, goalTarget - preservedPoints),
+          goal_reached: preservedPoints >= goalTarget,
+          transactions:
+            incoming.transactions.length > 0
+              ? incoming.transactions
+              : prev?.transactions || [],
+          leaderboard:
+            incoming.leaderboard.length > 0
+              ? incoming.leaderboard
+              : prev?.leaderboard || [],
+        };
+      }
+
+      return incoming;
+    },
+    []
+  );
+
   const loadGamification = useCallback(async () => {
     if (!sessionUserId) return;
     const reqSeq = ++gamificationReqSeqRef.current;
@@ -1169,7 +1373,11 @@ export default function App() {
       gamificationReqSeqRef.current === reqSeq &&
       quizMutationEpochRef.current === epochAtStart
     ) {
-      setGamification((prev) => prev ?? cachedSummary);
+      setGamification((prev) => {
+        if (!prev) return cachedSummary;
+        if (prev.points === 0 && cachedSummary.points > 0) return cachedSummary;
+        return prev;
+      });
     }
 
     if (typeof navigator !== 'undefined' && !navigator.onLine) {
@@ -1191,8 +1399,17 @@ export default function App() {
           gamificationReqSeqRef.current === reqSeq &&
           quizMutationEpochRef.current === epochAtStart
         ) {
-          setGamification(data);
-          void saveOfflineGamification(sessionUserId, data);
+          let resolvedToSave: GamificationSummary = data;
+          setGamification((prev) => {
+            const base =
+              prev && prev.points >= (cachedSummary?.points ?? 0)
+                ? prev
+                : cachedSummary ?? prev;
+            const merged = mergeGamificationSummarySafe(base, data);
+            resolvedToSave = merged;
+            return merged;
+          });
+          void saveOfflineGamification(sessionUserId, resolvedToSave);
         }
       }
     } catch {
@@ -1202,7 +1419,7 @@ export default function App() {
         setGamificationLoading(false);
       }
     }
-  }, [sessionUserId, getUserAuthHeaders]);
+  }, [sessionUserId, getUserAuthHeaders, mergeGamificationSummarySafe]);
 
   const loadDailyQuiz = useCallback(
     async (options?: { force?: boolean }) => {
@@ -1293,8 +1510,16 @@ export default function App() {
               saveQuizSnapshot(sessionUserId, merged);
               void saveOfflineDailyQuiz(sessionUserId, merged);
               if (data.summary) {
-                setGamification(data.summary);
-                void saveOfflineGamification(sessionUserId, data.summary);
+                let resolvedSummary = data.summary;
+                setGamification((prev) => {
+                  const mergedSummary = mergeGamificationSummarySafe(
+                    prev,
+                    data.summary!
+                  );
+                  resolvedSummary = mergedSummary;
+                  return mergedSummary;
+                });
+                void saveOfflineGamification(sessionUserId, resolvedSummary);
               }
 
               // Pre-cache daily answer pack in IndexedDB for offline grading
@@ -1333,7 +1558,7 @@ export default function App() {
       dailyQuizInFlightRef.current = { key: loadKey, promise: task };
       return task;
     },
-    [sessionUserId, getUserAuthHeaders]
+    [sessionUserId, getUserAuthHeaders, mergeGamificationSummarySafe]
   );
 
   const triggerGamificationAction = useCallback(
@@ -1359,9 +1584,9 @@ export default function App() {
           payload: { action },
         });
         const pointsMap: Record<typeof action, { pts: number; label: string }> = {
-          daily_checkin: { pts: 15, label: 'تسجيل الحضور اليومي' },
+          daily_checkin: { pts: 0, label: 'تسجيل الحضور اليومي' },
           tasbih_round: { pts: 5, label: 'إتمام ٣٣ تسبيحة' },
-          quran_read: { pts: 5, label: 'قراءة ورد القرآن اليومي' },
+          quran_read: { pts: 10, label: 'قراءة ورد القرآن اليومي' },
           enable_push: { pts: 20, label: 'تفعيل الإشعارات اليومية' },
         };
         const info = pointsMap[action];
@@ -1499,9 +1724,31 @@ export default function App() {
           showToast(data.error || 'تعذر حفظ الصورة الشخصية.');
           return;
         }
-        setProfile((prev) =>
-          prev ? { ...prev, avatar_url: data.avatar_url } : prev
-        );
+        const updatedProfile: Profile = profile
+          ? { ...profile, avatar_url: data.avatar_url }
+          : {
+              id: sessionUser.id,
+              email: sessionUser.email,
+              phone: sessionUser.phone ?? null,
+              full_name: null,
+              avatar_url: data.avatar_url,
+              role: isAdmin ? 'admin' : 'member',
+            };
+        setProfile(updatedProfile);
+        void saveOfflineSession({
+          user: sessionUser,
+          profile: updatedProfile,
+          authSource:
+            authSourceRef.current === 'none'
+              ? 'member-cookie'
+              : authSourceRef.current,
+          savedAt: new Date().toISOString(),
+        });
+        if (supabase && authSourceRef.current === 'supabase') {
+          void supabase.auth
+            .updateUser({ data: { avatar_url: data.avatar_url } })
+            .catch(() => undefined);
+        }
         void loadGamification();
         showToast('تم قص وحفظ صورتك الشخصية بنجاح.');
       } catch (err: unknown) {
@@ -1512,7 +1759,14 @@ export default function App() {
         setUploadingAvatar(false);
       }
     },
-    [sessionUser, getUserAuthHeaders, loadGamification, showToast]
+    [
+      sessionUser,
+      profile,
+      isAdmin,
+      getUserAuthHeaders,
+      loadGamification,
+      showToast,
+    ]
   );
 
   const handleRemoveAvatar = useCallback(async () => {
@@ -1529,7 +1783,22 @@ export default function App() {
         showToast('تعذر إزالة الصورة الشخصية.');
         return;
       }
-      setProfile((prev) => (prev ? { ...prev, avatar_url: null } : prev));
+      const updatedProfile = profile ? { ...profile, avatar_url: null } : null;
+      setProfile(updatedProfile);
+      void saveOfflineSession({
+        user: sessionUser,
+        profile: updatedProfile,
+        authSource:
+          authSourceRef.current === 'none'
+            ? 'member-cookie'
+            : authSourceRef.current,
+        savedAt: new Date().toISOString(),
+      });
+      if (supabase && authSourceRef.current === 'supabase') {
+        void supabase.auth
+          .updateUser({ data: { avatar_url: null } })
+          .catch(() => undefined);
+      }
       void loadGamification();
       showToast('تمت إزالة الصورة الشخصية.');
     } catch {
@@ -1537,7 +1806,14 @@ export default function App() {
     } finally {
       setUploadingAvatar(false);
     }
-  }, [sessionUser, uploadingAvatar, getUserAuthHeaders, loadGamification, showToast]);
+  }, [
+    sessionUser,
+    profile,
+    uploadingAvatar,
+    getUserAuthHeaders,
+    loadGamification,
+    showToast,
+  ]);
 
   useEffect(() => {
     if (!sessionUserId || loading) return;
@@ -1679,7 +1955,18 @@ export default function App() {
         void loadDailyQuiz();
       }
     }
-  }, [tab, sessionUserId, loading, loadContent, loadDailyQuiz, refreshContinueReading]);
+    if (tab === 'حسابي' || tab === 'الرئيسية' || tab === 'اختبر دينك') {
+      void loadGamification();
+    }
+  }, [
+    tab,
+    sessionUserId,
+    loading,
+    loadContent,
+    loadDailyQuiz,
+    loadGamification,
+    refreshContinueReading,
+  ]);
 
   async function adminFetch(url: string, init: RequestInit = {}) {
     const baseHeaders = await getAdminHeaders();
@@ -1943,6 +2230,8 @@ export default function App() {
           adminTokenRef.current = null;
           memberTokenRef.current = token ?? null;
           profileRoleRef.current = loadedProfile?.role;
+          dailyQuizLoadedKeyRef.current = null;
+          dailyQuizInFlightRef.current = null;
           setAdminToken(null);
           setMemberToken(token ?? null);
           setSessionUser(user);
@@ -2878,7 +3167,33 @@ export default function App() {
                 </div>
 
                 <b className="text-[15px] font-bold text-[#f1f2ec]">
-                  {profile?.full_name || 'مستخدم زاد المسلم'}
+                  {(() => {
+                    const pName = profile?.full_name?.trim();
+                    if (
+                      pName &&
+                      pName !== 'عضو زاد المسلم' &&
+                      pName !== 'مستخدم زاد المسلم'
+                    ) {
+                      return pName;
+                    }
+                    const lbMeName = gamification?.leaderboard
+                      .find((entry) => entry.is_me)
+                      ?.display_name?.trim();
+                    if (
+                      lbMeName &&
+                      lbMeName !== 'عضو زاد المسلم' &&
+                      lbMeName !== 'مستخدم زاد المسلم'
+                    ) {
+                      return lbMeName;
+                    }
+                    return (
+                      pName ||
+                      profile?.phone ||
+                      sessionUser.phone ||
+                      sessionUser.email ||
+                      'عضو زاد المسلم'
+                    );
+                  })()}
                 </b>
                 <span
                   dir={isPasscodeAdmin ? 'rtl' : 'ltr'}
@@ -2930,6 +3245,7 @@ export default function App() {
                 loading={gamificationLoading}
                 onClaimReferral={handleClaimReferralCode}
                 onNotifyToast={showToast}
+                onRetryLoad={() => void loadGamification()}
               />
 
               <div className="grid grid-cols-2 gap-2.5">

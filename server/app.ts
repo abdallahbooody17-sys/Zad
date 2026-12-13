@@ -505,6 +505,147 @@ async function loadPersistedAppSettings(
   return getAppSettingsStore();
 }
 
+function isPlaceholderMemberName(name?: string | null): boolean {
+  const trimmed = typeof name === 'string' ? name.trim() : '';
+  return (
+    !trimmed ||
+    trimmed === 'عضو زاد المسلم' ||
+    trimmed === 'مستخدم زاد المسلم'
+  );
+}
+
+function pickRealMemberName(...candidates: Array<string | null | undefined>): string | null {
+  for (const c of candidates) {
+    if (typeof c === 'string' && c.trim() && !isPlaceholderMemberName(c)) {
+      return c.trim();
+    }
+  }
+  return null;
+}
+
+function pickValidAvatar(...candidates: Array<string | null | undefined>): string | null {
+  for (const c of candidates) {
+    if (typeof c === 'string' && c.trim().length > 0) {
+      return c.trim();
+    }
+  }
+  return null;
+}
+
+async function resolveMemberDetailsFromSupabase(
+  sb: SupabaseClient,
+  userId: string,
+  fallback?: {
+    phone?: string | null;
+    fullName?: string | null;
+    avatarUrl?: string | null;
+  }
+): Promise<{
+  role: 'admin' | 'member';
+  fullName: string | null;
+  avatarUrl: string | null;
+  phone: string | null;
+}> {
+  let role: 'admin' | 'member' = 'member';
+  let profName: string | null = null;
+  let profAvatar: string | null = null;
+  let profPhone: string | null = null;
+  let profEmail: string | null = null;
+  let metaName: string | null = null;
+  let metaAvatar: string | null = null;
+  let metaPhone: string | null = null;
+  let gamName: string | null = null;
+  let gamAvatar: string | null = null;
+  let hasProfileRow = false;
+
+  const [profRes, authRes, gamRes] = await Promise.all([
+    sb
+      .from('profiles')
+      .select('role, full_name, avatar_url, phone, email')
+      .eq('id', userId)
+      .maybeSingle()
+      .then((r) => r, () => ({ data: null, error: null })),
+    sb.auth.admin
+      .getUserById(userId)
+      .then((r) => r, () => ({ data: { user: null }, error: null })),
+    sb
+      .from('user_gamification')
+      .select('display_name, avatar_url')
+      .eq('user_id', userId)
+      .maybeSingle()
+      .then((r) => r, () => ({ data: null, error: null })),
+  ]);
+
+  if (profRes?.data) {
+    hasProfileRow = true;
+    const p = profRes.data as Record<string, unknown>;
+    if (p.role === 'admin') role = 'admin';
+    if (typeof p.full_name === 'string') profName = p.full_name;
+    if (typeof p.avatar_url === 'string') profAvatar = p.avatar_url;
+    if (typeof p.phone === 'string') profPhone = p.phone;
+    if (typeof p.email === 'string') profEmail = p.email;
+  }
+
+  const sbUser = authRes?.data?.user;
+  if (sbUser) {
+    const meta = (sbUser.user_metadata || {}) as Record<string, unknown>;
+    if (typeof meta.full_name === 'string') metaName = meta.full_name;
+    if (typeof meta.avatar_url === 'string') metaAvatar = meta.avatar_url;
+    if (typeof meta.phone === 'string') metaPhone = meta.phone;
+    if (!profEmail && typeof sbUser.email === 'string') profEmail = sbUser.email;
+  }
+
+  if (gamRes?.data) {
+    const g = gamRes.data as Record<string, unknown>;
+    if (typeof g.display_name === 'string') gamName = g.display_name;
+    if (typeof g.avatar_url === 'string') gamAvatar = g.avatar_url;
+  }
+
+  const fullName = pickRealMemberName(
+    profName,
+    metaName,
+    gamName,
+    fallback?.fullName
+  );
+  const avatarUrl = pickValidAvatar(
+    profAvatar,
+    metaAvatar,
+    gamAvatar,
+    fallback?.avatarUrl
+  );
+  const phone =
+    (profPhone && profPhone.trim()) ||
+    (metaPhone && metaPhone.trim()) ||
+    (fallback?.phone && fallback.phone.trim()) ||
+    null;
+
+  // Backfill profiles row if missing or missing resolved name/avatar so subsequent client reads see it
+  if (
+    sbUser &&
+    (!hasProfileRow ||
+      (fullName && isPlaceholderMemberName(profName)) ||
+      (avatarUrl && !profAvatar))
+  ) {
+    try {
+      await sb.from('profiles').upsert(
+        {
+          id: userId,
+          email: profEmail || (phone ? phoneToInternalEmail(phone) : ''),
+          phone: phone || '',
+          full_name: fullName || '',
+          ...(avatarUrl ? { avatar_url: avatarUrl } : {}),
+          role,
+        },
+        { onConflict: 'id' }
+      );
+    } catch {
+      // Non-fatal backfill
+    }
+  }
+
+  return { role, fullName, avatarUrl, phone };
+}
+
 async function resolveAuthenticatedUser(
   req: Request,
   sb: SupabaseClient | null
@@ -530,11 +671,30 @@ async function resolveAuthenticatedUser(
       const member = store.members.find(
         (m) => m.id === userId || m.phone === verified.email
       );
+      let resolvedRole: 'admin' | 'member' = 'member';
+      let resolvedName = pickRealMemberName(member?.full_name);
+      let resolvedAvatar = pickValidAvatar(member?.avatar_url);
+
+      if (sb && userId && userId !== 'member') {
+        try {
+          const sbDetails = await resolveMemberDetailsFromSupabase(sb, userId, {
+            phone: member?.phone || verified.email || null,
+            fullName: resolvedName,
+            avatarUrl: resolvedAvatar,
+          });
+          resolvedRole = sbDetails.role;
+          resolvedName = sbDetails.fullName || resolvedName;
+          resolvedAvatar = sbDetails.avatarUrl || resolvedAvatar;
+        } catch {
+          // Keep member fallback
+        }
+      }
+
       return {
         userId,
-        role: 'member' as const,
-        displayName: member?.full_name || 'عضو زاد المسلم',
-        avatarUrl: member?.avatar_url || null,
+        role: resolvedRole,
+        displayName: resolvedName || 'عضو زاد المسلم',
+        avatarUrl: resolvedAvatar,
       };
     }
 
@@ -543,28 +703,16 @@ async function resolveAuthenticatedUser(
         const { data, error } = await sb.auth.getUser(token);
         if (!error && data.user) {
           const meta = (data.user.user_metadata || {}) as Record<string, unknown>;
-          const { data: prof } = await sb
-            .from('profiles')
-            .select('full_name, avatar_url, role')
-            .eq('id', data.user.id)
-            .maybeSingle();
-          const metaName =
-            typeof meta.full_name === 'string' ? meta.full_name : '';
-          const metaAvatar =
-            typeof meta.avatar_url === 'string' ? meta.avatar_url : null;
+          const details = await resolveMemberDetailsFromSupabase(sb, data.user.id, {
+            phone: typeof meta.phone === 'string' ? meta.phone : data.user.phone || null,
+            fullName: typeof meta.full_name === 'string' ? meta.full_name : null,
+            avatarUrl: typeof meta.avatar_url === 'string' ? meta.avatar_url : null,
+          });
           return {
             userId: data.user.id,
-            role: (prof?.role === 'admin' ? 'admin' : 'member') as
-              | 'admin'
-              | 'member',
-            displayName:
-              (typeof prof?.full_name === 'string' && prof.full_name.trim()) ||
-              metaName ||
-              'عضو زاد المسلم',
-            avatarUrl:
-              (typeof prof?.avatar_url === 'string' && prof.avatar_url) ||
-              metaAvatar ||
-              null,
+            role: details.role,
+            displayName: details.fullName || 'عضو زاد المسلم',
+            avatarUrl: details.avatarUrl,
           };
         }
       } catch {
@@ -1345,29 +1493,24 @@ export function createApiRouter(): express.Router {
     const member = store.members.find(
       (m) => m.id === verified.sub || m.phone === verified.email
     );
-    const phone = member?.phone || verified.email || '';
+    let phone = member?.phone || verified.email || '';
     const userId = member?.id || verified.sub || phone;
     let effectiveRole: 'admin' | 'member' = 'member';
-    let dbFullName = member?.full_name || null;
-    let dbAvatar = member?.avatar_url || null;
+    let dbFullName = pickRealMemberName(member?.full_name);
+    let dbAvatar = pickValidAvatar(member?.avatar_url);
 
     const sbAdmin = getSupabaseAdminClient();
     if (sbAdmin && userId) {
       try {
-        const { data: prof } = await sbAdmin
-          .from('profiles')
-          .select('role, full_name, avatar_url')
-          .eq('id', userId)
-          .maybeSingle();
-        if (prof) {
-          if (prof.role === 'admin') effectiveRole = 'admin';
-          if (typeof prof.full_name === 'string' && prof.full_name.trim()) {
-            dbFullName = prof.full_name.trim();
-          }
-          if (typeof prof.avatar_url === 'string' && prof.avatar_url) {
-            dbAvatar = prof.avatar_url;
-          }
-        }
+        const sbDetails = await resolveMemberDetailsFromSupabase(sbAdmin, userId, {
+          phone,
+          fullName: dbFullName,
+          avatarUrl: dbAvatar,
+        });
+        effectiveRole = sbDetails.role;
+        dbFullName = sbDetails.fullName || dbFullName;
+        dbAvatar = sbDetails.avatarUrl || dbAvatar;
+        if (sbDetails.phone) phone = sbDetails.phone;
       } catch {
         // Ignore non-fatal Supabase profile sync failure
       }
@@ -1476,15 +1619,32 @@ export function createApiRouter(): express.Router {
             }
           } else if (createdSb.user?.id) {
             memberId = createdSb.user.id;
-            if (avatarUrl) {
-              try {
-                await sbAdmin
-                  .from('profiles')
-                  .update({ avatar_url: avatarUrl })
-                  .eq('id', memberId);
-              } catch {
-                // Non-fatal if profiles trigger or column is pending
+            try {
+              const { error: upsertErr } = await sbAdmin.from('profiles').upsert(
+                {
+                  id: memberId,
+                  email: phoneToInternalEmail(phone),
+                  phone,
+                  full_name: fullName,
+                  ...(avatarUrl ? { avatar_url: avatarUrl } : {}),
+                  role: 'member',
+                },
+                { onConflict: 'id' }
+              );
+              if (upsertErr && avatarUrl) {
+                await sbAdmin.from('profiles').upsert(
+                  {
+                    id: memberId,
+                    email: phoneToInternalEmail(phone),
+                    phone,
+                    full_name: fullName,
+                    role: 'member',
+                  },
+                  { onConflict: 'id' }
+                );
               }
+            } catch {
+              // Non-fatal if profiles table is pending
             }
           }
         } catch {
@@ -1685,23 +1845,38 @@ export function createApiRouter(): express.Router {
       }
 
       let effectiveRole: 'admin' | 'member' = 'member';
-      let effectiveName = member.full_name || null;
-      let effectiveAvatar = member.avatar_url || null;
+      let effectiveName = pickRealMemberName(member.full_name);
+      let effectiveAvatar = pickValidAvatar(member.avatar_url);
       const sbAdminForRole = getSupabaseAdminClient();
       if (sbAdminForRole) {
         try {
-          const { data: prof } = await sbAdminForRole
-            .from('profiles')
-            .select('role, full_name, avatar_url')
-            .eq('id', member.id)
-            .maybeSingle();
-          if (prof) {
-            if (prof.role === 'admin') effectiveRole = 'admin';
-            if (typeof prof.full_name === 'string' && prof.full_name.trim()) {
-              effectiveName = prof.full_name.trim();
+          const sbDetails = await resolveMemberDetailsFromSupabase(
+            sbAdminForRole,
+            member.id,
+            {
+              phone: member.phone,
+              fullName: effectiveName,
+              avatarUrl: effectiveAvatar,
             }
-            if (typeof prof.avatar_url === 'string' && prof.avatar_url) {
-              effectiveAvatar = prof.avatar_url;
+          );
+          effectiveRole = sbDetails.role;
+          effectiveName = sbDetails.fullName || effectiveName;
+          effectiveAvatar = sbDetails.avatarUrl || effectiveAvatar;
+
+          if (
+            (effectiveName && effectiveName !== member.full_name) ||
+            (effectiveAvatar && effectiveAvatar !== member.avatar_url)
+          ) {
+            const refreshedStore = getMembersStore();
+            const mIdx = refreshedStore.members.findIndex((m) => m.id === member!.id);
+            if (mIdx >= 0) {
+              refreshedStore.members[mIdx] = {
+                ...refreshedStore.members[mIdx],
+                full_name: effectiveName || refreshedStore.members[mIdx].full_name,
+                avatar_url:
+                  effectiveAvatar ?? refreshedStore.members[mIdx].avatar_url,
+              };
+              saveMembersStore(refreshedStore);
             }
           }
         } catch {
@@ -1792,8 +1967,23 @@ export function createApiRouter(): express.Router {
       try {
         await sb
           .from('profiles')
-          .update({ full_name: fullName })
-          .eq('id', authUser.userId);
+          .upsert(
+            {
+              id: authUser.userId,
+              full_name: fullName,
+              role: authUser.role,
+            },
+            { onConflict: 'id' }
+          );
+        const { data: userRes } = await sb.auth.admin.getUserById(authUser.userId);
+        if (userRes?.user) {
+          await sb.auth.admin.updateUserById(authUser.userId, {
+            user_metadata: {
+              ...(userRes.user.user_metadata || {}),
+              full_name: fullName,
+            },
+          });
+        }
       } catch {
         // Ignore if profiles row doesn't exist
       }
@@ -1856,8 +2046,17 @@ export function createApiRouter(): express.Router {
       try {
         await sb
           .from('profiles')
-          .update({ avatar_url: normalizedAvatar })
-          .eq('id', authUser.userId);
+          .upsert(
+            {
+              id: authUser.userId,
+              avatar_url: normalizedAvatar,
+              ...(isPlaceholderMemberName(authUser.displayName)
+                ? {}
+                : { full_name: authUser.displayName }),
+              role: authUser.role,
+            },
+            { onConflict: 'id' }
+          );
         const { data: userRes } = await sb.auth.admin.getUserById(authUser.userId);
         if (userRes?.user) {
           await sb.auth.admin.updateUserById(authUser.userId, {
@@ -1929,6 +2128,7 @@ export function createApiRouter(): express.Router {
       userId: authUser.userId,
       displayName: authUser.displayName,
       avatarUrl: null,
+      clearAvatar: true,
     });
 
     res.json({ ok: true, avatar_url: null });
@@ -3109,6 +3309,384 @@ export function createApiRouter(): express.Router {
       }
     }
   );
+
+  // Admin: real registered users directory synced directly from Supabase + live project diagnostics
+  router.get('/admin/users', requireAdmin, async (_req: Request, res: Response) => {
+    const rawUrl = normalizeSupabaseUrl(
+      process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL
+    );
+    const anonConfigured = Boolean(
+      (process.env.SUPABASE_ANON_KEY || process.env.VITE_SUPABASE_ANON_KEY || '').trim()
+    );
+    const serviceKeyConfigured = Boolean(
+      (process.env.SUPABASE_SERVICE_ROLE_KEY || '').trim()
+    );
+
+    const sbAdmin = getSupabaseAdminClient();
+    let supabaseHost: string | null = null;
+    if (rawUrl) {
+      try {
+        supabaseHost = new URL(rawUrl).hostname;
+      } catch {
+        supabaseHost = null;
+      }
+    }
+
+    const tableNames = [
+      'profiles',
+      'posts',
+      'notifications',
+      'user_gamification',
+      'point_transactions',
+      'quiz_questions',
+      'quiz_daily_progress',
+      'quiz_user_answers',
+      'push_subscriptions',
+    ] as const;
+
+    const tableDiagnostics: Record<
+      string,
+      { ok: boolean; count: number; error: string | null }
+    > = {};
+
+    if (!sbAdmin) {
+      for (const tbl of tableNames) {
+        tableDiagnostics[tbl] = {
+          ok: false,
+          count: 0,
+          error: !rawUrl
+            ? 'متغير SUPABASE_URL غير مضبوط في بيئة التشغيل.'
+            : 'متغير SUPABASE_SERVICE_ROLE_KEY غير مضبوط في بيئة التشغيل.',
+        };
+      }
+
+      // Return ONLY genuine registered members from local store if any exist (never mock/fake data)
+      const membersStore = getMembersStore();
+      const gamStore = getGamificationStore();
+      const quizStore = getQuizStore();
+      const pushStore = getPushStore();
+      const todayCairo = getCairoDateString();
+
+      const users = membersStore.members.map((m) => {
+        const g = gamStore.users[m.id];
+        const pts = Math.max(0, Number(g?.points) || 0);
+        const daily = quizStore.dailyProgress.find(
+          (d) => d.user_id === m.id && d.day_date === todayCairo
+        );
+        const userAns = quizStore.answers.filter((a) => a.user_id === m.id);
+        const pushCount = pushStore.subscriptions.filter(
+          (s) => s.is_active && (s.user_identifier === m.phone || s.user_identifier === m.id)
+        ).length;
+        return {
+          id: m.id,
+          fullName: pickRealMemberName(g?.display_name, m.full_name) || m.phone,
+          phone: m.phone || null,
+          email: m.email || null,
+          avatarUrl: pickValidAvatar(g?.avatar_url, m.avatar_url),
+          role: 'member' as const,
+          createdAt: m.created_at,
+          lastSignInAt: null,
+          points: pts,
+          badgeTitle: computeBadgeProgress(pts).badge_title,
+          streakDays: Number(g?.streak_days) || 0,
+          referralsCount: Number(g?.referrals_count) || 0,
+          referralCode: g?.referral_code || null,
+          referredBy: g?.referred_by || null,
+          lastAchievementLabel: g?.last_achievement_label || null,
+          quizTodayAnswered: daily?.question_ids
+            ? userAns.filter(
+                (a) => a.day_date === todayCairo && daily.question_ids.includes(a.question_id)
+              ).length
+            : 0,
+          quizTodayCorrect: Number(daily?.correct_count) || 0,
+          quizTodayStatus: daily?.status || 'not_started',
+          quizTotalAnswered: userAns.length,
+          quizTotalCorrect: userAns.filter((a) => a.is_correct).length,
+          pushSubscriptionsCount: pushCount,
+        };
+      });
+
+      res.json({
+        source: 'not-configured',
+        users,
+        totalCount: users.length,
+        diagnostics: {
+          supabaseUrlConfigured: Boolean(rawUrl),
+          supabaseAnonKeyConfigured: anonConfigured,
+          supabaseServiceRoleConfigured: serviceKeyConfigured,
+          supabaseHost,
+          authConnected: false,
+          authError: !serviceKeyConfigured
+            ? 'لا يمكن قراءة Auth من Supabase بدون SUPABASE_SERVICE_ROLE_KEY على الخادم.'
+            : null,
+          tables: tableDiagnostics,
+          checkedAt: new Date().toISOString(),
+        },
+      });
+      return;
+    }
+
+    // Check table connectivity & real counts in parallel
+    await Promise.all(
+      tableNames.map(async (tbl) => {
+        try {
+          const { count, error } = await sbAdmin
+            .from(tbl)
+            .select('*', { count: 'exact', head: true });
+          tableDiagnostics[tbl] = {
+            ok: !error,
+            count: typeof count === 'number' ? count : 0,
+            error: error ? error.message : null,
+          };
+        } catch (err: unknown) {
+          tableDiagnostics[tbl] = {
+            ok: false,
+            count: 0,
+            error: err instanceof Error ? err.message : 'تعذر فحص الجدول.',
+          };
+        }
+      })
+    );
+
+    let authConnected = false;
+    let authError: string | null = null;
+    const authUsers: Array<{
+      id: string;
+      email: string | null;
+      phone: string | null;
+      created_at: string;
+      last_sign_in_at: string | null;
+      user_metadata: Record<string, unknown>;
+    }> = [];
+
+    try {
+      for (let page = 1; page <= 10; page += 1) {
+        const { data, error } = await sbAdmin.auth.admin.listUsers({
+          page,
+          perPage: 200,
+        });
+        if (error) {
+          authError = error.message;
+          break;
+        }
+        authConnected = true;
+        const batch = data?.users || [];
+        for (const u of batch) {
+          authUsers.push({
+            id: u.id,
+            email: u.email ?? null,
+            phone: u.phone ?? null,
+            created_at: u.created_at,
+            last_sign_in_at: u.last_sign_in_at ?? null,
+            user_metadata: (u.user_metadata || {}) as Record<string, unknown>,
+          });
+        }
+        if (batch.length < 200) break;
+      }
+    } catch (err: unknown) {
+      authError = err instanceof Error ? err.message : 'تعذر الاتصال بـ Supabase Auth.';
+    }
+
+    const todayCairo = getCairoDateString();
+
+    const [
+      { data: profilesRows },
+      { data: gamRows },
+      { data: dailyRows },
+      { data: answerRows },
+      { data: pushRows },
+    ] = await Promise.all([
+      sbAdmin
+        .from('profiles')
+        .select('id, email, phone, full_name, avatar_url, role, created_at')
+        .then((r) => r, () => ({ data: null })),
+      sbAdmin
+        .from('user_gamification')
+        .select(
+          'user_id, display_name, avatar_url, points, streak_days, referrals_count, referral_code, referred_by, last_achievement_label, updated_at'
+        )
+        .then((r) => r, () => ({ data: null })),
+      sbAdmin
+        .from('quiz_daily_progress')
+        .select('user_id, answered_count, correct_count, status, completed_at')
+        .eq('day_date', todayCairo)
+        .then((r) => r, () => ({ data: null })),
+      sbAdmin
+        .from('quiz_user_answers')
+        .select('user_id, is_correct, points_awarded')
+        .then((r) => r, () => ({ data: null })),
+      sbAdmin
+        .from('push_subscriptions')
+        .select('user_identifier, is_active')
+        .eq('is_active', true)
+        .then((r) => r, () => ({ data: null })),
+    ]);
+
+    const profileById = new Map<string, Record<string, unknown>>();
+    for (const p of profilesRows || []) {
+      profileById.set(String(p.id), p as Record<string, unknown>);
+    }
+
+    const gamById = new Map<string, Record<string, unknown>>();
+    for (const g of gamRows || []) {
+      gamById.set(String(g.user_id), g as Record<string, unknown>);
+    }
+
+    const dailyById = new Map<string, Record<string, unknown>>();
+    for (const d of dailyRows || []) {
+      dailyById.set(String(d.user_id), d as Record<string, unknown>);
+    }
+
+    const answerStatsById = new Map<
+      string,
+      { total: number; correct: number; quizPoints: number }
+    >();
+    for (const a of answerRows || []) {
+      const row = a as { user_id: string; is_correct?: boolean; points_awarded?: number };
+      const cur = answerStatsById.get(row.user_id) || {
+        total: 0,
+        correct: 0,
+        quizPoints: 0,
+      };
+      cur.total += 1;
+      if (row.is_correct) {
+        cur.correct += 1;
+        cur.quizPoints += Math.max(0, Number(row.points_awarded) || 0);
+      }
+      answerStatsById.set(row.user_id, cur);
+    }
+
+    const pushCountByIdentifier = new Map<string, number>();
+    for (const sub of pushRows || []) {
+      const ident = String((sub as { user_identifier?: string }).user_identifier || '').trim();
+      if (!ident) continue;
+      pushCountByIdentifier.set(ident, (pushCountByIdentifier.get(ident) || 0) + 1);
+    }
+
+    const allUserIds = new Set<string>([
+      ...authUsers.map((u) => u.id),
+      ...profileById.keys(),
+      ...gamById.keys(),
+    ]);
+
+    const authById = new Map(authUsers.map((u) => [u.id, u]));
+
+    const users = Array.from(allUserIds)
+      .map((uid) => {
+        const authU = authById.get(uid);
+        const prof = profileById.get(uid);
+        const gam = gamById.get(uid);
+        const daily = dailyById.get(uid);
+        const ansStats = answerStatsById.get(uid) || {
+          total: 0,
+          correct: 0,
+          quizPoints: 0,
+        };
+        const meta = authU?.user_metadata || {};
+
+        const rawPhone =
+          (typeof prof?.phone === 'string' && prof.phone.trim()) ||
+          (typeof meta.phone === 'string' && meta.phone.trim()) ||
+          (authU?.phone && authU.phone.trim()) ||
+          null;
+        const rawEmail =
+          (typeof prof?.email === 'string' && prof.email.trim()) ||
+          (authU?.email && authU.email.trim()) ||
+          null;
+        const cleanDisplayEmail =
+          rawEmail && rawEmail.endsWith('@phone.zadalmuslim.app')
+            ? null
+            : rawEmail;
+
+        const derivedPhoneFromEmail =
+          !rawPhone && rawEmail && /^p(01[0125]\d{8})@phone\.zadalmuslim\.app$/i.test(rawEmail)
+            ? rawEmail.slice(1, 12)
+            : null;
+        const finalPhone = rawPhone || derivedPhoneFromEmail;
+
+        const fullName =
+          pickRealMemberName(
+            typeof prof?.full_name === 'string' ? prof.full_name : null,
+            typeof meta.full_name === 'string' ? meta.full_name : null,
+            typeof gam?.display_name === 'string' ? gam.display_name : null
+          ) ||
+          finalPhone ||
+          cleanDisplayEmail ||
+          'مستخدم مسجل';
+
+        const avatarUrl = pickValidAvatar(
+          typeof prof?.avatar_url === 'string' ? prof.avatar_url : null,
+          typeof meta.avatar_url === 'string' ? meta.avatar_url : null,
+          typeof gam?.avatar_url === 'string' ? gam.avatar_url : null
+        );
+
+        const role: 'admin' | 'member' =
+          prof?.role === 'admin' ? 'admin' : 'member';
+
+        const gamPoints = Math.max(0, Number(gam?.points) || 0);
+        const points = Math.max(gamPoints, ansStats.quizPoints);
+
+        const pushCount =
+          (finalPhone ? pushCountByIdentifier.get(finalPhone) || 0 : 0) +
+          (pushCountByIdentifier.get(uid) || 0) +
+          (cleanDisplayEmail ? pushCountByIdentifier.get(cleanDisplayEmail) || 0 : 0);
+
+        return {
+          id: uid,
+          fullName,
+          phone: finalPhone,
+          email: cleanDisplayEmail,
+          avatarUrl,
+          role,
+          createdAt:
+            authU?.created_at ||
+            (typeof prof?.created_at === 'string' ? prof.created_at : null) ||
+            (typeof gam?.updated_at === 'string' ? gam.updated_at : new Date().toISOString()),
+          lastSignInAt: authU?.last_sign_in_at || null,
+          points,
+          badgeTitle: computeBadgeProgress(points).badge_title,
+          streakDays: Number(gam?.streak_days) || 0,
+          referralsCount: Number(gam?.referrals_count) || 0,
+          referralCode:
+            typeof gam?.referral_code === 'string' ? gam.referral_code : null,
+          referredBy:
+            typeof gam?.referred_by === 'string' ? gam.referred_by : null,
+          lastAchievementLabel:
+            typeof gam?.last_achievement_label === 'string'
+              ? gam.last_achievement_label
+              : null,
+          quizTodayAnswered: Number(daily?.answered_count) || 0,
+          quizTodayCorrect: Number(daily?.correct_count) || 0,
+          quizTodayStatus:
+            daily?.status === 'completed' || daily?.status === 'in_progress'
+              ? (daily.status as 'completed' | 'in_progress')
+              : ('not_started' as const),
+          quizTotalAnswered: ansStats.total,
+          quizTotalCorrect: ansStats.correct,
+          pushSubscriptionsCount: pushCount,
+        };
+      })
+      .sort(
+        (a, b) =>
+          new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
+      );
+
+    res.json({
+      source: 'supabase',
+      users,
+      totalCount: users.length,
+      diagnostics: {
+        supabaseUrlConfigured: Boolean(rawUrl),
+        supabaseAnonKeyConfigured: anonConfigured,
+        supabaseServiceRoleConfigured: serviceKeyConfigured,
+        supabaseHost,
+        authConnected,
+        authError,
+        tables: tableDiagnostics,
+        checkedAt: new Date().toISOString(),
+      },
+    });
+  });
 
   // ============================================================================
   // Web Push Subscriptions & Preferences (Public / Device Endpoints)

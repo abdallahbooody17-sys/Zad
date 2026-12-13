@@ -677,3 +677,52 @@ export interface AdminQuizAnalytics {
   }>;
   source: 'supabase' | 'server-store';
 }
+
+export interface AdminUserTableDiagnostic {
+  ok: boolean;
+  count: number;
+  error: string | null;
+}
+
+export interface AdminSupabaseDiagnostics {
+  supabaseUrlConfigured: boolean;
+  supabaseAnonKeyConfigured: boolean;
+  supabaseServiceRoleConfigured: boolean;
+  supabaseHost: string | null;
+  authConnected: boolean;
+  authError: string | null;
+  tables: Record<string, AdminUserTableDiagnostic>;
+  checkedAt: string;
+}
+
+export interface AdminRegisteredUser {
+  id: string;
+  fullName: string;
+  phone: string | null;
+  email: string | null;
+  avatarUrl: string | null;
+  role: 'admin' | 'member';
+  createdAt: string;
+  lastSignInAt: string | null;
+  points: number;
+  badgeTitle: string;
+  streakDays: number;
+  referralsCount: number;
+  referralCode: string | null;
+  referredBy: string | null;
+  lastAchievementLabel: string | null;
+  quizTodayAnswered: number;
+  quizTodayCorrect: number;
+  quizTodayStatus: 'not_started' | 'in_progress' | 'completed';
+  quizTotalAnswered: number;
+  quizTotalCorrect: number;
+  pushSubscriptionsCount: number;
+}
+
+export interface AdminUsersResponse {
+  source: 'supabase' | 'not-configured';
+  users: AdminRegisteredUser[];
+  totalCount: number;
+  diagnostics: AdminSupabaseDiagnostics;
+}
+

@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
+  Award,
   Bell,
   BellRing,
   CalendarClock,
@@ -10,24 +11,32 @@ import {
   Database,
   Eye,
   EyeOff,
+  Flame,
   HelpCircle,
   History,
   Image as ImageIcon,
   Link2,
   LoaderCircle,
+  Mail,
   Pencil,
+  Phone,
   Plus,
   RefreshCw,
+  Search,
   Send,
   ShieldCheck,
   Sparkles,
   Trash2,
+  UserRound,
   Users,
   XCircle,
 } from 'lucide-react';
 import {
   CATEGORIES,
   CONTENT_CATEGORIES,
+  type AdminRegisteredUser,
+  type AdminSupabaseDiagnostics,
+  type AdminUsersResponse,
   type ContentCategory,
   type DailyReminder,
   type Notice,
@@ -106,7 +115,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   onDeleteNotice,
 }) => {
   const [adminTab, setAdminTab] = useState<
-    'posts' | 'quiz' | 'notices' | 'push' | 'reminders' | 'calendar'
+    'posts' | 'users' | 'quiz' | 'notices' | 'push' | 'reminders' | 'calendar'
   >('posts');
 
   // Content management state
@@ -164,6 +173,19 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const [hijriOffset, setHijriOffset] = useState<number>(0);
   const [savingHijriOffset, setSavingHijriOffset] = useState(false);
   const [hijriPreviewText, setHijriPreviewText] = useState<string>('');
+
+  // Registered users directory (synced from Supabase)
+  const [registeredUsers, setRegisteredUsers] = useState<AdminRegisteredUser[]>(
+    []
+  );
+  const [usersSource, setUsersSource] = useState<
+    'supabase' | 'not-configured' | null
+  >(null);
+  const [usersDiagnostics, setUsersDiagnostics] =
+    useState<AdminSupabaseDiagnostics | null>(null);
+  const [usersLoading, setUsersLoading] = useState(false);
+  const [usersError, setUsersError] = useState<string | null>(null);
+  const [usersSearch, setUsersSearch] = useState('');
 
   const [confirmDelete, setConfirmDelete] = useState<{
     type: 'post' | 'notice';
@@ -256,10 +278,55 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     }
   }, []);
 
+  const loadRegisteredUsers = useCallback(async () => {
+    setUsersLoading(true);
+    setUsersError(null);
+    try {
+      const headers = await getAdminHeaders();
+      const res = await fetch('/api/admin/users', {
+        credentials: 'same-origin',
+        cache: 'no-store',
+        headers: {
+          'X-Requested-With': 'XMLHttpRequest',
+          ...headers,
+        },
+      });
+      const data = (await res.json().catch(() => ({}))) as
+        | (AdminUsersResponse & { error?: string })
+        | { error?: string };
+
+      if (!res.ok || !('users' in data)) {
+        setUsersError(
+          data.error || 'تعذر جلب قائمة المسجلين من قاعدة البيانات.'
+        );
+        return;
+      }
+
+      setRegisteredUsers(data.users || []);
+      setUsersSource(data.source);
+      setUsersDiagnostics(data.diagnostics || null);
+    } catch {
+      setUsersError('تعذر الاتصال بالخادم لفحص المسجلين وقاعدة البيانات.');
+    } finally {
+      setUsersLoading(false);
+    }
+  }, [getAdminHeaders]);
+
+  const filteredRegisteredUsers = useMemo(() => {
+    const q = usersSearch.trim().toLowerCase();
+    if (!q) return registeredUsers;
+    return registeredUsers.filter((u) =>
+      `${u.fullName} ${u.phone ?? ''} ${u.email ?? ''} ${u.referralCode ?? ''} ${u.badgeTitle}`
+        .toLowerCase()
+        .includes(q)
+    );
+  }, [registeredUsers, usersSearch]);
+
   useEffect(() => {
     void loadPushOverview();
     void loadCalendarSettings();
-  }, [loadPushOverview, loadCalendarSettings]);
+    void loadRegisteredUsers();
+  }, [loadPushOverview, loadCalendarSettings, loadRegisteredUsers]);
 
   async function handleSaveHijriOffset(nextOffset: number) {
     setSavingHijriOffset(true);
@@ -728,6 +795,22 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
         <button
           type="button"
+          onClick={() => {
+            setAdminTab('users');
+            void loadRegisteredUsers();
+          }}
+          className={`min-h-[42px] rounded-[11px] text-[12px] font-semibold flex items-center justify-center gap-1.5 transition-colors ${
+            adminTab === 'users'
+              ? 'bg-[#1b3b2d] text-[#a7e6c4]'
+              : 'text-[#93a098] hover:text-[#f1f2ec]'
+          }`}
+        >
+          <Users size={14} />
+          <span>المسجلين في المنصة ({registeredUsers.length})</span>
+        </button>
+
+        <button
+          type="button"
           onClick={() => setAdminTab('quiz')}
           className={`min-h-[42px] rounded-[11px] text-[12px] font-semibold flex items-center justify-center gap-1.5 transition-colors ${
             adminTab === 'quiz'
@@ -742,7 +825,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         <button
           type="button"
           onClick={() => setAdminTab('calendar')}
-          className={`min-h-[42px] rounded-[11px] text-[12px] font-semibold flex items-center justify-center gap-1.5 transition-colors ${
+          className={`col-span-2 min-h-[42px] rounded-[11px] text-[12px] font-semibold flex items-center justify-center gap-1.5 transition-colors ${
             adminTab === 'calendar'
               ? 'bg-[#2a2315] border border-[#c9ad72]/70 text-[#f0d89d]'
               : 'text-[#c9ad72]/85 hover:text-[#f0d89d]'
@@ -752,6 +835,333 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           <span>التاريخ الهجري ({hijriOffset > 0 ? `+${hijriOffset}` : hijriOffset})</span>
         </button>
       </div>
+
+      {adminTab === 'users' && (
+        <div className="space-y-4">
+          <div className="flex items-center justify-between gap-2">
+            <div>
+              <h3 className="text-[14px] font-bold text-[#f1f2ec]">
+                المسجلين في المنصة وفحص Supabase
+              </h3>
+              <p className="text-[11px] text-[#9eb0a5] mt-0.5">
+                بيانات حقيقية متزامنة مباشرة مع قاعدة البيانات بدون أي بيانات وهمية.
+              </p>
+            </div>
+            <button
+              type="button"
+              disabled={usersLoading}
+              onClick={() => void loadRegisteredUsers()}
+              className="min-h-[38px] px-3 rounded-[11px] border border-[#2d5843] bg-[#14281f] text-[#a5e1bd] text-[11px] font-semibold flex items-center gap-1.5 shrink-0"
+            >
+              <RefreshCw
+                size={13}
+                className={usersLoading ? 'animate-spin' : ''}
+              />
+              <span>تحديث</span>
+            </button>
+          </div>
+
+          {usersError && (
+            <div className="rounded-[14px] border border-[#5e2a2f] bg-[#1e1012] p-3.5 text-[12px] text-[#f09b9b] flex items-start gap-2">
+              <XCircle size={16} className="shrink-0 mt-0.5" />
+              <span>{usersError}</span>
+            </div>
+          )}
+
+          {usersDiagnostics && (
+            <div className="rounded-[18px] border border-[#24342b] bg-[#0e1512] p-3.5 space-y-3">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <Database
+                    size={16}
+                    className={
+                      usersSource === 'supabase' && usersDiagnostics.authConnected
+                        ? 'text-[#55c69a]'
+                        : 'text-[#c9ad72]'
+                    }
+                  />
+                  <b className="text-[12px] text-[#f1f2ec]">
+                    حالة اتصال Supabase والمشروع
+                  </b>
+                </div>
+                <span
+                  className={`px-2 py-0.5 rounded-full text-[10px] font-bold border ${
+                    usersSource === 'supabase' && usersDiagnostics.authConnected
+                      ? 'border-[#336b4d] bg-[#13291e] text-[#83d2a7]'
+                      : 'border-[#5c4923] bg-[#211a0e] text-[#f0d89d]'
+                  }`}
+                >
+                  {usersSource === 'supabase' && usersDiagnostics.authConnected
+                    ? 'متصل بـ Supabase'
+                    : 'غير مكتمل الربط في هذه البيئة'}
+                </span>
+              </div>
+
+              <div className="grid grid-cols-3 gap-1.5 text-[10px]">
+                <div className="rounded-[10px] border border-[#1d2922] bg-[#090e0c] p-2">
+                  <span className="block text-[#8c9b92]">URL</span>
+                  <b
+                    className={
+                      usersDiagnostics.supabaseUrlConfigured
+                        ? 'text-[#55c69a]'
+                        : 'text-[#e08989]'
+                    }
+                  >
+                    {usersDiagnostics.supabaseUrlConfigured ? 'مضبوط' : 'غير مضبوط'}
+                  </b>
+                </div>
+                <div className="rounded-[10px] border border-[#1d2922] bg-[#090e0c] p-2">
+                  <span className="block text-[#8c9b92]">Anon Key</span>
+                  <b
+                    className={
+                      usersDiagnostics.supabaseAnonKeyConfigured
+                        ? 'text-[#55c69a]'
+                        : 'text-[#e08989]'
+                    }
+                  >
+                    {usersDiagnostics.supabaseAnonKeyConfigured
+                      ? 'مضبوط'
+                      : 'غير مضبوط'}
+                  </b>
+                </div>
+                <div className="rounded-[10px] border border-[#1d2922] bg-[#090e0c] p-2">
+                  <span className="block text-[#8c9b92]">Service Key</span>
+                  <b
+                    className={
+                      usersDiagnostics.supabaseServiceRoleConfigured
+                        ? 'text-[#55c69a]'
+                        : 'text-[#e08989]'
+                    }
+                  >
+                    {usersDiagnostics.supabaseServiceRoleConfigured
+                      ? 'مضبوط'
+                      : 'غير مضبوط'}
+                  </b>
+                </div>
+              </div>
+
+              {usersDiagnostics.supabaseHost && (
+                <p
+                  dir="ltr"
+                  className="text-[10px] text-[#9eb0a5] text-left font-mono truncate"
+                >
+                  Host: {usersDiagnostics.supabaseHost}
+                </p>
+              )}
+
+              {usersDiagnostics.authError && (
+                <p className="text-[11px] text-[#e8b878] leading-[1.6]">
+                  ملاحظة فحص الاتصال: {usersDiagnostics.authError}
+                </p>
+              )}
+
+              <div className="grid grid-cols-3 gap-1.5">
+                {Object.entries(usersDiagnostics.tables).map(([tbl, info]) => (
+                  <div
+                    key={tbl}
+                    className="rounded-[10px] border border-[#1b2721] bg-[#090d0b] px-2 py-1.5 text-[10px]"
+                  >
+                    <span className="block font-mono text-[#a6b6ac] truncate">
+                      {tbl}
+                    </span>
+                    <div className="flex items-center justify-between mt-0.5">
+                      <span
+                        className={
+                          info.ok ? 'text-[#55c69a] font-bold' : 'text-[#e08989]'
+                        }
+                      >
+                        {info.ok ? 'سليم' : 'تعذر'}
+                      </span>
+                      <span className="text-[#f1f2ec] font-bold tabular-nums">
+                        {info.count}
+                      </span>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
+          <div className="grid grid-cols-2 gap-2">
+            <div className="rounded-[14px] border border-[#202c26] bg-[#101613] p-3 text-center">
+              <span className="block text-[18px] font-bold text-[#f1f2ec] tabular-nums">
+                {registeredUsers.length}
+              </span>
+              <small className="text-[10px] text-[#55c69a]">إجمالي المسجلين</small>
+            </div>
+            <div className="rounded-[14px] border border-[#202c26] bg-[#101613] p-3 text-center">
+              <span className="block text-[18px] font-bold text-[#f0d89d] tabular-nums">
+                {registeredUsers
+                  .reduce((acc, u) => acc + (u.points || 0), 0)
+                  .toLocaleString('ar-EG')}
+              </span>
+              <small className="text-[10px] text-[#c9ad72]">مجموع النقاط</small>
+            </div>
+          </div>
+
+          <div className="relative">
+            <Search
+              size={15}
+              className="absolute right-3.5 top-1/2 -translate-y-1/2 text-[#738379]"
+            />
+            <input
+              type="search"
+              value={usersSearch}
+              onChange={(e) => setUsersSearch(e.target.value)}
+              placeholder="ابحث بالاسم أو رقم الهاتف أو البريد أو كود الدعوة..."
+              className="w-full min-h-[42px] bg-[#0a0f0d] border border-[#223029] rounded-[12px] pr-9 pl-3 text-[12px] text-[#f1f2ec] focus:outline-none focus:border-[#55c69a]"
+            />
+          </div>
+
+          {usersLoading && registeredUsers.length === 0 ? (
+            <div className="rounded-[18px] border border-[#202c26] bg-[#101613] p-8 flex items-center justify-center gap-2 text-[12px] text-[#93a098]">
+              <LoaderCircle size={16} className="animate-spin text-[#55c69a]" />
+              <span>جاري جلب بيانات المسجلين الحقيقيين...</span>
+            </div>
+          ) : filteredRegisteredUsers.length === 0 ? (
+            <div className="rounded-[18px] border border-[#202c26] bg-[#101613] p-6 text-center space-y-1.5">
+              <Users size={26} className="mx-auto text-[#66776d]" />
+              <b className="block text-[13px] text-[#e5ece7]">
+                {registeredUsers.length === 0
+                  ? 'لا يوجد مسجلون بعد في قاعدة البيانات الحالية'
+                  : 'لا توجد نتائج مطابقة للبحث'}
+              </b>
+              <p className="text-[11px] text-[#8d9c93] leading-[1.7]">
+                {usersSource === 'not-configured'
+                  ? 'عند تشغيل الموقع مع متغيرات Supabase على Vercel، ستظهر هنا كل الحسابات المسجلة فورياً مع نقاطها وصورها.'
+                  : 'أي عضو يسجل حساباً جديداً سيظهر هنا مباشرة بكامل بياناته الحقيقية.'}
+              </p>
+            </div>
+          ) : (
+            <div className="space-y-2.5">
+              {filteredRegisteredUsers.map((u) => (
+                <article
+                  key={u.id}
+                  className="rounded-[18px] border border-[#223029] bg-[#101613] p-3.5 space-y-3"
+                >
+                  <div className="flex items-start gap-3">
+                    <div className="w-12 h-12 rounded-[15px] bg-[#183327] border border-[#2f5b47] text-[#55c69a] grid place-items-center overflow-hidden shrink-0">
+                      {u.avatarUrl ? (
+                        <img
+                          src={u.avatarUrl}
+                          alt={u.fullName}
+                          className="w-full h-full object-cover"
+                        />
+                      ) : (
+                        <UserRound size={22} />
+                      )}
+                    </div>
+
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center justify-between gap-2">
+                        <b className="text-[13px] font-bold text-[#f1f2ec] truncate">
+                          {u.fullName}
+                        </b>
+                        <span
+                          className={`px-2 py-0.5 rounded-[7px] text-[10px] font-bold shrink-0 ${
+                            u.role === 'admin'
+                              ? 'bg-[#2a2315] text-[#f0d89d] border border-[#5a4b29]'
+                              : 'bg-[#14291f] text-[#83d2a7] border border-[#2a543f]'
+                          }`}
+                        >
+                          {u.role === 'admin' ? 'أدمن' : 'عضو'}
+                        </span>
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-x-3 gap-y-1 mt-1 text-[11px] text-[#9eb0a5]">
+                        {u.phone && (
+                          <span dir="ltr" className="inline-flex items-center gap-1">
+                            <Phone size={11} className="text-[#55c69a]" />
+                            <span>{u.phone}</span>
+                          </span>
+                        )}
+                        {u.email && (
+                          <span dir="ltr" className="inline-flex items-center gap-1 truncate">
+                            <Mail size={11} className="text-[#c9ad72]" />
+                            <span>{u.email}</span>
+                          </span>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-3 gap-1.5 text-[10px]">
+                    <div className="rounded-[10px] border border-[#1d2922] bg-[#0a0f0d] px-2.5 py-2">
+                      <span className="flex items-center gap-1 text-[#c9ad72]">
+                        <Award size={11} />
+                        <span>النقاط</span>
+                      </span>
+                      <b className="block text-[12px] text-[#f0d89d] tabular-nums mt-0.5">
+                        {u.points.toLocaleString('ar-EG')}
+                      </b>
+                      <small className="text-[9px] text-[#7f9086] truncate block">
+                        {u.badgeTitle}
+                      </small>
+                    </div>
+
+                    <div className="rounded-[10px] border border-[#1d2922] bg-[#0a0f0d] px-2.5 py-2">
+                      <span className="flex items-center gap-1 text-[#55c69a]">
+                        <HelpCircle size={11} />
+                        <span>اختبر دينك</span>
+                      </span>
+                      <b className="block text-[12px] text-[#f1f2ec] tabular-nums mt-0.5">
+                        اليوم: {u.quizTodayAnswered}/25
+                      </b>
+                      <small className="text-[9px] text-[#7f9086] block">
+                        إجمالي: {u.quizTotalCorrect}/{u.quizTotalAnswered}
+                      </small>
+                    </div>
+
+                    <div className="rounded-[10px] border border-[#1d2922] bg-[#0a0f0d] px-2.5 py-2">
+                      <span className="flex items-center gap-1 text-[#e09d55]">
+                        <Flame size={11} />
+                        <span>التفاعل</span>
+                      </span>
+                      <b className="block text-[12px] text-[#f1f2ec] tabular-nums mt-0.5">
+                        سلسلة {u.streakDays}
+                      </b>
+                      <small className="text-[9px] text-[#7f9086] block">
+                        دعوات: {u.referralsCount} · إشعارات: {u.pushSubscriptionsCount}
+                      </small>
+                    </div>
+                  </div>
+
+                  <div className="flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-[#1b2721] text-[10px] text-[#839188]">
+                    <span>
+                      التسجيل:{' '}
+                      {new Date(u.createdAt).toLocaleDateString('ar-EG', {
+                        year: 'numeric',
+                        month: 'short',
+                        day: 'numeric',
+                      })}
+                    </span>
+                    {u.lastSignInAt && (
+                      <span>
+                        آخر دخول:{' '}
+                        {new Date(u.lastSignInAt).toLocaleDateString('ar-EG', {
+                          month: 'short',
+                          day: 'numeric',
+                        })}
+                      </span>
+                    )}
+                    {u.referralCode && (
+                      <span dir="ltr" className="font-mono text-[#c9ad72]">
+                        {u.referralCode}
+                      </span>
+                    )}
+                  </div>
+
+                  {u.lastAchievementLabel && (
+                    <p className="text-[10px] text-[#9eb8a9] bg-[#0b130f] border border-[#1d2d25] rounded-[9px] px-2.5 py-1.5">
+                      آخر إنجاز: {u.lastAchievementLabel}
+                    </p>
+                  )}
+                </article>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
 
       {adminTab === 'quiz' && (
         <AdminQuizManager

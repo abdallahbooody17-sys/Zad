@@ -137,15 +137,27 @@ export function normalizeReferralCode(raw: unknown): string {
     .slice(0, 16);
 }
 
+function isPlaceholderDisplayName(name?: string | null): boolean {
+  const cleaned = typeof name === 'string' ? name.trim() : '';
+  return (
+    !cleaned ||
+    cleaned === 'عضو زاد المسلم' ||
+    cleaned === 'مستخدم زاد المسلم'
+  );
+}
+
 function createInitialRecord(params: {
   userId: string;
   displayName?: string | null;
   avatarUrl?: string | null;
 }): StoredUserGamification {
   const now = new Date().toISOString();
+  const initialName = !isPlaceholderDisplayName(params.displayName)
+    ? params.displayName!.trim()
+    : 'عضو زاد المسلم';
   return {
     user_id: params.userId,
-    display_name: params.displayName?.trim() || 'عضو زاد المسلم',
+    display_name: initialName,
     avatar_url: params.avatarUrl || null,
     points: 0,
     referral_code: deriveReferralCode(params.userId),
@@ -172,8 +184,24 @@ export async function ensureUserGamification(params: {
   userId: string;
   displayName?: string | null;
   avatarUrl?: string | null;
+  clearAvatar?: boolean;
 }): Promise<{ record: StoredUserGamification; source: 'supabase' | 'server-store' }> {
-  const { sb, getLocalStore, saveLocalStore, userId, displayName, avatarUrl } = params;
+  const {
+    sb,
+    getLocalStore,
+    saveLocalStore,
+    userId,
+    displayName,
+    avatarUrl,
+    clearAvatar = false,
+  } = params;
+  const incomingRealName = !isPlaceholderDisplayName(displayName)
+    ? displayName!.trim()
+    : null;
+  const incomingAvatar =
+    typeof avatarUrl === 'string' && avatarUrl.trim().length > 0
+      ? avatarUrl.trim()
+      : null;
 
   if (sb) {
     try {
@@ -186,13 +214,20 @@ export async function ensureUserGamification(params: {
       if (!error) {
         let row = existing as Omit<StoredUserGamification, 'transactions'> | null;
         if (!row) {
-          const initial = createInitialRecord({ userId, displayName, avatarUrl });
+          const initial = createInitialRecord({
+            userId,
+            displayName: incomingRealName,
+            avatarUrl: incomingAvatar,
+          });
           const { transactions: _initialTx, ...fullPayload } = initial;
           let { data: inserted, error: insertErr } = await sb
             .from('user_gamification')
-            .insert(fullPayload)
+            .upsert(fullPayload, {
+              onConflict: 'user_id',
+              ignoreDuplicates: true,
+            })
             .select('*')
-            .single();
+            .maybeSingle();
 
           if (insertErr) {
             // Fallback in case older DB schema lacks newer optional columns
@@ -204,42 +239,73 @@ export async function ensureUserGamification(params: {
             } = fullPayload;
             const retry = await sb
               .from('user_gamification')
-              .insert(legacyPayload)
+              .upsert(legacyPayload, {
+                onConflict: 'user_id',
+                ignoreDuplicates: true,
+              })
               .select('*')
-              .single();
+              .maybeSingle();
             inserted = retry.data;
             insertErr = retry.error;
           }
 
           if (!insertErr && inserted) {
             row = inserted as Omit<StoredUserGamification, 'transactions'>;
-          }
-        } else if (
-          (displayName && displayName.trim() && row.display_name !== displayName.trim()) ||
-          (avatarUrl !== undefined && avatarUrl !== row.avatar_url)
-        ) {
-          const patch: Record<string, unknown> = {};
-          if (displayName && displayName.trim()) patch.display_name = displayName.trim();
-          if (avatarUrl !== undefined) patch.avatar_url = avatarUrl;
-          const { data: updated } = await sb
-            .from('user_gamification')
-            .update(patch)
-            .eq('user_id', userId)
-            .select('*')
-            .single();
-          if (updated) {
-            row = updated as Omit<StoredUserGamification, 'transactions'>;
+          } else {
+            // If another concurrent request inserted first, fetch the winning row
+            const { data: refetch } = await sb
+              .from('user_gamification')
+              .select('*')
+              .eq('user_id', userId)
+              .maybeSingle();
+            if (refetch) {
+              row = refetch as Omit<StoredUserGamification, 'transactions'>;
+            }
           }
         }
 
         if (row) {
+          const patch: Record<string, unknown> = {};
+          if (incomingRealName && row.display_name !== incomingRealName) {
+            patch.display_name = incomingRealName;
+          }
+          if (clearAvatar) {
+            if (row.avatar_url !== null) patch.avatar_url = null;
+          } else if (incomingAvatar && row.avatar_url !== incomingAvatar) {
+            patch.avatar_url = incomingAvatar;
+          }
+
+          if (Object.keys(patch).length > 0) {
+            const { data: updated } = await sb
+              .from('user_gamification')
+              .update(patch)
+              .eq('user_id', userId)
+              .select('*')
+              .maybeSingle();
+            if (updated) {
+              row = updated as Omit<StoredUserGamification, 'transactions'>;
+            }
+          }
+
           let txs: StoredPointTransaction[] = [];
-          const { data: txData, error: txErr } = await sb
-            .from('point_transactions')
-            .select('id, action_key, label, points, source_ref, created_at')
-            .eq('user_id', userId)
-            .order('created_at', { ascending: false })
-            .limit(25);
+          const [{ data: txData, error: txErr }, { data: allTxPts }, { data: quizAnsPts }] =
+            await Promise.all([
+              sb
+                .from('point_transactions')
+                .select('id, action_key, label, points, source_ref, created_at')
+                .eq('user_id', userId)
+                .order('created_at', { ascending: false })
+                .limit(25),
+              sb
+                .from('point_transactions')
+                .select('points')
+                .eq('user_id', userId),
+              sb
+                .from('quiz_user_answers')
+                .select('points_awarded, is_correct')
+                .eq('user_id', userId),
+            ]);
+
           if (!txErr && Array.isArray(txData)) {
             txs = txData as StoredPointTransaction[];
           } else {
@@ -251,9 +317,45 @@ export async function ensureUserGamification(params: {
               .limit(25);
             txs = (legacyTxData || []) as StoredPointTransaction[];
           }
+
+          const currentPoints = Math.max(0, Number(row.points) || 0);
+          const txSum = Array.isArray(allTxPts)
+            ? allTxPts.reduce(
+                (acc, t) => acc + Math.max(0, Number((t as { points?: number }).points) || 0),
+                0
+              )
+            : 0;
+          const quizSum = Array.isArray(quizAnsPts)
+            ? quizAnsPts.reduce((acc, a) => {
+                const item = a as { points_awarded?: number; is_correct?: boolean };
+                return (
+                  acc +
+                  (item.is_correct
+                    ? Math.max(0, Number(item.points_awarded) || 0)
+                    : 0)
+                );
+              }, 0)
+            : 0;
+
+          const reconciledPoints = Math.max(currentPoints, txSum, quizSum);
+          if (reconciledPoints > currentPoints) {
+            const { data: ptsUpdated } = await sb
+              .from('user_gamification')
+              .update({ points: reconciledPoints })
+              .eq('user_id', userId)
+              .select('*')
+              .maybeSingle();
+            if (ptsUpdated) {
+              row = ptsUpdated as Omit<StoredUserGamification, 'transactions'>;
+            } else {
+              row = { ...row, points: reconciledPoints };
+            }
+          }
+
           return {
             record: {
               ...row,
+              points: Math.max(Number(row.points) || 0, reconciledPoints),
               goal_5000_reached_at: row.goal_5000_reached_at ?? null,
               last_achievement_label: row.last_achievement_label ?? null,
               last_achievement_at: row.last_achievement_at ?? null,
@@ -272,15 +374,24 @@ export async function ensureUserGamification(params: {
   let current = store.users[userId];
   let dirty = false;
   if (!current) {
-    current = createInitialRecord({ userId, displayName, avatarUrl });
+    current = createInitialRecord({
+      userId,
+      displayName: incomingRealName,
+      avatarUrl: incomingAvatar,
+    });
     dirty = true;
   } else {
-    if (displayName && displayName.trim() && current.display_name !== displayName.trim()) {
-      current = { ...current, display_name: displayName.trim() };
+    if (incomingRealName && current.display_name !== incomingRealName) {
+      current = { ...current, display_name: incomingRealName };
       dirty = true;
     }
-    if (avatarUrl !== undefined && current.avatar_url !== avatarUrl) {
-      current = { ...current, avatar_url: avatarUrl };
+    if (clearAvatar) {
+      if (current.avatar_url !== null) {
+        current = { ...current, avatar_url: null };
+        dirty = true;
+      }
+    } else if (incomingAvatar && current.avatar_url !== incomingAvatar) {
+      current = { ...current, avatar_url: incomingAvatar };
       dirty = true;
     }
   }
@@ -316,17 +427,55 @@ export async function getLeaderboard(params: {
         .order('points', { ascending: false })
         .limit(10);
       if (!error && Array.isArray(data)) {
-        return data.map((row, idx) => ({
-          rank: idx + 1,
-          display_name:
-            typeof row.display_name === 'string' && row.display_name.trim()
-              ? row.display_name
-              : 'عضو زاد المسلم',
-          avatar_url: typeof row.avatar_url === 'string' ? row.avatar_url : null,
-          points: Number(row.points) || 0,
-          badge_title: computeBadgeProgress(Number(row.points) || 0).badge_title,
-          is_me: row.user_id === currentUserId,
-        }));
+        const missingIds = data
+          .filter(
+            (r) =>
+              isPlaceholderDisplayName(
+                typeof r.display_name === 'string' ? r.display_name : null
+              ) || !r.avatar_url
+          )
+          .map((r) => String(r.user_id));
+
+        const profileMap = new Map<
+          string,
+          { full_name?: string | null; avatar_url?: string | null }
+        >();
+        if (missingIds.length > 0) {
+          const { data: profs } = await sb
+            .from('profiles')
+            .select('id, full_name, avatar_url')
+            .in('id', missingIds);
+          if (Array.isArray(profs)) {
+            for (const p of profs) {
+              profileMap.set(String(p.id), {
+                full_name: typeof p.full_name === 'string' ? p.full_name : null,
+                avatar_url:
+                  typeof p.avatar_url === 'string' ? p.avatar_url : null,
+              });
+            }
+          }
+        }
+
+        return data.map((row, idx) => {
+          const prof = profileMap.get(String(row.user_id));
+          const resolvedName = !isPlaceholderDisplayName(row.display_name)
+            ? String(row.display_name).trim()
+            : !isPlaceholderDisplayName(prof?.full_name)
+            ? prof!.full_name!.trim()
+            : 'عضو زاد المسلم';
+          const resolvedAvatar =
+            (typeof row.avatar_url === 'string' && row.avatar_url) ||
+            prof?.avatar_url ||
+            null;
+          return {
+            rank: idx + 1,
+            display_name: resolvedName,
+            avatar_url: resolvedAvatar,
+            points: Number(row.points) || 0,
+            badge_title: computeBadgeProgress(Number(row.points) || 0).badge_title,
+            is_me: row.user_id === currentUserId,
+          };
+        });
       }
     } catch {
       // Fallback to local store

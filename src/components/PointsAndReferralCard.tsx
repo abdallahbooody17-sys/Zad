@@ -19,6 +19,7 @@ interface PointsAndReferralCardProps {
   loading: boolean;
   onClaimReferral: (code: string) => Promise<boolean>;
   onNotifyToast: (msg: string) => void;
+  onRetryLoad?: () => void;
 }
 
 export const PointsAndReferralCard: React.FC<PointsAndReferralCardProps> = ({
@@ -26,6 +27,7 @@ export const PointsAndReferralCard: React.FC<PointsAndReferralCardProps> = ({
   loading,
   onClaimReferral,
   onNotifyToast,
+  onRetryLoad,
 }) => {
   const [friendCodeInput, setFriendCodeInput] = useState('');
   const [claimingRef, setClaimingRef] = useState(false);
@@ -41,7 +43,32 @@ export const PointsAndReferralCard: React.FC<PointsAndReferralCardProps> = ({
     );
   }
 
-  if (!summary) return null;
+  if (!summary) {
+    return (
+      <div className="rounded-[20px] border border-[#3e3722] bg-[#141510] p-5 text-center space-y-3">
+        <div className="w-11 h-11 rounded-[14px] bg-[#262012] border border-[#5a4b29] text-[#c9ad72] grid place-items-center mx-auto">
+          <Award size={20} />
+        </div>
+        <div>
+          <b className="block text-[13px] text-[#f1f2ec]">
+            رصيد النقاط ودعوة الأصدقاء
+          </b>
+          <p className="text-[11px] text-[#9eb0a5] mt-1">
+            لم يتم استلام رصيد النقاط من الخادم بعد. اضغط للتحديث ومزامنة نقاطك.
+          </p>
+        </div>
+        {onRetryLoad && (
+          <button
+            type="button"
+            onClick={onRetryLoad}
+            className="min-h-[40px] px-4 rounded-[11px] bg-[#1b3b2d] border border-[#32694f] text-[#a5e1bd] text-[12px] font-semibold inline-flex items-center justify-center gap-1.5"
+          >
+            <span>تحديث النقاط الآن</span>
+          </button>
+        )}
+      </div>
+    );
+  }
 
   const inviteUrl =
     typeof window !== 'undefined'
