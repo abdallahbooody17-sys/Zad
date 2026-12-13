@@ -3,6 +3,7 @@ import {
   AlertTriangle,
   Bell,
   BellRing,
+  CalendarClock,
   CalendarDays,
   CheckCircle2,
   Clock,
@@ -11,6 +12,7 @@ import {
   EyeOff,
   HelpCircle,
   History,
+  Image as ImageIcon,
   Link2,
   LoaderCircle,
   Pencil,
@@ -21,6 +23,7 @@ import {
   Sparkles,
   Trash2,
   Users,
+  XCircle,
 } from 'lucide-react';
 import {
   CATEGORIES,
@@ -31,6 +34,7 @@ import {
   type Post,
   type PushLogEntry,
   type PushOverviewResponse,
+  type ScheduledPushNotification,
 } from '../types';
 import { AdminQuizManager } from './AdminQuizManager';
 import { CustomSelectSheet } from './CustomSelectSheet';
@@ -40,6 +44,7 @@ interface AdminDashboardProps {
   notices: Notice[];
   hasDatabasePosts: boolean;
   isDemoMode: boolean;
+  currentPushEndpoint?: string | null;
   getAdminHeaders: () => Promise<Record<string, string>>;
   onNotifyToast: (msg: string) => void;
   onRefreshContent: () => Promise<unknown>;
@@ -76,10 +81,11 @@ const TIMEZONE_OPTIONS = [
 
 const QUICK_URL_OPTIONS = [
   { label: 'الرئيسية', url: '/?tab=home' },
+  { label: 'القرآن', url: '/?tab=quran' },
+  { label: 'اختبر دينك', url: '/?tab=quiz' },
   { label: 'المكتبة', url: '/?tab=library' },
   { label: 'الأذكار', url: '/?tab=library&category=أذكار' },
   { label: 'الأدعية', url: '/?tab=library&category=أدعية' },
-  { label: 'القرآن', url: '/?tab=library&category=آيات قرآنية' },
   { label: 'الإشعارات', url: '/?tab=notifications' },
 ];
 
@@ -88,6 +94,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   notices,
   hasDatabasePosts,
   isDemoMode,
+  currentPushEndpoint = null,
   getAdminHeaders,
   onNotifyToast,
   onRefreshContent,
@@ -129,12 +136,23 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const [activeSubscribersCount, setActiveSubscribersCount] = useState(0);
   const [pushLogs, setPushLogs] = useState<PushLogEntry[]>([]);
   const [reminders, setReminders] = useState<DailyReminder[]>([]);
+  const [scheduledNotifications, setScheduledNotifications] = useState<
+    ScheduledPushNotification[]
+  >([]);
 
   const [pushTitle, setPushTitle] = useState('');
   const [pushBody, setPushBody] = useState('');
+  const [pushImageUrl, setPushImageUrl] = useState('');
   const [pushUrl, setPushUrl] = useState('/?tab=home');
   const [alsoSaveInApp, setAlsoSaveInApp] = useState(true);
+  const [scheduleEnabled, setScheduleEnabled] = useState(false);
+  const [scheduledFor, setScheduledFor] = useState('');
+  const [scheduleTimezone, setScheduleTimezone] = useState('Africa/Cairo');
   const [sendingPush, setSendingPush] = useState(false);
+  const [sendingTestPush, setSendingTestPush] = useState(false);
+  const [cancellingScheduledId, setCancellingScheduledId] = useState<
+    string | null
+  >(null);
 
   const [savingReminderId, setSavingReminderId] = useState<string | null>(null);
   const [testingReminderId, setTestingReminderId] = useState<string | null>(
@@ -197,6 +215,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       setActiveSubscribersCount(data.activeSubscribersCount);
       setPushLogs(data.logs || []);
       setReminders(data.reminders || []);
+      setScheduledNotifications(data.scheduledNotifications || []);
     } catch {
       setPushError('تعذر الاتصال بالخادم لجلب بيانات الإشعارات.');
     } finally {
@@ -350,11 +369,16 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   async function handleSendInstantPush(e: React.FormEvent) {
     e.preventDefault();
     if (!pushTitle.trim() || !pushBody.trim()) return;
+    if (scheduleEnabled && !scheduledFor.trim()) {
+      onNotifyToast('يرجى تحديد تاريخ ووقت جدولة الإشعار.');
+      return;
+    }
     setSendingPush(true);
     try {
       const headers = await getAdminHeaders();
       const res = await fetch('/api/admin/push/send', {
         method: 'POST',
+        credentials: 'same-origin',
         headers: {
           'Content-Type': 'application/json',
           ...headers,
@@ -363,10 +387,18 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           title: pushTitle.trim(),
           body: pushBody.trim(),
           url: pushUrl.trim() || '/',
+          imageUrl: pushImageUrl.trim() || null,
           alsoSaveInAppNotice: alsoSaveInApp,
+          ...(scheduleEnabled
+            ? {
+                scheduledFor: scheduledFor.trim(),
+                timezone: scheduleTimezone,
+              }
+            : {}),
         }),
       });
       const data = (await res.json().catch(() => ({}))) as {
+        scheduled?: boolean;
         sentCount?: number;
         failedCount?: number;
         totalSubscribers?: number;
@@ -374,7 +406,18 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         error?: string;
       };
       if (!res.ok) {
-        onNotifyToast(data.error || 'تعذر إرسال الإشعار الفوري.');
+        onNotifyToast(data.error || 'تعذر إرسال الإشعار.');
+        return;
+      }
+
+      if (data.scheduled) {
+        onNotifyToast('تمت جدولة الإشعار بنجاح وسيُرسل في الموعد المحدد.');
+        setPushTitle('');
+        setPushBody('');
+        setPushImageUrl('');
+        setScheduleEnabled(false);
+        setScheduledFor('');
+        await loadPushOverview();
         return;
       }
 
@@ -393,11 +436,80 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       }
       setPushTitle('');
       setPushBody('');
+      setPushImageUrl('');
       await Promise.all([loadPushOverview(), onRefreshContent()]);
     } catch {
       onNotifyToast('حدث خطأ أثناء إرسال الإشعار الفوري.');
     } finally {
       setSendingPush(false);
+    }
+  }
+
+  async function handleSendTestPush() {
+    setSendingTestPush(true);
+    try {
+      const headers = await getAdminHeaders();
+      const res = await fetch('/api/admin/push/test', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: {
+          'Content-Type': 'application/json',
+          ...headers,
+        },
+        body: JSON.stringify({
+          title: pushTitle.trim() || 'إشعار تجريبي — زاد المسلم',
+          body:
+            pushBody.trim() ||
+            'تجربة ناجحة لوصول إشعارات Web Push إلى جهازك حتى عند إغلاق التطبيق.',
+          url: pushUrl.trim() || '/?tab=notifications',
+          imageUrl: pushImageUrl.trim() || null,
+          endpoint: currentPushEndpoint || undefined,
+        }),
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        sentCount?: number;
+        error?: string;
+      };
+      if (!res.ok) {
+        onNotifyToast(data.error || 'تعذر إرسال الإشعار التجريبي.');
+        return;
+      }
+      onNotifyToast(
+        data.sentCount && data.sentCount > 0
+          ? 'تم إرسال الإشعار التجريبي إلى جهازك بنجاح.'
+          : 'لم يصل الإشعار التجريبي؛ تأكد من تفعيل الإشعارات على جهازك.'
+      );
+      await loadPushOverview();
+    } catch {
+      onNotifyToast('حدث خطأ أثناء إرسال الإشعار التجريبي.');
+    } finally {
+      setSendingTestPush(false);
+    }
+  }
+
+  async function handleCancelScheduled(id: string) {
+    setCancellingScheduledId(id);
+    try {
+      const headers = await getAdminHeaders();
+      const res = await fetch(
+        `/api/admin/push/scheduled/${encodeURIComponent(id)}`,
+        {
+          method: 'DELETE',
+          credentials: 'same-origin',
+          headers,
+        }
+      );
+      const data = (await res.json().catch(() => ({}))) as { error?: string };
+      if (!res.ok) {
+        onNotifyToast(data.error || 'تعذر إلغاء الإشعار المجدول.');
+        return;
+      }
+      onNotifyToast('تم إلغاء الإشعار المجدول.');
+      await loadPushOverview();
+    } catch {
+      onNotifyToast('حدث خطأ أثناء إلغاء الإشعار المجدول.');
+    } finally {
+      setCancellingScheduledId(null);
     }
   }
 
@@ -966,7 +1078,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           >
             <h3 className="text-[14px] font-bold text-[#f1f2ec] flex items-center gap-2">
               <Send size={16} className="text-[#55c69a]" />
-              <span>إرسال إشعار Web Push فوري لجميع المشتركين</span>
+              <span>إرسال إشعار Web Push فوري أو مجدول</span>
             </h3>
 
             <label className="block text-[11px] text-[#c9d1cb]">
@@ -991,6 +1103,20 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 onChange={(e) => setPushBody(e.target.value)}
                 placeholder="اكتب رسالة الإشعار التي ستظهر على شاشة هاتف المشترك..."
                 className="w-full bg-[#080d0b] border border-[#26342c] rounded-[12px] p-3 text-[12px] leading-[1.8] text-[#f1f2ec] focus:outline-none focus:border-[#55c69a]"
+              />
+            </label>
+
+            <label className="block text-[11px] text-[#c9d1cb]">
+              <span className="flex items-center gap-1.5 mb-1.5">
+                <ImageIcon size={13} className="text-[#55c69a]" />
+                <span>صورة اختيارية للإشعار (رابط https:// أو مسار محلي)</span>
+              </span>
+              <input
+                dir="ltr"
+                value={pushImageUrl}
+                onChange={(e) => setPushImageUrl(e.target.value)}
+                placeholder="https://example.com/banner.jpg"
+                className="w-full min-h-[42px] bg-[#080d0b] border border-[#26342c] rounded-[12px] px-3 text-[12px] text-[#f1f2ec] focus:outline-none focus:border-[#55c69a]"
               />
             </label>
 
@@ -1027,6 +1153,53 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               </div>
             </div>
 
+            <div className="rounded-[12px] bg-[#0a0f0d] border border-[#1f2b24] p-3 space-y-2.5">
+              <label className="flex items-center justify-between cursor-pointer">
+                <span className="text-[11px] text-[#d5ded6] flex items-center gap-1.5">
+                  <CalendarClock size={14} className="text-[#c9ad72]" />
+                  <span>جدولة الإشعار لوقت محدد لاحقاً</span>
+                </span>
+                <input
+                  type="checkbox"
+                  checked={scheduleEnabled}
+                  onChange={(e) => setScheduleEnabled(e.target.checked)}
+                  className="w-4 h-4 accent-[#c9ad72]"
+                />
+              </label>
+
+              {scheduleEnabled && (
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 pt-1">
+                  <label className="block text-[11px] text-[#c9d1cb]">
+                    <span className="block mb-1">التاريخ والوقت</span>
+                    <input
+                      type="datetime-local"
+                      required={scheduleEnabled}
+                      dir="ltr"
+                      value={scheduledFor}
+                      onChange={(e) => setScheduledFor(e.target.value)}
+                      className="w-full min-h-[42px] bg-[#080d0b] border border-[#26342c] rounded-[11px] px-3 text-[12px] text-[#f1f2ec] focus:outline-none focus:border-[#55c69a]"
+                    />
+                  </label>
+
+                  <div className="block text-[11px] text-[#c9d1cb]">
+                    <span className="block mb-1">المنطقة الزمنية</span>
+                    <CustomSelectSheet
+                      ariaLabel="المنطقة الزمنية للجدولة"
+                      value={scheduleTimezone}
+                      options={TIMEZONE_OPTIONS.map((tz) => ({
+                        value: tz.value,
+                        label: tz.label,
+                      }))}
+                      onChange={setScheduleTimezone}
+                      title="اختيار المنطقة الزمنية"
+                      searchable={false}
+                      triggerClassName="w-full min-h-[42px] bg-[#080d0b] border border-[#26342c] rounded-[11px] px-2.5 text-[11px] text-[#f1f2ec]"
+                    />
+                  </div>
+                </div>
+              )}
+            </div>
+
             <label className="flex items-center justify-between py-2.5 px-3 rounded-[12px] bg-[#0a0f0d] border border-[#1f2b24] cursor-pointer">
               <span className="text-[11px] text-[#d5ded6]">
                 حفظ نسخة أيضاً في تبويب الإشعارات داخل التطبيق
@@ -1039,19 +1212,135 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               />
             </label>
 
-            <button
-              type="submit"
-              disabled={sendingPush}
-              className="w-full min-h-[48px] rounded-[13px] bg-gradient-to-l from-[#247656] to-[#3ca77a] text-white text-[13px] font-bold flex items-center justify-center gap-2 shadow-[0_8px_22px_rgba(29,118,88,0.28)] disabled:opacity-60"
-            >
-              {sendingPush ? (
-                <LoaderCircle size={16} className="animate-spin" />
-              ) : (
-                <BellRing size={16} />
-              )}
-              <span>إرسال إشعار فوري الآن ({activeSubscribersCount} جهاز)</span>
-            </button>
+            <div className="space-y-2">
+              <button
+                type="submit"
+                disabled={sendingPush}
+                className="w-full min-h-[48px] rounded-[13px] bg-gradient-to-l from-[#247656] to-[#3ca77a] text-white text-[13px] font-bold flex items-center justify-center gap-2 shadow-[0_8px_22px_rgba(29,118,88,0.28)] disabled:opacity-60"
+              >
+                {sendingPush ? (
+                  <LoaderCircle size={16} className="animate-spin" />
+                ) : scheduleEnabled ? (
+                  <CalendarClock size={16} />
+                ) : (
+                  <BellRing size={16} />
+                )}
+                <span>
+                  {scheduleEnabled
+                    ? 'جدولة الإشعار للموعد المحدد'
+                    : `إرسال إشعار فوري الآن (${activeSubscribersCount} جهاز)`}
+                </span>
+              </button>
+
+              <button
+                type="button"
+                disabled={sendingTestPush}
+                onClick={() => void handleSendTestPush()}
+                className="w-full min-h-[42px] rounded-[12px] border border-[#2d4a3c] bg-[#111d17] text-[#9be0bc] text-[12px] font-semibold flex items-center justify-center gap-2 disabled:opacity-60"
+              >
+                {sendingTestPush ? (
+                  <LoaderCircle size={15} className="animate-spin" />
+                ) : (
+                  <Send size={14} />
+                )}
+                <span>إرسال إشعار تجريبي لجهازي فقط</span>
+              </button>
+            </div>
           </form>
+
+          {/* الإشعارات المجدولة */}
+          <div className="rounded-[18px] border border-[#202c26] bg-[#101513] overflow-hidden">
+            <div className="px-4 py-3 border-b border-[#1c2621] flex items-center justify-between">
+              <h4 className="text-[13px] font-bold text-[#f1f2ec] flex items-center gap-1.5">
+                <CalendarClock size={15} className="text-[#c9ad72]" />
+                <span>الإشعارات المجدولة</span>
+              </h4>
+              <span className="text-[11px] text-[#8d9b92] tabular-nums">
+                {scheduledNotifications.length} إشعار
+              </span>
+            </div>
+
+            <div className="divide-y divide-[#1c2621]">
+              {scheduledNotifications.map((item) => {
+                const isPending = item.status === 'pending';
+                const statusLabel =
+                  item.status === 'pending'
+                    ? 'قيد الانتظار'
+                    : item.status === 'sent'
+                    ? 'تم الإرسال'
+                    : item.status === 'cancelled'
+                    ? 'ملغي'
+                    : item.status === 'processing'
+                    ? 'جاري الإرسال'
+                    : 'فشل الإرسال';
+                return (
+                  <div
+                    key={item.id}
+                    className="p-3.5 flex items-start justify-between gap-3"
+                  >
+                    <div className="min-w-0 flex-1 space-y-1">
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <b className="text-[12px] text-[#f1f2ec]">{item.title}</b>
+                        <span
+                          className={`px-2 py-0.5 rounded-[7px] border text-[10px] ${
+                            isPending
+                              ? 'border-[#4a3e25] bg-[#1b170e] text-[#e3c688]'
+                              : item.status === 'sent'
+                              ? 'border-[#293d33] bg-[#13221b] text-[#83d2a7]'
+                              : 'border-[#3a2225] bg-[#1d1214] text-[#e08989]'
+                          }`}
+                        >
+                          {statusLabel}
+                        </span>
+                      </div>
+                      <p className="text-[11px] text-[#a5b5ab] leading-[1.65]">
+                        {item.body}
+                      </p>
+                      <div className="flex flex-wrap items-center gap-2 text-[10px] text-[#7f8e84] tabular-nums">
+                        <span>
+                          الموعد:{' '}
+                          {new Date(item.scheduled_for).toLocaleString('ar-EG', {
+                            month: 'short',
+                            day: 'numeric',
+                            hour: '2-digit',
+                            minute: '2-digit',
+                          })}
+                        </span>
+                        <span dir="ltr" className="text-[#c9ad72]">
+                          {item.target_url}
+                        </span>
+                        {item.image_url && (
+                          <span className="text-[#55c69a]">مع صورة</span>
+                        )}
+                      </div>
+                    </div>
+
+                    {isPending && (
+                      <button
+                        type="button"
+                        disabled={cancellingScheduledId === item.id}
+                        onClick={() => void handleCancelScheduled(item.id)}
+                        className="min-h-[36px] px-2.5 rounded-[10px] border border-[#4a2b2f] bg-[#1f1315] text-[#e89898] text-[11px] font-semibold flex items-center gap-1 shrink-0"
+                      >
+                        {cancellingScheduledId === item.id ? (
+                          <LoaderCircle size={13} className="animate-spin" />
+                        ) : (
+                          <XCircle size={13} />
+                        )}
+                        <span>إلغاء</span>
+                      </button>
+                    )}
+                  </div>
+                );
+              })}
+
+              {scheduledNotifications.length === 0 && (
+                <div className="p-6 text-center text-[12px] text-[#839188]">
+                  لا توجد إشعارات مجدولة حالياً.
+                </div>
+              )}
+            </div>
+          </div>
 
           {/* سجل الإشعارات المرسلة ونتائج الإرسال */}
           <div className="rounded-[18px] border border-[#202c26] bg-[#101513] overflow-hidden">
@@ -1085,6 +1374,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                       <span className="text-[#e08989]">
                         فشل: {log.failed_count}
                       </span>
+                    )}
+                    {log.image_url && (
+                      <span className="text-[#55c69a]">مرفق صورة</span>
                     )}
                     <span dir="ltr" className="text-[#c9ad72]">
                       {log.target_url}

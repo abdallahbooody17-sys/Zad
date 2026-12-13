@@ -11,16 +11,19 @@ async function getWebPushClient(): Promise<typeof WebPushTypes> {
   const imported = (await import('web-push')) as unknown as {
     default?: typeof WebPushTypes;
   } & typeof WebPushTypes;
-  const resolved = imported.default && typeof imported.default.setVapidDetails === 'function'
-    ? imported.default
-    : imported;
+  const resolved =
+    imported.default && typeof imported.default.setVapidDetails === 'function'
+      ? imported.default
+      : imported;
   cachedWebPush = resolved;
   return resolved;
 }
 
 export type DailyReminderType =
   | 'adhkar_morning_evening'
+  | 'adhkar_evening'
   | 'quran_verse'
+  | 'worship_daily'
   | 'sahih_hadith'
   | 'salawat'
   | 'istighfar'
@@ -47,9 +50,15 @@ export interface StoredPushSubscription {
   endpoint: string;
   p256dh: string;
   auth: string;
+  user_id?: string | null;
   user_identifier: string | null;
   device_label: string | null;
   user_agent: string | null;
+  timezone?: string | null;
+  prayer_lat?: number | null;
+  prayer_lon?: number | null;
+  prayer_city_key?: string | null;
+  last_sent_map?: Record<string, string> | null;
   is_active: boolean;
   preferences: PushPreferences;
   created_at: string;
@@ -60,6 +69,7 @@ export interface StoredPushLog {
   id: string;
   title: string;
   body: string;
+  image_url?: string | null;
   target_url: string;
   reminder_type: string;
   total_subscribers: number;
@@ -85,20 +95,39 @@ export interface StoredDailyReminder {
   updated_at: string;
 }
 
+export interface StoredScheduledPushNotification {
+  id: string;
+  title: string;
+  body: string;
+  image_url: string | null;
+  target_url: string;
+  scheduled_for: string;
+  timezone: string;
+  also_save_in_app: boolean;
+  status: 'pending' | 'processing' | 'sent' | 'cancelled' | 'failed';
+  error_message: string | null;
+  sent_log_id: string | null;
+  sent_at: string | null;
+  created_by: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
 export interface PushStore {
   subscriptions: StoredPushSubscription[];
   logs: StoredPushLog[];
   reminders: StoredDailyReminder[];
+  scheduled?: StoredScheduledPushNotification[];
 }
 
 export const DEFAULT_DAILY_REMINDERS: StoredDailyReminder[] = [
   {
     id: 'rem-adhkar',
     reminder_key: 'adhkar_morning_evening',
-    reminder_type: 'أذكار الصباح والمساء',
-    title: 'حصّن يومك بأذكار الصباح والمساء',
+    reminder_type: 'أذكار الصباح',
+    title: 'حصّن يومك بأذكار الصباح',
     message:
-      'لا تنسَ قراءة أذكار الصباح والمساء، فهي حِصن المسلم وسبب للسكينة والبركة طوال اليوم.',
+      'لا تنسَ قراءة أذكار الصباح، فهي حِصن المسلم وسبب للسكينة والبركة طوال اليوم.',
     target_url: '/?tab=library&category=أذكار',
     send_time: '06:30',
     timezone: 'Africa/Cairo',
@@ -108,14 +137,44 @@ export const DEFAULT_DAILY_REMINDERS: StoredDailyReminder[] = [
     updated_at: new Date().toISOString(),
   },
   {
+    id: 'rem-adhkar-evening',
+    reminder_key: 'adhkar_evening',
+    reminder_type: 'أذكار المساء',
+    title: 'وقت أذكار المساء — حصّن نفسك',
+    message:
+      'أمسينا وأمسى الملك لله والحمد لله — لا تنسَ قراءة أذكار المساء للسكينة والحفظ.',
+    target_url: '/?tab=library&category=أذكار',
+    send_time: '17:30',
+    timezone: 'Africa/Cairo',
+    is_enabled: true,
+    last_sent_date: null,
+    created_at: new Date().toISOString(),
+    updated_at: new Date().toISOString(),
+  },
+  {
     id: 'rem-quran',
     reminder_key: 'quran_verse',
-    reminder_type: 'آية قرآنية',
-    title: 'آية وتدبر من القرآن الكريم',
+    reminder_type: 'آية قرآنية وتدبر',
+    title: 'تذكير بقراءة وردك من القرآن الكريم',
     message:
       '﴿ أَلَا بِذِكْرِ اللَّهِ تَطْمَئِنُّ الْقُلُوبُ ﴾ — خصّص دقائق من يومك لتلاوة وردك من كتاب الله.',
-    target_url: '/?tab=library&category=آيات قرآنية',
+    target_url: '/?tab=quran',
     send_time: '09:00',
+    timezone: 'Africa/Cairo',
+    is_enabled: true,
+    last_sent_date: null,
+    created_at: new Date().toISOString(),
+    updated_at: new Date().toISOString(),
+  },
+  {
+    id: 'rem-worship',
+    reminder_key: 'worship_daily',
+    reminder_type: 'تذكير يومي بالعبادات',
+    title: 'تذكير يومي بالطاعات والعبادات',
+    message:
+      'جدّد نيتك اليوم في قراءة وردك من القرآن، والصدقة، وذكر الله، والمحافظة على السنن الرواتب.',
+    target_url: '/?tab=home',
+    send_time: '11:00',
     timezone: 'Africa/Cairo',
     is_enabled: true,
     last_sent_date: null,
@@ -213,7 +272,9 @@ function doVapidKeysMatch(publicKey: string, privateKey: string): boolean {
     const ecdh = crypto.createECDH('prime256v1');
     ecdh.setPrivateKey(privBuf);
     const derived = ecdh.getPublicKey(null, 'uncompressed');
-    return derived.length === pubBuf.length && crypto.timingSafeEqual(derived, pubBuf);
+    return (
+      derived.length === pubBuf.length && crypto.timingSafeEqual(derived, pubBuf)
+    );
   } catch {
     return false;
   }
@@ -237,7 +298,10 @@ function resolveVapidStoreCandidates(): string[] {
 function readPersistedVapidKeys(): StoredVapidKeys | null {
   if (
     cachedAutoVapidKeys &&
-    doVapidKeysMatch(cachedAutoVapidKeys.publicKey, cachedAutoVapidKeys.privateKey)
+    doVapidKeysMatch(
+      cachedAutoVapidKeys.publicKey,
+      cachedAutoVapidKeys.privateKey
+    )
   ) {
     return cachedAutoVapidKeys;
   }
@@ -288,7 +352,9 @@ function persistVapidKeys(keys: StoredVapidKeys): void {
 function generateAndPersistVapidKeys(): StoredVapidKeys {
   const ecdh = crypto.createECDH('prime256v1');
   ecdh.generateKeys();
-  const publicKey = ecdh.getPublicKey(null, 'uncompressed').toString('base64url');
+  const publicKey = ecdh
+    .getPublicKey(null, 'uncompressed')
+    .toString('base64url');
   const privateKey = ecdh.getPrivateKey().toString('base64url');
   const generated: StoredVapidKeys = {
     publicKey,
@@ -323,7 +389,9 @@ export function getVapidConfig(): {
   const vitePublicKey = cleanEnvValue(process.env.VITE_VAPID_PUBLIC_KEY);
   const envPublicKey = serverPublicKey || vitePublicKey;
   const envPrivateKey = cleanEnvValue(process.env.VAPID_PRIVATE_KEY);
-  const subject = normalizeVapidSubject(cleanEnvValue(process.env.VAPID_SUBJECT));
+  const subject = normalizeVapidSubject(
+    cleanEnvValue(process.env.VAPID_SUBJECT)
+  );
 
   const envHasPlaceholders =
     !envPublicKey ||
@@ -371,11 +439,26 @@ export function normalizePreferences(raw: unknown): PushPreferences {
   };
 }
 
+export function normalizeTimezone(raw: unknown): string {
+  const candidate = typeof raw === 'string' ? raw.trim().slice(0, 80) : '';
+  if (!candidate) return 'Africa/Cairo';
+  try {
+    new Intl.DateTimeFormat('en-US', { timeZone: candidate }).format(
+      new Date()
+    );
+    return candidate;
+  } catch {
+    return 'Africa/Cairo';
+  }
+}
+
 export function sanitizeTargetUrl(raw: unknown): string {
   if (typeof raw !== 'string') return '/';
   const trimmed = raw.trim();
   if (!trimmed) return '/';
-  if (trimmed.startsWith('/')) return trimmed.slice(0, 400);
+  if (trimmed.startsWith('/') && !trimmed.startsWith('//')) {
+    return trimmed.slice(0, 400);
+  }
   try {
     const parsed = new URL(trimmed);
     if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
@@ -385,6 +468,84 @@ export function sanitizeTargetUrl(raw: unknown): string {
     return '/';
   }
   return '/';
+}
+
+function isDisallowedPrivateHost(hostname: string): boolean {
+  const h = hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  if (!h) return true;
+  if (
+    h === 'localhost' ||
+    h.endsWith('.local') ||
+    h.endsWith('.internal') ||
+    h === '::1' ||
+    h === '0.0.0.0'
+  ) {
+    return true;
+  }
+  const ipv4Match = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(h);
+  if (ipv4Match) {
+    const a = Number(ipv4Match[1]);
+    const b = Number(ipv4Match[2]);
+    if (a === 10 || a === 127 || a === 0) return true;
+    if (a === 169 && b === 254) return true;
+    if (a === 192 && b === 168) return true;
+    if (a === 172 && b >= 16 && b <= 31) return true;
+  }
+  return false;
+}
+
+export function sanitizeImageUrl(raw: unknown): {
+  valid: boolean;
+  url: string | null;
+  error?: string;
+} {
+  if (raw === undefined || raw === null) {
+    return { valid: true, url: null };
+  }
+  if (typeof raw !== 'string') {
+    return { valid: false, url: null, error: 'رابط الصورة غير صالح.' };
+  }
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return { valid: true, url: null };
+  }
+  if (trimmed.length > 500) {
+    return {
+      valid: false,
+      url: null,
+      error: 'رابط الصورة طويل جداً (الحد الأقصى 500 حرف).',
+    };
+  }
+  if (trimmed.startsWith('/')) {
+    if (trimmed.startsWith('//') || trimmed.includes('..')) {
+      return { valid: false, url: null, error: 'مسار الصورة المحلي غير آمن.' };
+    }
+    return { valid: true, url: trimmed };
+  }
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'https:') {
+      return {
+        valid: false,
+        url: null,
+        error: 'يجب أن يبدأ رابط الصورة الخارجية بـ https:// لضمان عملها على جميع الأجهزة.',
+      };
+    }
+    if (parsed.username || parsed.password || isDisallowedPrivateHost(parsed.hostname)) {
+      return {
+        valid: false,
+        url: null,
+        error: 'نطاق رابط الصورة غير مسموح به.',
+      };
+    }
+    return { valid: true, url: parsed.href };
+  } catch {
+    return {
+      valid: false,
+      url: null,
+      error: 'صيغة رابط الصورة غير صحيحة.',
+    };
+  }
 }
 
 export function isValidPushEndpoint(raw: unknown): raw is string {
@@ -401,13 +562,20 @@ export function isValidPushEndpoint(raw: unknown): raw is string {
 
 export function subscriptionMatchesReminder(
   prefs: PushPreferences | undefined | null,
-  reminderKey: DailyReminderType | 'instant'
+  reminderKey: DailyReminderType | 'instant' | 'test' | 'scheduled'
 ): boolean {
-  if (reminderKey === 'instant') return true;
+  if (
+    reminderKey === 'instant' ||
+    reminderKey === 'test' ||
+    reminderKey === 'scheduled'
+  ) {
+    return true;
+  }
   const p = prefs || DEFAULT_PUSH_PREFERENCES;
   if (!p.dailyReminders) return false;
   switch (reminderKey) {
     case 'adhkar_morning_evening':
+    case 'adhkar_evening':
       return p.adhkar;
     case 'quran_verse':
     case 'sahih_hadith':
@@ -417,6 +585,8 @@ export function subscriptionMatchesReminder(
       return p.salawatAndIstighfar;
     case 'prayers_fajr':
       return p.prayers;
+    case 'worship_daily':
+      return p.dailyReminders;
     default:
       return true;
   }
@@ -427,12 +597,7 @@ export function getDateAndTimeInTimezone(timezone: string): {
   timeStr: string;
   minutesSinceMidnight: number;
 } {
-  let tz = timezone || 'Africa/Cairo';
-  try {
-    new Intl.DateTimeFormat('en-US', { timeZone: tz }).format(new Date());
-  } catch {
-    tz = 'Africa/Cairo';
-  }
+  const tz = normalizeTimezone(timezone);
   const now = new Date();
   const parts = new Intl.DateTimeFormat('en-GB', {
     timeZone: tz,
@@ -461,6 +626,101 @@ export function getDateAndTimeInTimezone(timezone: string): {
   };
 }
 
+export function parseScheduledDateTime(
+  rawScheduledFor: unknown,
+  timezoneInput: unknown
+): {
+  valid: boolean;
+  isoUtc?: string;
+  timezone: string;
+  error?: string;
+} {
+  const timezone = normalizeTimezone(timezoneInput);
+  if (typeof rawScheduledFor !== 'string' || !rawScheduledFor.trim()) {
+    return {
+      valid: false,
+      timezone,
+      error: 'يرجى تحديد تاريخ ووقت جدولة الإشعار.',
+    };
+  }
+  const raw = rawScheduledFor.trim();
+
+  // Explicit timezone offset / UTC ISO string
+  if (/(?:Z|[+-]\d{2}:\d{2})$/i.test(raw)) {
+    const d = new Date(raw);
+    if (Number.isNaN(d.getTime())) {
+      return { valid: false, timezone, error: 'تاريخ الجدولة غير صالح.' };
+    }
+    return { valid: true, isoUtc: d.toISOString(), timezone };
+  }
+
+  // Local datetime string "YYYY-MM-DDTHH:mm(:ss)?" interpreted in chosen IANA timezone
+  const m =
+    /^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2})(?::(\d{2}))?$/.exec(raw);
+  if (!m) {
+    return {
+      valid: false,
+      timezone,
+      error: 'صيغة تاريخ ووقت الجدولة غير صحيحة.',
+    };
+  }
+
+  const year = Number(m[1]);
+  const month = Number(m[2]);
+  const day = Number(m[3]);
+  const hour = Number(m[4]);
+  const minute = Number(m[5]);
+  const second = Number(m[6] || '0');
+
+  if (
+    month < 1 ||
+    month > 12 ||
+    day < 1 ||
+    day > 31 ||
+    hour > 23 ||
+    minute > 59 ||
+    second > 59
+  ) {
+    return { valid: false, timezone, error: 'قيم التاريخ أو الوقت غير صالحة.' };
+  }
+
+  const targetWallMs = Date.UTC(year, month - 1, day, hour, minute, second);
+  let candidateMs = targetWallMs;
+
+  const fmt = new Intl.DateTimeFormat('en-GB', {
+    timeZone: timezone,
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+    hour12: false,
+  });
+
+  // Two-pass convergence accurately resolves DST / offset transitions
+  for (let i = 0; i < 2; i += 1) {
+    const parts = fmt.formatToParts(new Date(candidateMs));
+    const getNum = (t: string) =>
+      Number(parts.find((p) => p.type === t)?.value || 0);
+    const wallMs = Date.UTC(
+      getNum('year'),
+      getNum('month') - 1,
+      getNum('day'),
+      getNum('hour') % 24,
+      getNum('minute'),
+      getNum('second')
+    );
+    candidateMs += targetWallMs - wallMs;
+  }
+
+  const resolved = new Date(candidateMs);
+  if (Number.isNaN(resolved.getTime())) {
+    return { valid: false, timezone, error: 'تعذر تحويل موعد الجدولة.' };
+  }
+  return { valid: true, isoUtc: resolved.toISOString(), timezone };
+}
+
 export function parseTimeToMinutes(timeStr: string): number {
   const match = /^(\d{1,2}):(\d{2})$/.exec((timeStr || '').trim());
   if (!match) return 6 * 60;
@@ -484,8 +744,10 @@ export async function dispatchWebPushNotifications(params: {
   title: string;
   body: string;
   url: string;
-  reminderKey: DailyReminderType | 'instant';
+  imageUrl?: string | null;
+  reminderKey: DailyReminderType | 'instant' | 'test' | 'scheduled';
   reminderTypeLabel: string;
+  targetSubscriptions?: StoredPushSubscription[];
   alsoSaveInAppNotice?: boolean;
   onSaveLocalNotice?: (title: string, body: string) => void;
 }): Promise<DispatchPushResult> {
@@ -496,8 +758,10 @@ export async function dispatchWebPushNotifications(params: {
     title,
     body,
     url,
+    imageUrl = null,
     reminderKey,
     reminderTypeLabel,
+    targetSubscriptions,
     alsoSaveInAppNotice,
     onSaveLocalNotice,
   } = params;
@@ -519,35 +783,42 @@ export async function dispatchWebPushNotifications(params: {
   let activeSubs: StoredPushSubscription[] = [];
   let useSupabasePush = Boolean(sb);
 
-  if (sb) {
-    try {
-      const { data, error } = await sb
-        .from('push_subscriptions')
-        .select('*')
-        .eq('is_active', true);
-      if (error) {
+  if (Array.isArray(targetSubscriptions)) {
+    activeSubs = targetSubscriptions.map((s) => ({
+      ...s,
+      preferences: normalizePreferences(s.preferences),
+    }));
+  } else {
+    if (sb) {
+      try {
+        const { data, error } = await sb
+          .from('push_subscriptions')
+          .select('*')
+          .eq('is_active', true);
+        if (error) {
+          useSupabasePush = false;
+        } else {
+          activeSubs = ((data || []) as StoredPushSubscription[]).map((s) => ({
+            ...s,
+            preferences: normalizePreferences(s.preferences),
+          }));
+        }
+      } catch {
         useSupabasePush = false;
-      } else {
-        activeSubs = ((data || []) as StoredPushSubscription[]).map((s) => ({
-          ...s,
-          preferences: normalizePreferences(s.preferences),
-        }));
       }
-    } catch {
-      useSupabasePush = false;
     }
-  }
 
-  if (!useSupabasePush) {
-    const store = getLocalStore();
-    activeSubs = store.subscriptions.filter((s) => s.is_active);
+    if (!useSupabasePush) {
+      const store = getLocalStore();
+      activeSubs = store.subscriptions.filter((s) => s.is_active);
+    }
   }
 
   const eligibleSubs = activeSubs.filter((sub) =>
     subscriptionMatchesReminder(sub.preferences, reminderKey)
   );
 
-  const payload = JSON.stringify({
+  const payloadObj: Record<string, unknown> = {
     title,
     body,
     url,
@@ -555,7 +826,11 @@ export async function dispatchWebPushNotifications(params: {
     badge: '/pwa-192x192.png',
     tag: `zad-${reminderKey}-${Date.now()}`,
     reminderType: reminderTypeLabel,
-  });
+  };
+  if (imageUrl) {
+    payloadObj.image = imageUrl;
+  }
+  const payload = JSON.stringify(payloadObj);
 
   let sentCount = 0;
   let failedCount = 0;
@@ -594,7 +869,9 @@ export async function dispatchWebPushNotifications(params: {
           } else {
             const rawMsg =
               err instanceof Error ? err.message : 'Push delivery error';
-            const formatted = statusCode ? `HTTP ${statusCode}: ${rawMsg}` : rawMsg;
+            const formatted = statusCode
+              ? `HTTP ${statusCode}: ${rawMsg}`
+              : rawMsg;
             if (errorMessages.length < 3) errorMessages.push(formatted);
           }
         }
@@ -602,25 +879,24 @@ export async function dispatchWebPushNotifications(params: {
     );
   }
 
-  // Deactivate expired/gone subscriptions automatically
+  // Delete expired/gone (404/410) subscriptions automatically so DB stays clean
   if (expiredEndpoints.length > 0) {
     if (useSupabasePush && sb) {
       try {
         await sb
           .from('push_subscriptions')
-          .update({ is_active: false })
+          .delete()
           .in('endpoint', expiredEndpoints);
       } catch {
         // Ignore cleanup failure
       }
-    } else {
-      const store = getLocalStore();
+    }
+    const store = getLocalStore();
+    if (store.subscriptions.some((s) => expiredEndpoints.includes(s.endpoint))) {
       saveLocalStore({
         ...store,
-        subscriptions: store.subscriptions.map((s) =>
-          expiredEndpoints.includes(s.endpoint)
-            ? { ...s, is_active: false, updated_at: new Date().toISOString() }
-            : s
+        subscriptions: store.subscriptions.filter(
+          (s) => !expiredEndpoints.includes(s.endpoint)
         ),
       });
     }
@@ -639,13 +915,14 @@ export async function dispatchWebPushNotifications(params: {
     errorMessages.length > 0
       ? errorMessages.join(' | ').slice(0, 400)
       : expiredEndpoints.length > 0
-      ? `تم إلغاء تفعيل ${expiredEndpoints.length} اشتراك منتهي الصلاحية`
+      ? `تم حذف ${expiredEndpoints.length} اشتراك منتهي الصلاحية (404/410)`
       : null;
 
   const logEntry: StoredPushLog = {
     id: crypto.randomUUID(),
     title,
     body,
+    image_url: imageUrl,
     target_url: url,
     reminder_type: reminderTypeLabel,
     total_subscribers: eligibleSubs.length,
@@ -659,21 +936,35 @@ export async function dispatchWebPushNotifications(params: {
   if (useSupabasePush && sb) {
     let insertedLog: StoredPushLog | null = null;
     try {
-      const { data } = await sb
+      const insertRow: Record<string, unknown> = {
+        title: logEntry.title,
+        body: logEntry.body,
+        image_url: logEntry.image_url,
+        target_url: logEntry.target_url,
+        reminder_type: logEntry.reminder_type,
+        total_subscribers: logEntry.total_subscribers,
+        sent_count: logEntry.sent_count,
+        failed_count: logEntry.failed_count,
+        status: logEntry.status,
+        error_summary: logEntry.error_summary,
+      };
+      let { data, error: logErr } = await sb
         .from('push_logs')
-        .insert({
-          title: logEntry.title,
-          body: logEntry.body,
-          target_url: logEntry.target_url,
-          reminder_type: logEntry.reminder_type,
-          total_subscribers: logEntry.total_subscribers,
-          sent_count: logEntry.sent_count,
-          failed_count: logEntry.failed_count,
-          status: logEntry.status,
-          error_summary: logEntry.error_summary,
-        })
+        .insert(insertRow)
         .select('*')
         .single();
+
+      // Retry without image_url if SQL migration hasn't added column yet
+      if (logErr && /image_url/i.test(logErr.message || '')) {
+        delete insertRow.image_url;
+        const retryRes = await sb
+          .from('push_logs')
+          .insert(insertRow)
+          .select('*')
+          .single();
+        data = retryRes.data;
+      }
+
       if (data) insertedLog = data as StoredPushLog;
     } catch {
       // Fallback to local log store below

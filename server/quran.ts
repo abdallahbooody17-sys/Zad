@@ -624,6 +624,150 @@ export async function searchQuranText(rawQuery: string) {
   }
 }
 
+export async function getOfflineQuranBundle() {
+  const cacheKey = 'quran:offline-bundle:v1';
+  const cached = getCached<{
+    version: number;
+    totalPages: number;
+    totalAyahs: number;
+    meta: Awaited<ReturnType<typeof getQuranMeta>>;
+    pages: Array<{
+      page: number;
+      surahsInSegment: Array<{
+        number: number;
+        name: string;
+        englishName: string;
+        revelationType: 'Meccan' | 'Medinan';
+        numberOfAyahs: number;
+      }>;
+      ayahs: Array<{
+        number: number;
+        numberInSurah: number;
+        text: string;
+        juz: number;
+        manzil: number;
+        page: number;
+        ruku: number;
+        hizbQuarter: number;
+        sajda: boolean | { id: number; recommended: boolean; obligatory: boolean };
+        surahNumber: number;
+        surahName: string;
+        surahEnglishName?: string;
+        revelationType?: 'Meccan' | 'Medinan';
+      }>;
+    }>;
+  }>(cacheKey);
+  if (cached) return cached;
+
+  const [meta, fullRaw] = await Promise.all([
+    getQuranMeta(),
+    fetchJsonWithTimeout<{
+      data?: {
+        surahs?: Array<{
+          number: number;
+          name: string;
+          englishName: string;
+          englishNameTranslation?: string;
+          revelationType: 'Meccan' | 'Medinan';
+          numberOfAyahs?: number;
+          ayahs: RawAlQuranAyah[];
+        }>;
+      };
+    }>('https://api.alquran.cloud/v1/quran/quran-uthmani', 25000),
+  ]);
+
+  const surahs = fullRaw.data?.surahs || [];
+  if (surahs.length < 114) {
+    throw new Error('لم تكتمل بيانات المصحف الكامل من المصدر.');
+  }
+
+  const pageMap = new Map<
+    number,
+    {
+      ayahs: Array<{
+        number: number;
+        numberInSurah: number;
+        text: string;
+        juz: number;
+        manzil: number;
+        page: number;
+        ruku: number;
+        hizbQuarter: number;
+        sajda: boolean | { id: number; recommended: boolean; obligatory: boolean };
+        surahNumber: number;
+        surahName: string;
+        surahEnglishName?: string;
+        revelationType?: 'Meccan' | 'Medinan';
+      }>;
+      surahsMap: Map<
+        number,
+        {
+          number: number;
+          name: string;
+          englishName: string;
+          revelationType: 'Meccan' | 'Medinan';
+          numberOfAyahs: number;
+        }
+      >;
+    }
+  >();
+
+  for (let p = 1; p <= 604; p += 1) {
+    pageMap.set(p, { ayahs: [], surahsMap: new Map() });
+  }
+
+  let totalAyahs = 0;
+  for (const s of surahs) {
+    const sMeta = {
+      number: s.number,
+      name: s.name,
+      englishName: s.englishName,
+      revelationType: s.revelationType,
+      numberOfAyahs: s.numberOfAyahs || s.ayahs.length,
+    };
+    for (const a of s.ayahs || []) {
+      totalAyahs += 1;
+      const pNum = Math.max(1, Math.min(604, Number(a.page) || 1));
+      const bucket = pageMap.get(pNum)!;
+      bucket.surahsMap.set(s.number, sMeta);
+      bucket.ayahs.push({
+        number: a.number,
+        numberInSurah: a.numberInSurah,
+        text: stripLeadingBom(a.text),
+        juz: a.juz,
+        manzil: a.manzil,
+        page: pNum,
+        ruku: a.ruku,
+        hizbQuarter: a.hizbQuarter,
+        sajda: a.sajda,
+        surahNumber: s.number,
+        surahName: s.name,
+        surahEnglishName: s.englishName,
+        revelationType: s.revelationType,
+      });
+    }
+  }
+
+  const pages = Array.from(pageMap.entries())
+    .sort((a, b) => a[0] - b[0])
+    .map(([page, val]) => ({
+      page,
+      surahsInSegment: Array.from(val.surahsMap.values()),
+      ayahs: val.ayahs,
+    }));
+
+  const bundle = {
+    version: 1,
+    totalPages: 604,
+    totalAyahs,
+    meta,
+    pages,
+  };
+
+  setCached(cacheKey, bundle, 1000 * 60 * 60 * 24 * 7);
+  return bundle;
+}
+
 // ============================================================================
 // User Quran State Persistence Helpers (Supabase + Safe Fallback Store)
 // ============================================================================

@@ -64,7 +64,9 @@ export type AppTab =
 
 export type DailyReminderType =
   | 'adhkar_morning_evening'
+  | 'adhkar_evening'
   | 'quran_verse'
+  | 'worship_daily'
   | 'sahih_hadith'
   | 'salawat'
   | 'istighfar'
@@ -77,13 +79,23 @@ export const DAILY_REMINDER_TYPES: Array<{
 }> = [
   {
     key: 'adhkar_morning_evening',
-    label: 'أذكار الصباح والمساء',
-    description: 'تذكير يومي بالتحصين بأذكار الصباح والمساء',
+    label: 'أذكار الصباح',
+    description: 'تذكير يومي بأذكار الصباح للتحصين والبركة',
+  },
+  {
+    key: 'adhkar_evening',
+    label: 'أذكار المساء',
+    description: 'تذكير يومي بأذكار المساء للسكينة والحفظ',
   },
   {
     key: 'quran_verse',
-    label: 'آية قرآنية',
-    description: 'آية يومية للتدبر والسكينة',
+    label: 'تذكير بقراءة القرآن',
+    description: 'آية يومية وتذكير بقراءة وردك من القرآن الكريم',
+  },
+  {
+    key: 'worship_daily',
+    label: 'تذكير يومي بالعبادات',
+    description: 'تذكير يومي بالطاعات والسنن والذكر',
   },
   {
     key: 'sahih_hadith',
@@ -102,8 +114,8 @@ export const DAILY_REMINDER_TYPES: Array<{
   },
   {
     key: 'prayers_fajr',
-    label: 'تذكير بصلاة الفجر والصلوات الخمس',
-    description: 'تنبيه للمحافظة على صلاة الفجر والصلوات الخمس في أوقاتها',
+    label: 'تذكير بمواقيت الصلاة',
+    description: 'تنبيه للمحافظة على صلاة الفجر والصلوات الخمس حسب منطقتك',
   },
 ];
 
@@ -141,6 +153,7 @@ export interface PushLogEntry {
   id: string;
   title: string;
   body: string;
+  image_url?: string | null;
   target_url: string;
   reminder_type: string;
   total_subscribers: number;
@@ -151,12 +164,31 @@ export interface PushLogEntry {
   created_at: string;
 }
 
+export interface ScheduledPushNotification {
+  id: string;
+  title: string;
+  body: string;
+  image_url: string | null;
+  target_url: string;
+  scheduled_for: string;
+  timezone: string;
+  also_save_in_app: boolean;
+  status: 'pending' | 'processing' | 'sent' | 'cancelled' | 'failed';
+  error_message?: string | null;
+  sent_log_id?: string | null;
+  sent_at?: string | null;
+  created_by?: string | null;
+  created_at: string;
+  updated_at?: string;
+}
+
 export interface PushOverviewResponse {
   vapidConfigured: boolean;
   subscribersCount: number;
   activeSubscribersCount: number;
   logs: PushLogEntry[];
   reminders: DailyReminder[];
+  scheduledNotifications?: ScheduledPushNotification[];
   source: 'supabase' | 'server-store';
 }
 

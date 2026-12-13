@@ -136,15 +136,30 @@ export function createInitialQuizStore(): QuizStore {
 
 let supabaseSeededInProcess = false;
 
+function isMissingQuizRelationError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const e = err as { code?: string; message?: string; details?: string };
+  const msg = `${e.message || ''} ${e.details || ''}`.toLowerCase();
+  return (
+    e.code === 'PGRST205' ||
+    e.code === '42P01' ||
+    msg.includes('schema cache') ||
+    msg.includes('could not find the table') ||
+    msg.includes('does not exist')
+  );
+}
+
 const userQuizLocks = new Map<string, Promise<unknown>>();
 function withUserQuizLock<T>(userId: string, task: () => Promise<T>): Promise<T> {
   const previous = userQuizLocks.get(userId) || Promise.resolve();
   const next = previous.catch(() => undefined).then(task);
-  const cleanup = next.finally(() => {
-    if (userQuizLocks.get(userId) === cleanup) {
-      userQuizLocks.delete(userId);
-    }
-  });
+  const cleanup = next
+    .catch(() => undefined)
+    .finally(() => {
+      if (userQuizLocks.get(userId) === cleanup) {
+        userQuizLocks.delete(userId);
+      }
+    });
   userQuizLocks.set(userId, cleanup);
   return next;
 }
@@ -483,34 +498,123 @@ async function getDailyQuizStateInternal(params: {
   const today = dayDateOverride || getCairoDateString();
 
   if (sb) {
-    const seededOk = await ensureSupabaseQuizSeeded(sb);
-    if (seededOk) {
-      try {
-        const [{ rows: allQuestions, ok: qOk }, ansRes, progRes] = await Promise.all([
-          fetchAllSupabaseQuestions(sb, { activeOnly: false }),
-          sb
-            .from('quiz_user_answers')
-            .select('*')
-            .eq('user_id', userId),
-          sb
-            .from('quiz_daily_progress')
-            .select('*')
-            .eq('user_id', userId)
-            .eq('day_date', today)
-            .maybeSingle(),
-        ]);
+    let sawMissingRelation = false;
+    try {
+      // Fast path: check existing progress, user answers, and active bank count first
+      // without downloading all 1,000 question rows on every read.
+      const [progRes, ansRes, countRes] = await Promise.all([
+        sb
+          .from('quiz_daily_progress')
+          .select('*')
+          .eq('user_id', userId)
+          .eq('day_date', today)
+          .maybeSingle(),
+        sb.from('quiz_user_answers').select('*').eq('user_id', userId),
+        sb
+          .from('quiz_questions')
+          .select('id', { count: 'exact', head: true })
+          .eq('is_active', true),
+      ]);
 
-        if (qOk && !ansRes.error && !progRes.error) {
-          const activeQuestions = allQuestions.filter((q) => q.is_active);
-          const questionById = new Map(allQuestions.map((q) => [q.id, q]));
-          const allAnswers = (ansRes.data || []) as StoredQuizUserAnswer[];
-          const userAnswerByQuestionId = new Map(
-            allAnswers.map((a) => [a.question_id, a])
+      const firstErr = progRes.error || ansRes.error || countRes.error;
+      if (firstErr) {
+        if (isMissingQuizRelationError(firstErr)) {
+          sawMissingRelation = true;
+        } else {
+          throw Object.assign(
+            new Error('تعذر تحميل تحدي اليوم مؤقتاً من قاعدة البيانات.'),
+            { httpStatus: 503 }
           );
-          const answeredIds = new Set(allAnswers.map((a) => a.question_id));
+        }
+      }
 
-          let progress = progRes.data as StoredQuizDailyProgress | null;
+      if (!sawMissingRelation) {
+        let totalActiveCount = countRes.count ?? 0;
+        if (
+          !supabaseSeededInProcess &&
+          (!progRes.data || totalActiveCount < ALL_QUIZ_QUESTIONS.length)
+        ) {
+          const seededOk = await ensureSupabaseQuizSeeded(sb);
+          if (seededOk && totalActiveCount === 0) {
+            const recount = await sb
+              .from('quiz_questions')
+              .select('id', { count: 'exact', head: true })
+              .eq('is_active', true);
+            if (!recount.error && typeof recount.count === 'number') {
+              totalActiveCount = recount.count;
+            }
+          }
+        } else if (totalActiveCount >= ALL_QUIZ_QUESTIONS.length) {
+          supabaseSeededInProcess = true;
+        }
+
+        const allAnswers = (ansRes.data || []) as StoredQuizUserAnswer[];
+        const userAnswerByQuestionId = new Map(
+          allAnswers.map((a) => [a.question_id, a])
+        );
+        const answeredIds = new Set(allAnswers.map((a) => a.question_id));
+
+        let progress = progRes.data as StoredQuizDailyProgress | null;
+        let questionById = new Map<string, StoredQuizQuestion>();
+
+        const existingRawIds =
+          progress && Array.isArray(progress.question_ids)
+            ? progress.question_ids.map(String).filter(Boolean)
+            : [];
+
+        if (progress && existingRawIds.length > 0) {
+          // Fetch ONLY today's 25 questions instead of the full 1,000-question bank
+          const { data: qRows, error: qInErr } = await sb
+            .from('quiz_questions')
+            .select('*')
+            .in('id', existingRawIds);
+
+          if (qInErr) {
+            if (isMissingQuizRelationError(qInErr)) {
+              sawMissingRelation = true;
+            } else {
+              throw Object.assign(
+                new Error('تعذر تحميل أسئلة اليوم مؤقتاً من قاعدة البيانات.'),
+                { httpStatus: 503 }
+              );
+            }
+          } else if (Array.isArray(qRows)) {
+            for (const row of qRows) {
+              const norm = normalizeStoredQuestionRow(row as Record<string, unknown>);
+              questionById.set(norm.id, norm);
+            }
+          }
+        }
+
+        if (!sawMissingRelation) {
+          let allQuestionsCache: StoredQuizQuestion[] | null = null;
+          const loadAllActiveFallback = async (): Promise<StoredQuizQuestion[]> => {
+            if (allQuestionsCache) return allQuestionsCache;
+            const seededOk = await ensureSupabaseQuizSeeded(sb);
+            if (!seededOk) {
+              throw Object.assign(
+                new Error('تعذر تهيئة بنك الأسئلة حالياً.'),
+                { httpStatus: 503 }
+              );
+            }
+            const { rows, ok } = await fetchAllSupabaseQuestions(sb, {
+              activeOnly: false,
+            });
+            if (!ok) {
+              throw Object.assign(
+                new Error('تعذر قراءة بنك الأسئلة حالياً.'),
+                { httpStatus: 503 }
+              );
+            }
+            allQuestionsCache = rows;
+            questionById = new Map(rows.map((q) => [q.id, q]));
+            totalActiveCount = rows.filter((q) => q.is_active).length;
+            return rows;
+          };
+
           if (!progress) {
+            const allRows = await loadAllActiveFallback();
+            const activeQuestions = allRows.filter((q) => q.is_active);
             const selectedIds = selectBalancedDailyIds({
               userId,
               dayDate: today,
@@ -538,13 +642,39 @@ async function getDailyQuizStateInternal(params: {
             if (!insErr && createdProg) {
               progress = createdProg as StoredQuizDailyProgress;
             } else {
-              const { data: fetchedAfterRace } = await sb
+              const { data: fetchedAfterRace, error: raceErr } = await sb
                 .from('quiz_daily_progress')
                 .select('*')
                 .eq('user_id', userId)
                 .eq('day_date', today)
                 .maybeSingle();
+              if (raceErr) {
+                throw Object.assign(
+                  new Error('تعذر استعادة جدول تحدي اليوم.'),
+                  { httpStatus: 503 }
+                );
+              }
               progress = fetchedAfterRace as StoredQuizDailyProgress | null;
+              if (
+                progress &&
+                Array.isArray(progress.question_ids) &&
+                progress.question_ids.length > 0
+              ) {
+                const raceIds = progress.question_ids.map(String).filter(Boolean);
+                const missingIds = raceIds.filter((id) => !questionById.has(id));
+                if (missingIds.length > 0) {
+                  const { data: extraRows } = await sb
+                    .from('quiz_questions')
+                    .select('*')
+                    .in('id', missingIds);
+                  for (const row of extraRows || []) {
+                    const norm = normalizeStoredQuestionRow(
+                      row as Record<string, unknown>
+                    );
+                    questionById.set(norm.id, norm);
+                  }
+                }
+              }
             }
           }
 
@@ -552,15 +682,16 @@ async function getDailyQuizStateInternal(params: {
             const rawIds = Array.isArray(progress.question_ids)
               ? progress.question_ids.map(String)
               : [];
-            // Filter out IDs whose questions were hard-deleted, keeping answered or active ones
             let validIds = rawIds.filter((id) => {
               const q = questionById.get(id);
               if (!q) return false;
               return q.is_active || userAnswerByQuestionId.has(id);
             });
 
-            // Self-heal if progress row had empty/broken IDs while unanswered active questions exist
+            // Self-heal ONLY if progress row had empty/broken IDs while unanswered
             if (validIds.length === 0 && progress.answered_count === 0) {
+              const allRows = await loadAllActiveFallback();
+              const activeQuestions = allRows.filter((q) => q.is_active);
               const healedIds = selectBalancedDailyIds({
                 userId,
                 dayDate: today,
@@ -618,14 +749,23 @@ async function getDailyQuizStateInternal(params: {
               stats: {
                 totalAnsweredEver: allAnswers.length,
                 totalCorrectEver: allAnswers.filter((a) => a.is_correct).length,
-                totalBankActive: activeQuestions.length,
+                totalBankActive: totalActiveCount || ALL_QUIZ_QUESTIONS.length,
               },
               source: 'supabase',
             };
           }
         }
-      } catch {
-        // Fall through cleanly to local store
+      }
+    } catch (err: unknown) {
+      if (!sawMissingRelation && !isMissingQuizRelationError(err)) {
+        // Re-throw transient Supabase errors instead of silently flipping to an empty local store!
+        if (err && typeof err === 'object' && 'httpStatus' in err) {
+          throw err;
+        }
+        throw Object.assign(
+          new Error('تعذر الاتصال بقاعدة بيانات التحدي مؤقتاً.'),
+          { httpStatus: 503 }
+        );
       }
     }
   }
@@ -1778,4 +1918,77 @@ export async function adminGetQuizAnalytics(params: {
     }),
     source: 'server-store' as const,
   };
+}
+
+export async function getDailyQuizOfflinePack(params: {
+  sb: SupabaseClient | null;
+  getQuizStore: () => QuizStore;
+  saveQuizStore: (next: QuizStore) => void;
+  userId: string;
+  dayDateOverride?: string;
+}): Promise<{
+  dayDate: string;
+  items: Record<
+    string,
+    {
+      correctIndex: 0 | 1 | 2 | 3;
+      explanation: string;
+      wrongOptionsNote: string | null;
+      reference: string;
+    }
+  >;
+}> {
+  const daily = await getDailyQuizState(params);
+  const questionIds = daily.questions.map((q) => q.id);
+  const items: Record<
+    string,
+    {
+      correctIndex: 0 | 1 | 2 | 3;
+      explanation: string;
+      wrongOptionsNote: string | null;
+      reference: string;
+    }
+  > = {};
+
+  if (questionIds.length === 0) {
+    return { dayDate: daily.dayDate, items };
+  }
+
+  if (params.sb && daily.source === 'supabase') {
+    const { data, error } = await params.sb
+      .from('quiz_questions')
+      .select('id, correct_index, explanation, wrong_options_note, reference')
+      .in('id', questionIds);
+    if (!error && Array.isArray(data)) {
+      for (const row of data) {
+        const ci = Number(row.correct_index);
+        items[String(row.id)] = {
+          correctIndex: ci === 0 || ci === 1 || ci === 2 || ci === 3 ? ci : 0,
+          explanation: String(row.explanation ?? ''),
+          wrongOptionsNote:
+            typeof row.wrong_options_note === 'string' &&
+            row.wrong_options_note.trim()
+              ? row.wrong_options_note
+              : null,
+          reference: String(row.reference ?? ''),
+        };
+      }
+      return { dayDate: daily.dayDate, items };
+    }
+  }
+
+  const store = ensureLocalQuizSeeded(params.getQuizStore, params.saveQuizStore);
+  const byId = new Map(store.questions.map((q) => [q.id, q]));
+  for (const id of questionIds) {
+    const q = byId.get(id);
+    if (!q) continue;
+    items[id] = {
+      correctIndex: q.correct_index,
+      explanation: q.explanation,
+      wrongOptionsNote: q.wrong_options_note,
+      reference: q.reference,
+    };
+  }
+
+  return { dayDate: daily.dayDate, items };
 }

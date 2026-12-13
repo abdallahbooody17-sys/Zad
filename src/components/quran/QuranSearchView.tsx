@@ -1,6 +1,10 @@
 import { useState } from 'react';
 import { BookOpen, LoaderCircle, Search, X } from 'lucide-react';
 import type { QuranSearchMatch } from '../../types';
+import {
+  getQuranCachedPageCount,
+  searchOfflineQuran,
+} from '../../utils/offlineDb';
 import { revelationLabel, toArabicDigits } from './QuranUtils';
 
 interface QuranSearchViewProps {
@@ -16,6 +20,15 @@ export function QuranSearchView({ onOpenMatch }: QuranSearchViewProps) {
   const [totalCount, setTotalCount] = useState<number | null>(null);
   const [matches, setMatches] = useState<QuranSearchMatch[]>([]);
 
+  async function runOfflineSearchFallback(cleaned: string): Promise<boolean> {
+    const cachedPages = await getQuranCachedPageCount();
+    if (cachedPages === 0) return false;
+    const offlineRes = await searchOfflineQuran(cleaned);
+    setTotalCount(offlineRes.count);
+    setMatches(offlineRes.matches);
+    return true;
+  }
+
   async function runSearch(rawWord: string) {
     const cleaned = rawWord.trim();
     if (cleaned.length < 2) {
@@ -26,10 +39,17 @@ export function QuranSearchView({ onOpenMatch }: QuranSearchViewProps) {
     setLoading(true);
     setError(null);
     try {
+      if (typeof navigator !== 'undefined' && !navigator.onLine) {
+        const handledOffline = await runOfflineSearchFallback(cleaned);
+        if (handledOffline) return;
+      }
+
       const res = await fetch(
         `/api/quran/search?q=${encodeURIComponent(cleaned)}`
       );
       if (!res.ok) {
+        const handledOffline = await runOfflineSearchFallback(cleaned);
+        if (handledOffline) return;
         const err = (await res.json().catch(() => ({}))) as { error?: string };
         throw new Error(err.error || 'تعذر تنفيذ البحث حالياً.');
       }
@@ -40,9 +60,12 @@ export function QuranSearchView({ onOpenMatch }: QuranSearchViewProps) {
       setTotalCount(data.count);
       setMatches(data.matches || []);
     } catch (err: unknown) {
-      setError(
-        err instanceof Error ? err.message : 'حدث خطأ أثناء البحث في القرآن.'
-      );
+      const handledOffline = await runOfflineSearchFallback(cleaned);
+      if (!handledOffline) {
+        setError(
+          err instanceof Error ? err.message : 'حدث خطأ أثناء البحث في القرآن.'
+        );
+      }
     } finally {
       setLoading(false);
     }

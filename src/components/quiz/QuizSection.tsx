@@ -19,8 +19,22 @@ import type {
   GamificationSummary,
   QuizAnswerResponse,
 } from '../../types';
+import {
+  loadOfflineQuizPack,
+  saveOfflineDailyQuiz,
+} from '../../utils/offlineDb';
+import {
+  applyOptimisticOfflinePoints,
+  enqueueOfflineMutation,
+} from '../../utils/offlineSync';
+import {
+  loadSavedQuizNavigation,
+  saveQuizNavigation,
+  saveQuizSnapshot,
+} from '../../utils/quizStorage';
 
 interface QuizSectionProps {
+  userId: string;
   daily: ClientDailyQuizState | null;
   loading: boolean;
   summary: GamificationSummary | null;
@@ -41,6 +55,7 @@ function toAr(n: number): string {
 const OPTION_LETTERS = ['أ', 'ب', 'ج', 'د'];
 
 export const QuizSection: React.FC<QuizSectionProps> = ({
+  userId,
   daily,
   loading,
   summary,
@@ -49,16 +64,41 @@ export const QuizSection: React.FC<QuizSectionProps> = ({
   onUpdateQuizState,
   onNotifyToast,
 }) => {
-  const [activeQuestionId, setActiveQuestionId] = useState<string | null>(null);
-  const [lastSyncedDay, setLastSyncedDay] = useState<string | null>(null);
+  const initialNav = useMemo(() => {
+    if (!daily) return null;
+    return loadSavedQuizNavigation(userId, daily.dayDate);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [userId, daily?.dayDate]);
+
+  const [activeQuestionId, setActiveQuestionId] = useState<string | null>(() => {
+    if (!daily || daily.questions.length === 0) return null;
+    if (
+      initialNav?.activeQuestionId &&
+      daily.questions.some((q) => q.id === initialNav.activeQuestionId)
+    ) {
+      return initialNav.activeQuestionId;
+    }
+    return (
+      daily.questions.find((q) => !q.answered)?.id ??
+      daily.questions[0]?.id ??
+      null
+    );
+  });
+  const [lastSyncedDay, setLastSyncedDay] = useState<string | null>(
+    () => daily?.dayDate ?? null
+  );
   const [submittingIndex, setSubmittingIndex] = useState<0 | 1 | 2 | 3 | null>(null);
   const [submitError, setSubmitError] = useState<string | null>(null);
-  const [reviewMode, setReviewMode] = useState(false);
-  const [awaitingCompletionSummary, setAwaitingCompletionSummary] = useState(false);
+  const [reviewMode, setReviewMode] = useState(
+    () => Boolean(initialNav?.reviewMode)
+  );
+  const [awaitingCompletionSummary, setAwaitingCompletionSummary] = useState(
+    () => Boolean(initialNav?.awaitingCompletionSummary)
+  );
 
   const submitting = submittingIndex !== null;
 
-  // Sync only when day changes or activeQuestionId has not been initialized yet
+  // Sync only when day changes, userId changes, or activeQuestionId is missing/invalid
   useEffect(() => {
     if (!daily) return;
     const dayChanged = lastSyncedDay !== daily.dayDate;
@@ -67,11 +107,19 @@ export const QuizSection: React.FC<QuizSectionProps> = ({
       daily.questions.some((q) => q.id === activeQuestionId);
 
     if (dayChanged || !stillExists) {
+      const savedNav = loadSavedQuizNavigation(userId, daily.dayDate);
       setLastSyncedDay(daily.dayDate);
       if (dayChanged) {
-        setReviewMode(false);
-        setAwaitingCompletionSummary(false);
+        setReviewMode(Boolean(savedNav?.reviewMode));
+        setAwaitingCompletionSummary(Boolean(savedNav?.awaitingCompletionSummary));
         setSubmitError(null);
+      }
+      if (
+        savedNav?.activeQuestionId &&
+        daily.questions.some((q) => q.id === savedNav.activeQuestionId)
+      ) {
+        setActiveQuestionId(savedNav.activeQuestionId);
+        return;
       }
       const firstUnanswered = daily.questions.find((q) => !q.answered);
       if (firstUnanswered) {
@@ -80,7 +128,24 @@ export const QuizSection: React.FC<QuizSectionProps> = ({
         setActiveQuestionId(daily.questions[0]?.id ?? null);
       }
     }
-  }, [daily, activeQuestionId, lastSyncedDay]);
+  }, [userId, daily, activeQuestionId, lastSyncedDay]);
+
+  // Persist current question & view state continuously across tab switches and reloads
+  useEffect(() => {
+    if (!daily || lastSyncedDay !== daily.dayDate) return;
+    saveQuizNavigation(userId, daily.dayDate, {
+      activeQuestionId,
+      reviewMode,
+      awaitingCompletionSummary,
+    });
+  }, [
+    userId,
+    daily,
+    lastSyncedDay,
+    activeQuestionId,
+    reviewMode,
+    awaitingCompletionSummary,
+  ]);
 
   const activeIndex = useMemo(() => {
     if (!daily || daily.questions.length === 0) return 0;
@@ -136,12 +201,137 @@ export const QuizSection: React.FC<QuizSectionProps> = ({
       ? Math.round((daily.answeredCount / daily.dailyTarget) * 100)
       : 100;
 
+  async function tryOfflineAnswer(
+    submittedQuestionId: string,
+    selectedIndex: 0 | 1 | 2 | 3
+  ): Promise<boolean> {
+    if (!daily) return false;
+    const pack = await loadOfflineQuizPack(userId, daily.dayDate);
+    const packItem = pack?.items?.[submittedQuestionId];
+    if (!packItem) return false;
+
+    const isCorrect = selectedIndex === packItem.correctIndex;
+    const pointsAwarded = isCorrect ? 10 : 0;
+    const nowIso = new Date().toISOString();
+
+    const updatedQuestions = daily.questions.map((q) => {
+      if (q.id !== submittedQuestionId) return q;
+      return {
+        ...q,
+        answered: true,
+        selectedIndex,
+        isCorrect,
+        pointsAwarded,
+        answeredAt: nowIso,
+        correctIndex: packItem.correctIndex,
+        explanation: packItem.explanation,
+        wrongOptionsNote: packItem.wrongOptionsNote,
+        reference: packItem.reference,
+      };
+    });
+
+    const answeredCount = updatedQuestions.filter((q) => q.answered).length;
+    const correctCount = updatedQuestions.filter(
+      (q) => q.answered && q.isCorrect
+    ).length;
+    const wrongCount = answeredCount - correctCount;
+    const dailyTarget = updatedQuestions.length || daily.dailyTarget;
+    const dailyCompleted = dailyTarget > 0 && answeredCount >= dailyTarget;
+    const status: ClientDailyQuizState['status'] = dailyCompleted
+      ? 'completed'
+      : answeredCount > 0
+      ? 'in_progress'
+      : 'not_started';
+    const firstUnansweredIdx = updatedQuestions.findIndex((q) => !q.answered);
+
+    const nextDaily: ClientDailyQuizState = {
+      ...daily,
+      status,
+      statusArabic:
+        status === 'completed'
+          ? 'اكتمل تحدي اليوم'
+          : status === 'in_progress'
+          ? 'مستمر'
+          : 'لم تبدأ',
+      answeredCount,
+      correctCount,
+      wrongCount,
+      todayPointsEarned: correctCount * 10,
+      currentQuestionIndex:
+        firstUnansweredIdx >= 0
+          ? firstUnansweredIdx
+          : Math.max(0, updatedQuestions.length - 1),
+      completedAt: dailyCompleted ? daily.completedAt || nowIso : null,
+      completionMessage: dailyCompleted
+        ? 'أحسنت! أكملت تحدي اليوم، عُد غدًا لاكتشاف 25 سؤالًا جديدًا'
+        : null,
+      questions: updatedQuestions,
+      stats: {
+        ...daily.stats,
+        totalAnsweredEver: (daily.stats?.totalAnsweredEver ?? 0) + 1,
+        totalCorrectEver:
+          (daily.stats?.totalCorrectEver ?? 0) + (isCorrect ? 1 : 0),
+      },
+    };
+
+    const prevPoints = summary?.points ?? 0;
+    const goalTarget = summary?.goal_target ?? 5000;
+    const nextSummary = await applyOptimisticOfflinePoints(
+      userId,
+      pointsAwarded,
+      isCorrect ? 'إجابة صحيحة في اختبر دينك' : 'مشاركة في اختبر دينك',
+      'quiz_answer'
+    );
+    const goalJustReached =
+      prevPoints < goalTarget && nextSummary.points >= goalTarget;
+
+    await saveOfflineDailyQuiz(userId, nextDaily);
+    saveQuizSnapshot(userId, nextDaily);
+
+    await enqueueOfflineMutation({
+      dedupeKey: `quiz_ans:${userId}:${submittedQuestionId}`,
+      userId,
+      type: 'quiz_answer',
+      payload: {
+        questionId: submittedQuestionId,
+        selectedIndex,
+        dayDate: daily.dayDate,
+      },
+    });
+
+    setActiveQuestionId(submittedQuestionId);
+    if (dailyCompleted && !reviewMode) {
+      setAwaitingCompletionSummary(true);
+    }
+
+    onUpdateQuizState(nextDaily, nextSummary);
+    if (goalJustReached) {
+      onNotifyToast('مبارك! بلغت هدف ٥٠٠٠ نقطة في زاد المسلم!');
+    } else if (isCorrect && pointsAwarded > 0) {
+      onNotifyToast(`إجابة صحيحة! +${toAr(pointsAwarded)} نقاط (محفوظة محلياً)`);
+    } else {
+      onNotifyToast('تم تسجيل الإجابة محلياً وستتم المزامنة عند عودة الاتصال.');
+    }
+    return true;
+  }
+
   async function handleSelectOption(selectedIndex: 0 | 1 | 2 | 3) {
     if (!currentQuestion || currentQuestion.answered || submitting) return;
     setSubmittingIndex(selectedIndex);
     setSubmitError(null);
     const submittedQuestionId = currentQuestion.id;
     try {
+      if (typeof navigator !== 'undefined' && !navigator.onLine) {
+        const handled = await tryOfflineAnswer(submittedQuestionId, selectedIndex);
+        if (!handled) {
+          const msg =
+            'أنت بدون اتصال ولم تُحفظ حزمة التصحيح المحلية لهذا السؤال بعد.';
+          setSubmitError(msg);
+          onNotifyToast(msg);
+        }
+        return;
+      }
+
       const headers = await getAuthHeaders();
       const res = await fetch('/api/quiz/answer', {
         method: 'POST',
@@ -155,6 +345,10 @@ export const QuizSection: React.FC<QuizSectionProps> = ({
           selectedIndex,
         }),
       });
+      if (res.status >= 500) {
+        const handled = await tryOfflineAnswer(submittedQuestionId, selectedIndex);
+        if (handled) return;
+      }
       const data = (await res.json().catch(() => ({}))) as
         | QuizAnswerResponse
         | { error?: string };
@@ -179,9 +373,12 @@ export const QuizSection: React.FC<QuizSectionProps> = ({
         onNotifyToast(`إجابة صحيحة! +${toAr(data.pointsAwarded)} نقاط`);
       }
     } catch {
-      const msg = 'تعذر الاتصال بالخادم، يرجى المحاولة مرة أخرى.';
-      setSubmitError(msg);
-      onNotifyToast(msg);
+      const handled = await tryOfflineAnswer(submittedQuestionId, selectedIndex);
+      if (!handled) {
+        const msg = 'تعذر الاتصال بالخادم، يرجى المحاولة مرة أخرى.';
+        setSubmitError(msg);
+        onNotifyToast(msg);
+      }
     } finally {
       setSubmittingIndex(null);
     }

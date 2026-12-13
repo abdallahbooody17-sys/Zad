@@ -10,6 +10,23 @@ import {
   type QuranSurahMeta,
   type QuranUserSettings,
 } from '../types';
+import {
+  getQuranCachedPageCount,
+  loadQuranMetaFromIdb,
+  loadQuranPageFromIdb,
+  loadQuranUserSnapshotFromIdb,
+  locateOfflineQuranPage,
+  readOfflineQuranSegment,
+  saveQuranMetaToIdb,
+  saveQuranPageToIdb,
+  saveQuranPagesBatchToIdb,
+  saveQuranUserSnapshotToIdb,
+  type OfflineQuranPageRecord,
+} from '../utils/offlineDb';
+import {
+  enqueueOfflineMutation,
+  handleLocalBookmarkMutation,
+} from '../utils/offlineSync';
 
 export interface QuranSegmentResponse {
   mode: QuranReaderMode;
@@ -36,6 +53,49 @@ interface LocalQuranUserState {
 }
 
 const META_STORAGE_KEY = 'zad_quran_meta_v1';
+
+let offlineBundleSyncPromise: Promise<void> | null = null;
+
+async function ensureFullQuranCachedOffline(
+  onMetaLoaded?: (meta: QuranMetaPayload) => void
+): Promise<void> {
+  if (typeof navigator !== 'undefined' && !navigator.onLine) return;
+  if (offlineBundleSyncPromise) return offlineBundleSyncPromise;
+
+  offlineBundleSyncPromise = (async () => {
+    try {
+      const count = await getQuranCachedPageCount();
+      if (count >= 604) return;
+
+      const res = await fetch('/api/quran/offline-bundle', {
+        credentials: 'same-origin',
+      });
+      if (!res.ok) return;
+      const bundle = (await res.json()) as {
+        meta?: QuranMetaPayload;
+        pages?: OfflineQuranPageRecord[];
+      };
+      if (bundle.meta) {
+        await saveQuranMetaToIdb(bundle.meta);
+        try {
+          localStorage.setItem(META_STORAGE_KEY, JSON.stringify(bundle.meta));
+        } catch {
+          // Ignore quota errors
+        }
+        onMetaLoaded?.(bundle.meta);
+      }
+      if (Array.isArray(bundle.pages) && bundle.pages.length > 0) {
+        await saveQuranPagesBatchToIdb(bundle.pages);
+      }
+    } catch {
+      // Retry on next online session
+    } finally {
+      offlineBundleSyncPromise = null;
+    }
+  })();
+
+  return offlineBundleSyncPromise;
+}
 
 function ayahKey(surahNumber: number, ayahNumber: number): string {
   return `${surahNumber}:${ayahNumber}`;
@@ -92,6 +152,8 @@ export function useQuranData(
 
   const segmentCacheRef = useRef<Map<string, QuranSegmentResponse>>(new Map());
   const locateCacheRef = useRef<Map<string, LocatedQuranPage>>(new Map());
+  const metaRef = useRef<QuranMetaPayload | null>(meta);
+  metaRef.current = meta;
 
   const persistLocalUserState = useCallback(
     (next: LocalQuranUserState) => {
@@ -100,14 +162,60 @@ export function useQuranData(
       } catch {
         // Ignore storage quota errors
       }
+      void saveQuranUserSnapshotToIdb(userKey, {
+        ...next,
+        updatedAt: new Date().toISOString(),
+      });
     },
     [userKey]
   );
+
+  // Hydrate Quran meta & user snapshot from IndexedDB on startup (critical for offline)
+  useEffect(() => {
+    let active = true;
+    void (async () => {
+      if (!metaRef.current) {
+        const idbMeta = await loadQuranMetaFromIdb();
+        if (active && idbMeta) {
+          setMeta(idbMeta);
+          setMetaLoading(false);
+          setMetaError(null);
+        }
+      }
+      const idbUser = await loadQuranUserSnapshotFromIdb(userKey);
+      if (active && idbUser) {
+        setUserState((prev) => ({
+          progress: prev.progress ?? idbUser.progress ?? null,
+          bookmarks:
+            prev.bookmarks.length > 0 ? prev.bookmarks : idbUser.bookmarks || [],
+          favorites:
+            prev.favorites.length > 0 ? prev.favorites : idbUser.favorites || [],
+          settings: {
+            ...DEFAULT_QURAN_SETTINGS,
+            ...(idbUser.settings || {}),
+            ...(prev.settings || {}),
+          },
+        }));
+      }
+    })();
+    return () => {
+      active = false;
+    };
+  }, [userKey]);
 
   const loadMeta = useCallback(async () => {
     setMetaLoading(true);
     setMetaError(null);
     try {
+      const idbMeta = await loadQuranMetaFromIdb();
+      if (idbMeta) {
+        setMeta(idbMeta);
+        setMetaLoading(false);
+        if (typeof navigator !== 'undefined' && !navigator.onLine) {
+          return;
+        }
+      }
+
       const res = await fetch('/api/quran/meta', {
         credentials: 'same-origin',
       });
@@ -117,25 +225,35 @@ export function useQuranData(
       }
       const data = (await res.json()) as QuranMetaPayload;
       setMeta(data);
+      void saveQuranMetaToIdb(data);
       try {
         localStorage.setItem(META_STORAGE_KEY, JSON.stringify(data));
       } catch {
         // Ignore storage quota errors
       }
     } catch (err: unknown) {
-      if (!meta) {
-        setMetaError(
-          err instanceof Error
-            ? err.message
-            : 'تعذر الاتصال لتحميل فهرس القرآن الكريم.'
-        );
+      if (!metaRef.current) {
+        const idbMeta = await loadQuranMetaFromIdb();
+        if (idbMeta) {
+          setMeta(idbMeta);
+        } else {
+          setMetaError(
+            err instanceof Error
+              ? err.message
+              : 'تعذر الاتصال لتحميل فهرس القرآن الكريم.'
+          );
+        }
       }
     } finally {
       setMetaLoading(false);
     }
-  }, [meta]);
+  }, []);
 
   const loadUserData = useCallback(async () => {
+    if (typeof navigator !== 'undefined' && !navigator.onLine) {
+      setUserDataLoaded(true);
+      return;
+    }
     try {
       const headers = await getAuthHeaders();
       const res = await fetch('/api/quran/user-data', {
@@ -172,7 +290,7 @@ export function useQuranData(
         return next;
       });
     } catch {
-      // Keep local cache if offline
+      // Keep local/IndexedDB cache if offline
     } finally {
       setUserDataLoaded(true);
     }
@@ -188,6 +306,29 @@ export function useQuranData(
     void loadUserData();
   }, [loadUserData]);
 
+  // Background-cache the entire 604-page Mushaf into IndexedDB once when online
+  useEffect(() => {
+    void ensureFullQuranCachedOffline((loadedMeta) => {
+      setMeta((prev) => prev || loadedMeta);
+      setMetaLoading(false);
+    });
+    const onOnline = () => {
+      void ensureFullQuranCachedOffline((loadedMeta) => {
+        setMeta((prev) => prev || loadedMeta);
+        setMetaLoading(false);
+      });
+    };
+    const onSyncDone = () => {
+      void loadUserData();
+    };
+    window.addEventListener('online', onOnline);
+    window.addEventListener('zad-sync-complete', onSyncDone);
+    return () => {
+      window.removeEventListener('online', onOnline);
+      window.removeEventListener('zad-sync-complete', onSyncDone);
+    };
+  }, [loadUserData]);
+
   const readSegment = useCallback(
     async (
       mode: QuranReaderMode,
@@ -198,23 +339,50 @@ export function useQuranData(
       const hit = segmentCacheRef.current.get(cacheKey);
       if (hit) return hit;
 
-      const res = await fetch(
-        `/api/quran/read?mode=${encodeURIComponent(mode)}&value=${value}&withTranslation=${
-          withTranslation ? '1' : '0'
-        }`,
-        { credentials: 'same-origin' }
-      );
-      if (!res.ok) {
-        const err = (await res.json().catch(() => ({}))) as { error?: string };
-        throw new Error(err.error || 'تعذر تحميل الآيات الكريمة.');
+      // Fast path from IndexedDB when offline or when Arabic Mushaf page is already cached
+      if (!withTranslation || (typeof navigator !== 'undefined' && !navigator.onLine)) {
+        const offlineSeg = await readOfflineQuranSegment(mode, value);
+        if (offlineSeg && offlineSeg.ayahs.length > 0) {
+          segmentCacheRef.current.set(cacheKey, offlineSeg);
+          return offlineSeg;
+        }
       }
-      const data = (await res.json()) as QuranSegmentResponse;
-      if (segmentCacheRef.current.size > 60) {
-        const first = segmentCacheRef.current.keys().next().value;
-        if (first) segmentCacheRef.current.delete(first);
+
+      try {
+        const res = await fetch(
+          `/api/quran/read?mode=${encodeURIComponent(mode)}&value=${value}&withTranslation=${
+            withTranslation ? '1' : '0'
+          }`,
+          { credentials: 'same-origin' }
+        );
+        if (!res.ok) {
+          const err = (await res.json().catch(() => ({}))) as { error?: string };
+          throw new Error(err.error || 'تعذر تحميل الآيات الكريمة.');
+        }
+        const data = (await res.json()) as QuranSegmentResponse;
+        if (segmentCacheRef.current.size > 60) {
+          const first = segmentCacheRef.current.keys().next().value;
+          if (first) segmentCacheRef.current.delete(first);
+        }
+        segmentCacheRef.current.set(cacheKey, data);
+
+        // Save page to IndexedDB for future offline access
+        if (mode === 'page' && !withTranslation && data.ayahs?.length > 0) {
+          void saveQuranPageToIdb({
+            page: value,
+            surahsInSegment: data.surahsInSegment,
+            ayahs: data.ayahs,
+          });
+        }
+        return data;
+      } catch (err) {
+        const offlineSeg = await readOfflineQuranSegment(mode, value);
+        if (offlineSeg && offlineSeg.ayahs.length > 0) {
+          segmentCacheRef.current.set(cacheKey, offlineSeg);
+          return offlineSeg;
+        }
+        throw err;
       }
-      segmentCacheRef.current.set(cacheKey, data);
-      return data;
     },
     []
   );
@@ -231,6 +399,13 @@ export function useQuranData(
       }:${params.ayah || ''}`;
       const hit = locateCacheRef.current.get(cacheKey);
       if (hit) return hit;
+
+      // Offline-first check against full IndexedDB Quran
+      const offlineLocated = await locateOfflineQuranPage(params);
+      if (offlineLocated) {
+        locateCacheRef.current.set(cacheKey, offlineLocated);
+        return offlineLocated;
+      }
 
       const qs = new URLSearchParams();
       if (params.mode) qs.set('mode', params.mode);
@@ -271,9 +446,23 @@ export function useQuranData(
         return next;
       });
 
+      const queueProgress = async () => {
+        await enqueueOfflineMutation({
+          dedupeKey: `quran_progress:${userKey}`,
+          userId: userKey,
+          type: 'quran_progress',
+          payload: nextProgress,
+        });
+      };
+
+      if (typeof navigator !== 'undefined' && !navigator.onLine) {
+        await queueProgress();
+        return;
+      }
+
       try {
         const headers = await getAuthHeaders();
-        await fetch('/api/quran/progress', {
+        const res = await fetch('/api/quran/progress', {
           method: 'PUT',
           credentials: 'same-origin',
           headers: {
@@ -283,11 +472,14 @@ export function useQuranData(
           },
           body: JSON.stringify(nextProgress),
         });
+        if (!res.ok && res.status >= 500) {
+          await queueProgress();
+        }
       } catch {
-        // Offline-safe: kept in localStorage
+        await queueProgress();
       }
     },
-    [getAuthHeaders, persistLocalUserState]
+    [getAuthHeaders, persistLocalUserState, userKey]
   );
 
   const addBookmark = useCallback(
@@ -321,6 +513,20 @@ export function useQuranData(
         return next;
       });
 
+      const queueAdd = async () => {
+        await enqueueOfflineMutation({
+          dedupeKey: `quran_bm_add:${userKey}:${tempId}`,
+          userId: userKey,
+          type: 'quran_bookmark_add',
+          payload: optimisticBookmark,
+        });
+      };
+
+      if (typeof navigator !== 'undefined' && !navigator.onLine) {
+        await queueAdd();
+        return optimisticBookmark;
+      }
+
       try {
         const headers = await getAuthHeaders();
         const res = await fetch('/api/quran/bookmarks', {
@@ -350,13 +556,15 @@ export function useQuranData(
             });
             return saved;
           }
+        } else if (res.status >= 500) {
+          await queueAdd();
         }
       } catch {
-        // Offline-safe: retained in localStorage with local- prefix so loadUserData keeps it
+        await queueAdd();
       }
       return optimisticBookmark;
     },
-    [getAuthHeaders, persistLocalUserState]
+    [getAuthHeaders, persistLocalUserState, userKey]
   );
 
   const updateBookmark = useCallback(
@@ -381,11 +589,32 @@ export function useQuranData(
         return next;
       });
 
-      if (id.startsWith('local-')) return;
+      if (id.startsWith('local-')) {
+        const updatedQueued = await handleLocalBookmarkMutation(userKey, {
+          kind: 'update',
+          id,
+          patch,
+        });
+        if (updatedQueued) return;
+      }
+
+      const queueUpdate = async () => {
+        await enqueueOfflineMutation({
+          dedupeKey: `quran_bm_upd:${userKey}:${id}`,
+          userId: userKey,
+          type: 'quran_bookmark_update',
+          payload: { id, ...patch },
+        });
+      };
+
+      if (typeof navigator !== 'undefined' && !navigator.onLine) {
+        await queueUpdate();
+        return;
+      }
 
       try {
         const headers = await getAuthHeaders();
-        await fetch(`/api/quran/bookmarks/${encodeURIComponent(id)}`, {
+        const res = await fetch(`/api/quran/bookmarks/${encodeURIComponent(id)}`, {
           method: 'PATCH',
           credentials: 'same-origin',
           headers: {
@@ -395,11 +624,14 @@ export function useQuranData(
           },
           body: JSON.stringify(patch),
         });
+        if (!res.ok && res.status >= 500) {
+          await queueUpdate();
+        }
       } catch {
-        // Offline-safe
+        await queueUpdate();
       }
     },
-    [getAuthHeaders, persistLocalUserState]
+    [getAuthHeaders, persistLocalUserState, userKey]
   );
 
   const removeBookmarkById = useCallback(
@@ -413,11 +645,28 @@ export function useQuranData(
         return next;
       });
 
-      if (id.startsWith('local-')) return;
+      if (id.startsWith('local-')) {
+        await handleLocalBookmarkMutation(userKey, { kind: 'delete', id });
+        return;
+      }
+
+      const queueDelete = async () => {
+        await enqueueOfflineMutation({
+          dedupeKey: `quran_bm_del:${userKey}:${id}`,
+          userId: userKey,
+          type: 'quran_bookmark_delete',
+          payload: { id },
+        });
+      };
+
+      if (typeof navigator !== 'undefined' && !navigator.onLine) {
+        await queueDelete();
+        return;
+      }
 
       try {
         const headers = await getAuthHeaders();
-        await fetch(`/api/quran/bookmarks/id/${encodeURIComponent(id)}`, {
+        const res = await fetch(`/api/quran/bookmarks/id/${encodeURIComponent(id)}`, {
           method: 'DELETE',
           credentials: 'same-origin',
           headers: {
@@ -425,11 +674,14 @@ export function useQuranData(
             ...headers,
           },
         });
+        if (!res.ok && res.status >= 500) {
+          await queueDelete();
+        }
       } catch {
-        // Offline-safe
+        await queueDelete();
       }
     },
-    [getAuthHeaders, persistLocalUserState]
+    [getAuthHeaders, persistLocalUserState, userKey]
   );
 
   const toggleBookmark = useCallback(
@@ -465,7 +717,16 @@ export function useQuranData(
 
   const removeBookmark = useCallback(
     async (surahNumber: number, ayahNumber: number) => {
+      let localIds: string[] = [];
       setUserState((prev) => {
+        localIds = prev.bookmarks
+          .filter(
+            (b) =>
+              b.surah_number === surahNumber &&
+              b.ayah_number === ayahNumber &&
+              b.id.startsWith('local-')
+          )
+          .map((b) => b.id);
         const next = {
           ...prev,
           bookmarks: prev.bookmarks.filter(
@@ -477,21 +738,45 @@ export function useQuranData(
         return next;
       });
 
+      for (const localId of localIds) {
+        await handleLocalBookmarkMutation(userKey, { kind: 'delete', id: localId });
+      }
+
+      const queueDelete = async () => {
+        await enqueueOfflineMutation({
+          dedupeKey: `quran_bm_del_ayah:${userKey}:${surahNumber}:${ayahNumber}`,
+          userId: userKey,
+          type: 'quran_bookmark_delete',
+          payload: { surahNumber, ayahNumber },
+        });
+      };
+
+      if (typeof navigator !== 'undefined' && !navigator.onLine) {
+        await queueDelete();
+        return;
+      }
+
       try {
         const headers = await getAuthHeaders();
-        await fetch(`/api/quran/bookmarks/${surahNumber}/${ayahNumber}`, {
-          method: 'DELETE',
-          credentials: 'same-origin',
-          headers: {
-            'X-Requested-With': 'XMLHttpRequest',
-            ...headers,
-          },
-        });
+        const res = await fetch(
+          `/api/quran/bookmarks/${surahNumber}/${ayahNumber}`,
+          {
+            method: 'DELETE',
+            credentials: 'same-origin',
+            headers: {
+              'X-Requested-With': 'XMLHttpRequest',
+              ...headers,
+            },
+          }
+        );
+        if (!res.ok && res.status >= 500) {
+          await queueDelete();
+        }
       } catch {
-        // Offline-safe
+        await queueDelete();
       }
     },
-    [getAuthHeaders, persistLocalUserState]
+    [getAuthHeaders, persistLocalUserState, userKey]
   );
 
   const toggleFavoriteAyah = useCallback(
@@ -518,9 +803,26 @@ export function useQuranData(
           return next;
         });
 
+        const queueRemove = async () => {
+          await enqueueOfflineMutation({
+            dedupeKey: `quran_fav:${userKey}:${ayah.surahNumber}:${ayah.numberInSurah}`,
+            userId: userKey,
+            type: 'quran_favorite_remove',
+            payload: {
+              surahNumber: ayah.surahNumber,
+              ayahNumber: ayah.numberInSurah,
+            },
+          });
+        };
+
+        if (typeof navigator !== 'undefined' && !navigator.onLine) {
+          await queueRemove();
+          return 'removed';
+        }
+
         try {
           const headers = await getAuthHeaders();
-          await fetch(
+          const res = await fetch(
             `/api/quran/favorites/${ayah.surahNumber}/${ayah.numberInSurah}`,
             {
               method: 'DELETE',
@@ -531,8 +833,11 @@ export function useQuranData(
               },
             }
           );
+          if (!res.ok && res.status >= 500) {
+            await queueRemove();
+          }
         } catch {
-          // Offline-safe
+          await queueRemove();
         }
         return 'removed';
       }
@@ -557,9 +862,23 @@ export function useQuranData(
         return next;
       });
 
+      const queueAdd = async () => {
+        await enqueueOfflineMutation({
+          dedupeKey: `quran_fav:${userKey}:${ayah.surahNumber}:${ayah.numberInSurah}`,
+          userId: userKey,
+          type: 'quran_favorite_add',
+          payload: optimisticFav,
+        });
+      };
+
+      if (typeof navigator !== 'undefined' && !navigator.onLine) {
+        await queueAdd();
+        return 'added';
+      }
+
       try {
         const headers = await getAuthHeaders();
-        await fetch('/api/quran/favorites', {
+        const res = await fetch('/api/quran/favorites', {
           method: 'POST',
           credentials: 'same-origin',
           headers: {
@@ -569,12 +888,15 @@ export function useQuranData(
           },
           body: JSON.stringify(optimisticFav),
         });
+        if (!res.ok && res.status >= 500) {
+          await queueAdd();
+        }
       } catch {
-        // Offline-safe
+        await queueAdd();
       }
       return 'added';
     },
-    [getAuthHeaders, persistLocalUserState, userState.favorites]
+    [getAuthHeaders, persistLocalUserState, userKey, userState.favorites]
   );
 
   const updateSettings = useCallback(
@@ -590,9 +912,23 @@ export function useQuranData(
         return next;
       });
 
+      const queueSettings = async () => {
+        await enqueueOfflineMutation({
+          dedupeKey: `quran_settings:${userKey}`,
+          userId: userKey,
+          type: 'quran_settings',
+          payload: mergedSettings,
+        });
+      };
+
+      if (typeof navigator !== 'undefined' && !navigator.onLine) {
+        await queueSettings();
+        return;
+      }
+
       try {
         const headers = await getAuthHeaders();
-        await fetch('/api/quran/settings', {
+        const res = await fetch('/api/quran/settings', {
           method: 'PUT',
           credentials: 'same-origin',
           headers: {
@@ -602,11 +938,14 @@ export function useQuranData(
           },
           body: JSON.stringify(mergedSettings),
         });
+        if (!res.ok && res.status >= 500) {
+          await queueSettings();
+        }
       } catch {
-        // Offline-safe
+        await queueSettings();
       }
     },
-    [getAuthHeaders, persistLocalUserState, userState.settings]
+    [getAuthHeaders, persistLocalUserState, userKey, userState.settings]
   );
 
   const favoriteKeys = useMemo(() => {

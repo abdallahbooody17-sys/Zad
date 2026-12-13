@@ -11,17 +11,22 @@ import {
   getVapidConfig,
   isValidPushEndpoint,
   normalizePreferences,
+  normalizeTimezone,
+  parseScheduledDateTime,
   parseTimeToMinutes,
+  sanitizeImageUrl,
   sanitizeTargetUrl,
   type DailyReminderType,
   type PushStore,
   type StoredDailyReminder,
   type StoredPushLog,
   type StoredPushSubscription,
+  type StoredScheduledPushNotification,
 } from './push.ts';
 import {
   DEFAULT_QURAN_SETTINGS_RECORD,
   getAyahTafsir,
+  getOfflineQuranBundle,
   getOrInitUserBucket,
   getQuranMeta,
   loadQuranUserDataFromSupabase,
@@ -63,6 +68,7 @@ import {
   adminListQuizQuestions,
   adminToggleQuizQuestion,
   adminUpdateQuizQuestion,
+  getDailyQuizOfflinePack,
   getDailyQuizState,
   submitQuizAnswer,
   type QuizStore,
@@ -330,14 +336,23 @@ function saveContentStore(next: ContentStore): void {
 
 function getPushStore(): PushStore {
   const loaded = readJsonStore<PushStore>('push-store.json', memoryPushStore);
+  const loadedReminders = Array.isArray(loaded.reminders) ? loaded.reminders : [];
+  const existingKeys = new Set(loadedReminders.map((r) => r.reminder_key));
+  const mergedReminders = [
+    ...loadedReminders,
+    ...DEFAULT_DAILY_REMINDERS.filter((d) => !existingKeys.has(d.reminder_key)).map(
+      (d) => ({ ...d })
+    ),
+  ];
   const reminders =
-    Array.isArray(loaded.reminders) && loaded.reminders.length > 0
-      ? loaded.reminders
+    mergedReminders.length > 0
+      ? mergedReminders
       : DEFAULT_DAILY_REMINDERS.map((r) => ({ ...r }));
   const normalized: PushStore = {
     subscriptions: Array.isArray(loaded.subscriptions) ? loaded.subscriptions : [],
     logs: Array.isArray(loaded.logs) ? loaded.logs : [],
     reminders,
+    scheduled: Array.isArray(loaded.scheduled) ? loaded.scheduled : [],
   };
   memoryPushStore = normalized;
   return normalized;
@@ -2081,8 +2096,36 @@ export function createApiRouter(): express.Router {
         buildGamificationResponse(sb, authUser),
       ]);
       res.json({ daily, summary });
+    } catch (err: unknown) {
+      const status =
+        err && typeof err === 'object' && 'httpStatus' in err
+          ? Number((err as { httpStatus?: number }).httpStatus) || 500
+          : 500;
+      const message =
+        err instanceof Error && err.message
+          ? err.message
+          : 'تعذر تحميل أسئلة تحدي اليوم.';
+      res.status(status).json({ error: message });
+    }
+  });
+
+  router.get('/quiz/offline-pack', async (req: Request, res: Response) => {
+    const sb = getSupabaseAdminClient();
+    const authUser = await resolveAuthenticatedUser(req, sb);
+    if (!authUser) {
+      res.status(401).json({ error: 'يرجى تسجيل الدخول.' });
+      return;
+    }
+    try {
+      const pack = await getDailyQuizOfflinePack({
+        sb,
+        getQuizStore,
+        saveQuizStore,
+        userId: authUser.userId,
+      });
+      res.json(pack);
     } catch {
-      res.status(500).json({ error: 'تعذر تحميل أسئلة تحدي اليوم.' });
+      res.status(503).json({ error: 'تعذر تجهيز حزمة التحدي للأوفلاين.' });
     }
   });
 
@@ -3071,6 +3114,35 @@ export function createApiRouter(): express.Router {
   // Web Push Subscriptions & Preferences (Public / Device Endpoints)
   // ============================================================================
 
+  function parsePrayerLocationPayload(raw: unknown): {
+    lat: number | null;
+    lon: number | null;
+    cityKey: string | null;
+  } {
+    if (!raw || typeof raw !== 'object') {
+      return { lat: null, lon: null, cityKey: null };
+    }
+    const obj = raw as Record<string, unknown>;
+    const lat = Number(obj.lat);
+    const lon = Number(obj.lon);
+    const hasCoords =
+      Number.isFinite(lat) &&
+      Number.isFinite(lon) &&
+      lat >= -90 &&
+      lat <= 90 &&
+      lon >= -180 &&
+      lon <= 180;
+    const cityKey =
+      typeof obj.cityKey === 'string' && obj.cityKey.trim()
+        ? obj.cityKey.trim().slice(0, 60)
+        : null;
+    return {
+      lat: hasCoords ? Number(lat.toFixed(4)) : null,
+      lon: hasCoords ? Number(lon.toFixed(4)) : null,
+      cityKey,
+    };
+  }
+
   router.get('/push/vapid-public-key', (_req: Request, res: Response) => {
     const vapid = getVapidConfig();
     res.json({
@@ -3099,21 +3171,27 @@ export function createApiRouter(): express.Router {
       return;
     }
 
+    const sb = getSupabaseAdminClient();
+    const authUser = await resolveAuthenticatedUser(req, sb);
+
     const preferences = normalizePreferences(obj.preferences);
-    const userIdentifier =
+    const clientIdentifier =
       typeof obj.userIdentifier === 'string' && obj.userIdentifier.trim()
         ? obj.userIdentifier.trim().slice(0, 120)
         : null;
+    const userId = authUser?.userId || null;
+    const userIdentifier = userId || clientIdentifier;
     const deviceLabel =
       typeof obj.deviceLabel === 'string' && obj.deviceLabel.trim()
         ? obj.deviceLabel.trim().slice(0, 120)
         : null;
+    const timezone = normalizeTimezone(obj.timezone);
+    const prayerLoc = parsePrayerLocationPayload(obj.prayerLocation);
     const oldEndpoint = isValidPushEndpoint(obj.oldEndpoint)
       ? obj.oldEndpoint
       : null;
     const userAgent = String(req.headers['user-agent'] || '').slice(0, 300) || null;
 
-    const sb = getSupabaseAdminClient();
     if (sb) {
       try {
         if (oldEndpoint && oldEndpoint !== sub.endpoint) {
@@ -3123,8 +3201,38 @@ export function createApiRouter(): express.Router {
             .eq('endpoint', oldEndpoint);
         }
 
-        const { error } = await sb.from('push_subscriptions').upsert(
-          {
+        const upsertPayload: Record<string, unknown> = {
+          endpoint: sub.endpoint,
+          p256dh,
+          auth,
+          user_id: userId,
+          user_identifier: userIdentifier,
+          device_label: deviceLabel,
+          user_agent: userAgent,
+          timezone,
+          is_active: true,
+          preferences,
+        };
+        if (prayerLoc.lat !== null && prayerLoc.lon !== null) {
+          upsertPayload.prayer_lat = prayerLoc.lat;
+          upsertPayload.prayer_lon = prayerLoc.lon;
+        }
+        if (prayerLoc.cityKey) {
+          upsertPayload.prayer_city_key = prayerLoc.cityKey;
+        }
+
+        let { error } = await sb
+          .from('push_subscriptions')
+          .upsert(upsertPayload, { onConflict: 'endpoint' });
+
+        // Graceful compatibility if migration columns haven't been applied yet
+        if (
+          error &&
+          /(user_id|timezone|prayer_lat|prayer_lon|prayer_city_key)/i.test(
+            error.message || ''
+          )
+        ) {
+          const legacyPayload = {
             endpoint: sub.endpoint,
             p256dh,
             auth,
@@ -3133,12 +3241,21 @@ export function createApiRouter(): express.Router {
             user_agent: userAgent,
             is_active: true,
             preferences,
-          },
-          { onConflict: 'endpoint' }
-        );
+          };
+          const retry = await sb
+            .from('push_subscriptions')
+            .upsert(legacyPayload, { onConflict: 'endpoint' });
+          error = retry.error;
+        }
 
         if (!error) {
-          res.status(201).json({ ok: true, isActive: true, preferences });
+          res.status(201).json({
+            ok: true,
+            isActive: true,
+            preferences,
+            timezone,
+            userId,
+          });
           return;
         }
       } catch {
@@ -3160,9 +3277,21 @@ export function createApiRouter(): express.Router {
         ...updatedSubs[existingIdx],
         p256dh,
         auth,
+        user_id: userId ?? updatedSubs[existingIdx].user_id ?? null,
         user_identifier: userIdentifier ?? updatedSubs[existingIdx].user_identifier,
         device_label: deviceLabel ?? updatedSubs[existingIdx].device_label,
         user_agent: userAgent,
+        timezone,
+        prayer_lat:
+          prayerLoc.lat !== null
+            ? prayerLoc.lat
+            : updatedSubs[existingIdx].prayer_lat ?? null,
+        prayer_lon:
+          prayerLoc.lon !== null
+            ? prayerLoc.lon
+            : updatedSubs[existingIdx].prayer_lon ?? null,
+        prayer_city_key:
+          prayerLoc.cityKey ?? updatedSubs[existingIdx].prayer_city_key ?? null,
         is_active: true,
         preferences,
         updated_at: now,
@@ -3173,9 +3302,15 @@ export function createApiRouter(): express.Router {
         endpoint: sub.endpoint,
         p256dh,
         auth,
+        user_id: userId,
         user_identifier: userIdentifier,
         device_label: deviceLabel,
         user_agent: userAgent,
+        timezone,
+        prayer_lat: prayerLoc.lat,
+        prayer_lon: prayerLoc.lon,
+        prayer_city_key: prayerLoc.cityKey,
+        last_sent_map: {},
         is_active: true,
         preferences,
         created_at: now,
@@ -3185,7 +3320,13 @@ export function createApiRouter(): express.Router {
     }
 
     savePushStore({ ...store, subscriptions: updatedSubs });
-    res.status(201).json({ ok: true, isActive: true, preferences });
+    res.status(201).json({
+      ok: true,
+      isActive: true,
+      preferences,
+      timezone,
+      userId,
+    });
   });
 
   router.post('/push/unsubscribe', async (req: Request, res: Response) => {
@@ -3232,16 +3373,50 @@ export function createApiRouter(): express.Router {
 
     const preferences = normalizePreferences(obj.preferences);
     const hasIsActive = typeof obj.isActive === 'boolean';
+    const hasTimezone = typeof obj.timezone === 'string' && obj.timezone.trim().length > 0;
+    const timezone = hasTimezone ? normalizeTimezone(obj.timezone) : null;
+    const prayerLoc = parsePrayerLocationPayload(obj.prayerLocation);
+
     const sb = getSupabaseAdminClient();
+    const authUser = await resolveAuthenticatedUser(req, sb);
 
     if (sb) {
       try {
         const patch: Record<string, unknown> = { preferences };
         if (hasIsActive) patch.is_active = obj.isActive;
-        const { error } = await sb
+        if (timezone) patch.timezone = timezone;
+        if (authUser?.userId) {
+          patch.user_id = authUser.userId;
+          patch.user_identifier = authUser.userId;
+        }
+        if (prayerLoc.lat !== null && prayerLoc.lon !== null) {
+          patch.prayer_lat = prayerLoc.lat;
+          patch.prayer_lon = prayerLoc.lon;
+        }
+        if (prayerLoc.cityKey) {
+          patch.prayer_city_key = prayerLoc.cityKey;
+        }
+
+        let { error } = await sb
           .from('push_subscriptions')
           .update(patch)
           .eq('endpoint', obj.endpoint);
+
+        if (
+          error &&
+          /(user_id|timezone|prayer_lat|prayer_lon|prayer_city_key)/i.test(
+            error.message || ''
+          )
+        ) {
+          const legacyPatch: Record<string, unknown> = { preferences };
+          if (hasIsActive) legacyPatch.is_active = obj.isActive;
+          const retry = await sb
+            .from('push_subscriptions')
+            .update(legacyPatch)
+            .eq('endpoint', obj.endpoint);
+          error = retry.error;
+        }
+
         if (!error) {
           res.json({
             ok: true,
@@ -3263,6 +3438,14 @@ export function createApiRouter(): express.Router {
           ? {
               ...s,
               preferences,
+              user_id: authUser?.userId ?? s.user_id ?? null,
+              timezone: timezone ?? s.timezone ?? 'Africa/Cairo',
+              prayer_lat:
+                prayerLoc.lat !== null ? prayerLoc.lat : s.prayer_lat ?? null,
+              prayer_lon:
+                prayerLoc.lon !== null ? prayerLoc.lon : s.prayer_lon ?? null,
+              prayer_city_key:
+                prayerLoc.cityKey ?? s.prayer_city_key ?? null,
               is_active: hasIsActive ? Boolean(obj.isActive) : s.is_active,
               updated_at: new Date().toISOString(),
             }
@@ -3338,7 +3521,9 @@ export function createApiRouter(): express.Router {
   // Admin Web Push & Daily Reminders Management
   // ============================================================================
 
-  async function ensureSupabaseReminders(sb: SupabaseClient): Promise<StoredDailyReminder[]> {
+  async function ensureSupabaseReminders(
+    sb: SupabaseClient
+  ): Promise<StoredDailyReminder[]> {
     const { data: existing, error } = await sb
       .from('daily_reminders')
       .select('*')
@@ -3346,25 +3531,37 @@ export function createApiRouter(): express.Router {
     if (error) {
       throw new Error(error.message);
     }
-    if (existing && existing.length > 0) {
-      return existing as StoredDailyReminder[];
+    const current = (existing || []) as StoredDailyReminder[];
+    const existingKeys = new Set(current.map((r) => r.reminder_key));
+    const missing = DEFAULT_DAILY_REMINDERS.filter(
+      (r) => !existingKeys.has(r.reminder_key)
+    );
+    if (missing.length > 0) {
+      const seedRows = missing.map((r) => ({
+        reminder_key: r.reminder_key,
+        reminder_type: r.reminder_type,
+        title: r.title,
+        message: r.message,
+        target_url: r.target_url,
+        send_time: r.send_time,
+        timezone: r.timezone,
+        is_enabled: r.is_enabled,
+      }));
+      const { data: inserted } = await sb
+        .from('daily_reminders')
+        .upsert(seedRows, { onConflict: 'reminder_key', ignoreDuplicates: true })
+        .select('*');
+      if (inserted && inserted.length > 0) {
+        const refreshed = await sb
+          .from('daily_reminders')
+          .select('*')
+          .order('send_time', { ascending: true });
+        if (!refreshed.error && refreshed.data) {
+          return refreshed.data as StoredDailyReminder[];
+        }
+      }
     }
-    const seedRows = DEFAULT_DAILY_REMINDERS.map((r) => ({
-      reminder_key: r.reminder_key,
-      reminder_type: r.reminder_type,
-      title: r.title,
-      message: r.message,
-      target_url: r.target_url,
-      send_time: r.send_time,
-      timezone: r.timezone,
-      is_enabled: r.is_enabled,
-    }));
-    const { data: inserted } = await sb
-      .from('daily_reminders')
-      .upsert(seedRows, { onConflict: 'reminder_key' })
-      .select('*')
-      .order('send_time', { ascending: true });
-    return (inserted as StoredDailyReminder[]) || [];
+    return current;
   }
 
   router.get('/admin/push/overview', requireAdmin, async (_req: Request, res: Response) => {
@@ -3373,21 +3570,27 @@ export function createApiRouter(): express.Router {
 
     if (sb) {
       try {
-        const [totalSubRes, activeSubRes, logsRes, reminders] = await Promise.all([
-          sb
-            .from('push_subscriptions')
-            .select('id', { count: 'exact', head: true }),
-          sb
-            .from('push_subscriptions')
-            .select('id', { count: 'exact', head: true })
-            .eq('is_active', true),
-          sb
-            .from('push_logs')
-            .select('*')
-            .order('created_at', { ascending: false })
-            .limit(40),
-          ensureSupabaseReminders(sb),
-        ]);
+        const [totalSubRes, activeSubRes, logsRes, reminders, scheduledRes] =
+          await Promise.all([
+            sb
+              .from('push_subscriptions')
+              .select('id', { count: 'exact', head: true }),
+            sb
+              .from('push_subscriptions')
+              .select('id', { count: 'exact', head: true })
+              .eq('is_active', true),
+            sb
+              .from('push_logs')
+              .select('*')
+              .order('created_at', { ascending: false })
+              .limit(40),
+            ensureSupabaseReminders(sb),
+            sb
+              .from('push_scheduled_notifications')
+              .select('*')
+              .order('scheduled_for', { ascending: false })
+              .limit(30),
+          ]);
 
         if (totalSubRes.error || activeSubRes.error || logsRes.error) {
           throw new Error(
@@ -3395,12 +3598,18 @@ export function createApiRouter(): express.Router {
           );
         }
 
+        const scheduledNotifications: StoredScheduledPushNotification[] =
+          !scheduledRes.error && Array.isArray(scheduledRes.data)
+            ? (scheduledRes.data as StoredScheduledPushNotification[])
+            : getPushStore().scheduled || [];
+
         res.json({
           vapidConfigured: vapid.configured,
           subscribersCount: totalSubRes.count ?? 0,
           activeSubscribersCount: activeSubRes.count ?? 0,
           logs: (logsRes.data || []) as StoredPushLog[],
           reminders,
+          scheduledNotifications,
           source: 'supabase',
         });
         return;
@@ -3416,6 +3625,7 @@ export function createApiRouter(): express.Router {
       activeSubscribersCount: store.subscriptions.filter((s) => s.is_active).length,
       logs: store.logs.slice(0, 40),
       reminders: store.reminders,
+      scheduledNotifications: (store.scheduled || []).slice(0, 30),
       source: 'server-store',
     });
   });
@@ -3425,7 +3635,10 @@ export function createApiRouter(): express.Router {
     const title = typeof obj.title === 'string' ? obj.title.trim() : '';
     const body = typeof obj.body === 'string' ? obj.body.trim() : '';
     const url = sanitizeTargetUrl(obj.url);
+    const imageCheck = sanitizeImageUrl(obj.imageUrl);
     const alsoSaveInAppNotice = obj.alsoSaveInAppNotice !== false;
+    const rawScheduledFor =
+      typeof obj.scheduledFor === 'string' ? obj.scheduledFor.trim() : '';
 
     if (!title || title.length > 160 || !body || body.length > 1000) {
       res.status(400).json({
@@ -3434,7 +3647,98 @@ export function createApiRouter(): express.Router {
       return;
     }
 
+    if (!imageCheck.valid) {
+      res.status(400).json({
+        error: imageCheck.error || 'رابط صورة الإشعار غير صالح.',
+      });
+      return;
+    }
+
     const sb = getSupabaseAdminWriteClient(req);
+    const adminUser = await resolveAuthenticatedUser(req, sb);
+
+    // Scheduled notification mode
+    if (rawScheduledFor) {
+      const parsedSchedule = parseScheduledDateTime(rawScheduledFor, obj.timezone);
+      if (!parsedSchedule.valid || !parsedSchedule.isoUtc) {
+        res.status(400).json({
+          error: parsedSchedule.error || 'تاريخ ووقت الجدولة غير صالح.',
+        });
+        return;
+      }
+      if (new Date(parsedSchedule.isoUtc).getTime() < Date.now() - 60_000) {
+        res.status(400).json({
+          error: 'يرجى اختيار وقت مستقبلي لجدولة الإشعار.',
+        });
+        return;
+      }
+
+      const nowIso = new Date().toISOString();
+      if (sb) {
+        try {
+          const { data, error } = await sb
+            .from('push_scheduled_notifications')
+            .insert({
+              title,
+              body,
+              image_url: imageCheck.url,
+              target_url: url,
+              scheduled_for: parsedSchedule.isoUtc,
+              timezone: parsedSchedule.timezone,
+              also_save_in_app: alsoSaveInAppNotice,
+              status: 'pending',
+              created_by: adminUser?.userId || 'admin',
+            })
+            .select('*')
+            .single();
+
+          if (!error && data) {
+            res.status(201).json({
+              ok: true,
+              scheduled: true,
+              scheduledNotification: data as StoredScheduledPushNotification,
+            });
+            return;
+          }
+          if (error && !isMissingRelationError(error)) {
+            res.status(400).json({ error: error.message });
+            return;
+          }
+        } catch {
+          // Fallback below if table isn't migrated yet
+        }
+      }
+
+      const created: StoredScheduledPushNotification = {
+        id: crypto.randomUUID(),
+        title,
+        body,
+        image_url: imageCheck.url,
+        target_url: url,
+        scheduled_for: parsedSchedule.isoUtc,
+        timezone: parsedSchedule.timezone,
+        also_save_in_app: alsoSaveInAppNotice,
+        status: 'pending',
+        error_message: null,
+        sent_log_id: null,
+        sent_at: null,
+        created_by: adminUser?.userId || 'admin',
+        created_at: nowIso,
+        updated_at: nowIso,
+      };
+      const store = getPushStore();
+      savePushStore({
+        ...store,
+        scheduled: [created, ...(store.scheduled || [])].slice(0, 100),
+      });
+      res.status(201).json({
+        ok: true,
+        scheduled: true,
+        scheduledNotification: created,
+      });
+      return;
+    }
+
     try {
       const result = await dispatchWebPushNotifications({
         sb,
@@ -3443,6 +3747,7 @@ export function createApiRouter(): express.Router {
         title,
         body,
         url,
+        imageUrl: imageCheck.url,
         reminderKey: 'instant',
         reminderTypeLabel: 'إشعار فوري',
         alsoSaveInAppNotice: false,
@@ -3477,6 +3782,164 @@ export function createApiRouter(): express.Router {
     }
   });
 
+  router.post('/admin/push/test', requireAdmin, async (req: Request, res: Response) => {
+    const obj = (req.body || {}) as Record<string, unknown>;
+    const title =
+      typeof obj.title === 'string' && obj.title.trim()
+        ? obj.title.trim().slice(0, 160)
+        : 'إشعار تجريبي — زاد المسلم';
+    const body =
+      typeof obj.body === 'string' && obj.body.trim()
+        ? obj.body.trim().slice(0, 1000)
+        : 'تمت تجربة نظام إشعارات Web Push بنجاح على جهازك.';
+    const url = sanitizeTargetUrl(obj.url || '/?tab=notifications');
+    const imageCheck = sanitizeImageUrl(obj.imageUrl);
+    if (!imageCheck.valid) {
+      res.status(400).json({
+        error: imageCheck.error || 'رابط صورة الإشعار غير صالح.',
+      });
+      return;
+    }
+
+    const deviceEndpoint = isValidPushEndpoint(obj.endpoint) ? obj.endpoint : null;
+    const sb = getSupabaseAdminClient();
+    const adminUser = await resolveAuthenticatedUser(req, sb);
+
+    let allActiveSubs: StoredPushSubscription[] = [];
+    if (sb) {
+      try {
+        const { data, error } = await sb
+          .from('push_subscriptions')
+          .select('*')
+          .eq('is_active', true);
+        if (!error && Array.isArray(data)) {
+          allActiveSubs = data as StoredPushSubscription[];
+        }
+      } catch {
+        // Fallback to local store
+      }
+    }
+    if (allActiveSubs.length === 0) {
+      allActiveSubs = getPushStore().subscriptions.filter((s) => s.is_active);
+    }
+
+    let targetSubs: StoredPushSubscription[] = [];
+    if (deviceEndpoint) {
+      targetSubs = allActiveSubs.filter((s) => s.endpoint === deviceEndpoint);
+    }
+    if (targetSubs.length === 0 && adminUser?.userId) {
+      targetSubs = allActiveSubs.filter(
+        (s) =>
+          s.user_id === adminUser.userId ||
+          s.user_identifier === adminUser.userId
+      );
+    }
+
+    if (targetSubs.length === 0) {
+      res.status(400).json({
+        error:
+          'جهازك الحالي غير مشترك في الإشعارات بعد. انتقل إلى تبويب «الإشعارات» ← «إعدادات الإشعارات» واضغط «تفعيل الإشعارات» ثم أعد التجربة.',
+      });
+      return;
+    }
+
+    try {
+      const result = await dispatchWebPushNotifications({
+        sb,
+        getLocalStore: getPushStore,
+        saveLocalStore: savePushStore,
+        title,
+        body,
+        url,
+        imageUrl: imageCheck.url,
+        reminderKey: 'test',
+        reminderTypeLabel: 'إشعار تجريبي للأدمن',
+        targetSubscriptions: targetSubs,
+        alsoSaveInAppNotice: false,
+      });
+
+      res.json({
+        ok: result.sentCount > 0,
+        ...result,
+      });
+    } catch (err: unknown) {
+      const msg =
+        err instanceof Error ? err.message : 'تعذر إرسال الإشعار التجريبي.';
+      res.status(400).json({ error: msg });
+    }
+  });
+
+  router.delete(
+    '/admin/push/scheduled/:id',
+    requireAdmin,
+    async (req: Request, res: Response) => {
+      const id = String(req.params.id || '').trim();
+      if (!id || id.length > 100) {
+        res.status(400).json({ error: 'معرف الإشعار المجدول غير صالح.' });
+        return;
+      }
+
+      const sb = getSupabaseAdminClient();
+      if (sb) {
+        try {
+          const { data: existing, error: findErr } = await sb
+            .from('push_scheduled_notifications')
+            .select('id, status')
+            .eq('id', id)
+            .maybeSingle();
+
+          if (!findErr) {
+            if (!existing) {
+              res.status(404).json({ error: 'الإشعار المجدول غير موجود.' });
+              return;
+            }
+            if (existing.status === 'sent') {
+              res.status(400).json({ error: 'تم إرسال هذا الإشعار بالفعل ولا يمكن إلغاؤه.' });
+              return;
+            }
+            const { data: updated, error: updErr } = await sb
+              .from('push_scheduled_notifications')
+              .update({ status: 'cancelled' })
+              .eq('id', id)
+              .select('*')
+              .single();
+            if (updErr) {
+              res.status(400).json({ error: updErr.message });
+              return;
+            }
+            res.json({ ok: true, scheduledNotification: updated });
+            return;
+          }
+        } catch {
+          // Fallback below
+        }
+      }
+
+      const store = getPushStore();
+      const list = store.scheduled || [];
+      const idx = list.findIndex((item) => item.id === id);
+      if (idx === -1) {
+        res.status(404).json({ error: 'الإشعار المجدول غير موجود.' });
+        return;
+      }
+      if (list[idx].status === 'sent') {
+        res.status(400).json({ error: 'تم إرسال هذا الإشعار بالفعل ولا يمكن إلغاؤه.' });
+        return;
+      }
+      const nextScheduled = list.map((item) =>
+        item.id === id
+          ? {
+              ...item,
+              status: 'cancelled' as const,
+              updated_at: new Date().toISOString(),
+            }
+          : item
+      );
+      savePushStore({ ...store, scheduled: nextScheduled });
+      res.json({ ok: true, scheduledNotification: nextScheduled[idx] });
+    }
+  );
+
   router.put('/admin/reminders/:id', requireAdmin, async (req: Request, res: Response) => {
     const id = String(req.params.id || '').trim();
     if (!id || id.length > 100) {
@@ -3489,10 +3952,7 @@ export function createApiRouter(): express.Router {
     const message = typeof obj.message === 'string' ? obj.message.trim() : '';
     const sendTimeRaw =
       typeof obj.send_time === 'string' ? obj.send_time.trim() : '06:00';
-    const timezone =
-      typeof obj.timezone === 'string' && obj.timezone.trim()
-        ? obj.timezone.trim().slice(0, 80)
-        : 'Africa/Cairo';
+    const timezone = normalizeTimezone(obj.timezone);
     const isEnabled =
       typeof obj.is_enabled === 'boolean' ? obj.is_enabled : true;
     const targetUrl = sanitizeTargetUrl(obj.target_url);
@@ -3613,8 +4073,324 @@ export function createApiRouter(): express.Router {
   );
 
   // ============================================================================
-  // Scheduled Cron Endpoint for Automated Daily Reminders
+  // Scheduled Cron Endpoint for Automated Daily Reminders & Scheduled Push
   // ============================================================================
+
+  const PRAYER_NAMES_AR: Record<'Fajr' | 'Dhuhr' | 'Asr' | 'Maghrib' | 'Isha', string> = {
+    Fajr: 'الفجر',
+    Dhuhr: 'الظهر',
+    Asr: 'العصر',
+    Maghrib: 'المغرب',
+    Isha: 'العشاء',
+  };
+
+  async function processDueScheduledNotifications(sb: SupabaseClient | null): Promise<{
+    sent: Array<{ id: string; title: string; sentCount: number; failedCount: number }>;
+    errors: Array<{ id: string; reason: string }>;
+  }> {
+    const sent: Array<{ id: string; title: string; sentCount: number; failedCount: number }> = [];
+    const errors: Array<{ id: string; reason: string }> = [];
+    const nowIso = new Date().toISOString();
+
+    if (sb) {
+      try {
+        const { data: dueRows, error } = await sb
+          .from('push_scheduled_notifications')
+          .select('*')
+          .eq('status', 'pending')
+          .lte('scheduled_for', nowIso)
+          .order('scheduled_for', { ascending: true })
+          .limit(10);
+
+        if (!error && Array.isArray(dueRows)) {
+          for (const row of dueRows as StoredScheduledPushNotification[]) {
+            // Atomic claim so concurrent cron runs cannot double-send
+            const { data: claimed } = await sb
+              .from('push_scheduled_notifications')
+              .update({ status: 'processing' })
+              .eq('id', row.id)
+              .eq('status', 'pending')
+              .select('id')
+              .maybeSingle();
+            if (!claimed) continue;
+
+            try {
+              const result = await dispatchWebPushNotifications({
+                sb,
+                getLocalStore: getPushStore,
+                saveLocalStore: savePushStore,
+                title: row.title,
+                body: row.body,
+                url: sanitizeTargetUrl(row.target_url),
+                imageUrl: row.image_url,
+                reminderKey: 'scheduled',
+                reminderTypeLabel: 'إشعار مجدول',
+                alsoSaveInAppNotice: row.also_save_in_app,
+              });
+
+              await sb
+                .from('push_scheduled_notifications')
+                .update({
+                  status: 'sent',
+                  sent_at: new Date().toISOString(),
+                  sent_log_id: result.log?.id || null,
+                  error_message: null,
+                })
+                .eq('id', row.id);
+
+              sent.push({
+                id: row.id,
+                title: row.title,
+                sentCount: result.sentCount,
+                failedCount: result.failedCount,
+              });
+            } catch (err: unknown) {
+              const msg = err instanceof Error ? err.message : 'scheduled_dispatch_error';
+              await sb
+                .from('push_scheduled_notifications')
+                .update({
+                  status: 'failed',
+                  error_message: msg.slice(0, 300),
+                })
+                .eq('id', row.id);
+              errors.push({ id: row.id, reason: msg });
+            }
+          }
+          return { sent, errors };
+        }
+      } catch {
+        // Fallback to local store if table doesn't exist
+      }
+    }
+
+    const store = getPushStore();
+    const list = store.scheduled || [];
+    const dueLocal = list.filter(
+      (item) => item.status === 'pending' && item.scheduled_for <= nowIso
+    );
+    for (const item of dueLocal) {
+      try {
+        const result = await dispatchWebPushNotifications({
+          sb,
+          getLocalStore: getPushStore,
+          saveLocalStore: savePushStore,
+          title: item.title,
+          body: item.body,
+          url: sanitizeTargetUrl(item.target_url),
+          imageUrl: item.image_url,
+          reminderKey: 'scheduled',
+          reminderTypeLabel: 'إشعار مجدول',
+          alsoSaveInAppNotice: item.also_save_in_app,
+        });
+        const latest = getPushStore();
+        savePushStore({
+          ...latest,
+          scheduled: (latest.scheduled || []).map((s) =>
+            s.id === item.id
+              ? {
+                  ...s,
+                  status: 'sent',
+                  sent_at: new Date().toISOString(),
+                  sent_log_id: result.log?.id || null,
+                  updated_at: new Date().toISOString(),
+                }
+              : s
+          ),
+        });
+        sent.push({
+          id: item.id,
+          title: item.title,
+          sentCount: result.sentCount,
+          failedCount: result.failedCount,
+        });
+      } catch (err: unknown) {
+        const msg = err instanceof Error ? err.message : 'scheduled_dispatch_error';
+        const latest = getPushStore();
+        savePushStore({
+          ...latest,
+          scheduled: (latest.scheduled || []).map((s) =>
+            s.id === item.id
+              ? {
+                  ...s,
+                  status: 'failed',
+                  error_message: msg,
+                  updated_at: new Date().toISOString(),
+                }
+              : s
+          ),
+        });
+        errors.push({ id: item.id, reason: msg });
+      }
+    }
+    return { sent, errors };
+  }
+
+  async function processPerUserPrayerWindowReminders(
+    sb: SupabaseClient | null
+  ): Promise<Array<{ prayer: string; sentCount: number }>> {
+    const dispatchedPrayers: Array<{ prayer: string; sentCount: number }> = [];
+    let activeSubs: StoredPushSubscription[] = [];
+
+    if (sb) {
+      try {
+        const { data, error } = await sb
+          .from('push_subscriptions')
+          .select('*')
+          .eq('is_active', true);
+        if (!error && Array.isArray(data)) {
+          activeSubs = data as StoredPushSubscription[];
+        }
+      } catch {
+        // Fallback below
+      }
+    }
+    if (activeSubs.length === 0) {
+      activeSubs = getPushStore().subscriptions.filter((s) => s.is_active);
+    }
+
+    const prayerSubscribers = activeSubs.filter((s) => {
+      const prefs = normalizePreferences(s.preferences);
+      return prefs.dailyReminders && prefs.prayers;
+    });
+    if (prayerSubscribers.length === 0) return dispatchedPrayers;
+
+    const appSettings = await loadPersistedAppSettings(sb);
+    const coordCache = new Map<string, Awaited<ReturnType<typeof fetchPrayerTimesAndDates>> | null>();
+    const batches = new Map<
+      string,
+      {
+        prayerKey: 'Fajr' | 'Dhuhr' | 'Asr' | 'Maghrib' | 'Isha';
+        dateStr: string;
+        subs: StoredPushSubscription[];
+      }
+    >();
+
+    for (const sub of prayerSubscribers) {
+      const lat =
+        typeof sub.prayer_lat === 'number' && Number.isFinite(sub.prayer_lat)
+          ? sub.prayer_lat
+          : 30.0444;
+      const lon =
+        typeof sub.prayer_lon === 'number' && Number.isFinite(sub.prayer_lon)
+          ? sub.prayer_lon
+          : 31.2357;
+      const coordKey = `${lat.toFixed(2)}:${lon.toFixed(2)}`;
+
+      let prayerInfo = coordCache.get(coordKey);
+      if (prayerInfo === undefined) {
+        if (coordCache.size >= 20) continue; // Guard against excessive upstream API fan-out
+        try {
+          prayerInfo = await fetchPrayerTimesAndDates({
+            lat,
+            lon,
+            cityName: sub.prayer_city_key || 'موقعي',
+            hijriOffset: appSettings.hijriOffset,
+            method: appSettings.calculationMethod,
+          });
+        } catch {
+          prayerInfo = null;
+        }
+        coordCache.set(coordKey, prayerInfo);
+      }
+
+      if (!prayerInfo) continue;
+      const pTimings = (prayerInfo as { timings?: Record<string, string>; timezone?: string }).timings;
+      const pTimezone = normalizeTimezone(
+        sub.timezone || (prayerInfo as { timezone?: string }).timezone || 'Africa/Cairo'
+      );
+      if (!pTimings) continue;
+
+      const { dateStr, minutesSinceMidnight } = getDateAndTimeInTimezone(pTimezone);
+      const sentMap =
+        sub.last_sent_map && typeof sub.last_sent_map === 'object'
+          ? sub.last_sent_map
+          : {};
+
+      const keys: Array<'Fajr' | 'Dhuhr' | 'Asr' | 'Maghrib' | 'Isha'> = [
+        'Fajr',
+        'Dhuhr',
+        'Asr',
+        'Maghrib',
+        'Isha',
+      ];
+      for (const pk of keys) {
+        const hhmm = pTimings[pk];
+        if (!hhmm) continue;
+        const targetMins = parseTimeToMinutes(hhmm);
+        // Trigger within [prayerTime - 5m, prayerTime + 25m] and only once per day per prayer
+        if (
+          minutesSinceMidnight >= targetMins - 5 &&
+          minutesSinceMidnight <= targetMins + 25 &&
+          sentMap[`prayer:${pk}`] !== dateStr
+        ) {
+          const bKey = `${pk}:${dateStr}`;
+          const existingBatch = batches.get(bKey) || {
+            prayerKey: pk,
+            dateStr,
+            subs: [],
+          };
+          existingBatch.subs.push(sub);
+          batches.set(bKey, existingBatch);
+        }
+      }
+    }
+
+    for (const batch of batches.values()) {
+      const prayerAr = PRAYER_NAMES_AR[batch.prayerKey];
+      try {
+        const result = await dispatchWebPushNotifications({
+          sb,
+          getLocalStore: getPushStore,
+          saveLocalStore: savePushStore,
+          title: `حان الآن موعد صلاة ${prayerAr}`,
+          body: `تذكير بمحافظة الوقت: بادر إلى صلاة ${prayerAr} بخشوع وطمأنينة.`,
+          url: '/?tab=home',
+          reminderKey: 'prayers_fajr',
+          reminderTypeLabel: `مواقيت الصلاة (${prayerAr})`,
+          targetSubscriptions: batch.subs,
+        });
+
+        // Persist per-subscriber deduplication marker
+        for (const sub of batch.subs) {
+          const nextMap = {
+            ...(sub.last_sent_map && typeof sub.last_sent_map === 'object'
+              ? sub.last_sent_map
+              : {}),
+            [`prayer:${batch.prayerKey}`]: batch.dateStr,
+          };
+          if (sb) {
+            try {
+              await sb
+                .from('push_subscriptions')
+                .update({ last_sent_map: nextMap })
+                .eq('endpoint', sub.endpoint);
+            } catch {
+              // Ignore non-fatal marker persistence error
+            }
+          } else {
+            const store = getPushStore();
+            savePushStore({
+              ...store,
+              subscriptions: store.subscriptions.map((s) =>
+                s.endpoint === sub.endpoint
+                  ? { ...s, last_sent_map: nextMap, updated_at: new Date().toISOString() }
+                  : s
+              ),
+            });
+          }
+        }
+
+        dispatchedPrayers.push({
+          prayer: prayerAr,
+          sentCount: result.sentCount,
+        });
+      } catch {
+        // Non-fatal per-prayer error
+      }
+    }
+
+    return dispatchedPrayers;
+  }
 
   async function handleCronDailyReminders(req: Request, res: Response): Promise<void> {
     const cronSecret = (process.env.CRON_SECRET || '').trim();
@@ -3653,8 +4429,12 @@ export function createApiRouter(): express.Router {
 
     const forceAllEnabled = req.query.force === '1';
     const sb = getSupabaseAdminClient();
-    let reminders: StoredDailyReminder[] = [];
 
+    // 1) Process any due scheduled admin notifications
+    const scheduledResults = await processDueScheduledNotifications(sb);
+
+    // 2) Process global daily automated reminders
+    let reminders: StoredDailyReminder[] = [];
     if (sb) {
       try {
         reminders = await ensureSupabaseReminders(sb);
@@ -3736,10 +4516,16 @@ export function createApiRouter(): express.Router {
       }
     }
 
+    // 3) Process per-user timezone & prayer-location aware prayer reminders
+    const prayerRemindersDispatched = await processPerUserPrayerWindowReminders(sb);
+
     res.json({
       ok: true,
       checkedAt: new Date().toISOString(),
+      scheduledSent: scheduledResults.sent,
+      scheduledErrors: scheduledResults.errors,
       dispatched,
+      prayerRemindersDispatched,
       skipped,
     });
   }
@@ -3761,6 +4547,21 @@ export function createApiRouter(): express.Router {
           err instanceof Error
             ? `تعذر تحميل فهرس القرآن الكريم: ${err.message}`
             : 'تعذر تحميل فهرس القرآن الكريم حالياً.',
+      });
+    }
+  });
+
+  router.get('/quran/offline-bundle', async (_req: Request, res: Response) => {
+    try {
+      const bundle = await getOfflineQuranBundle();
+      res.setHeader('Cache-Control', 'public, max-age=86400');
+      res.json(bundle);
+    } catch (err: unknown) {
+      res.status(502).json({
+        error:
+          err instanceof Error
+            ? `تعذر تجهيز المصحف الكامل للأوفلاين: ${err.message}`
+            : 'تعذر تجهيز المصحف الكامل حالياً.',
       });
     }
   });

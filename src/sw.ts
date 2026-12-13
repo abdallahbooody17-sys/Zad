@@ -1,5 +1,5 @@
 import { cleanupOutdatedCaches, precacheAndRoute } from 'workbox-precaching';
-import { registerRoute } from 'workbox-routing';
+import { registerRoute, setCatchHandler } from 'workbox-routing';
 import { CacheFirst, NetworkFirst } from 'workbox-strategies';
 
 interface PrecacheManifestEntry {
@@ -11,6 +11,7 @@ interface SWNotificationOptions {
   body?: string;
   icon?: string;
   badge?: string;
+  image?: string;
   tag?: string;
   dir?: 'auto' | 'ltr' | 'rtl';
   lang?: string;
@@ -52,6 +53,10 @@ interface SWExtendableEvent extends Event {
   waitUntil: (promise: Promise<unknown>) => void;
 }
 
+interface SWSyncEvent extends SWExtendableEvent {
+  tag: string;
+}
+
 interface SWGlobalScope {
   __WB_MANIFEST?: Array<PrecacheManifestEntry | string>;
   skipWaiting: () => Promise<void>;
@@ -72,33 +77,92 @@ interface SWGlobalScope {
 
 const sw = self as unknown as SWGlobalScope;
 
+const SHELL_CACHE_NAME = 'zad-app-shell-v1';
+const PAGES_CACHE_NAME = 'zad-pages-cache-v1';
+const STATIC_CACHE_NAME = 'zad-static-cache-v1';
+const API_CACHE_NAME = 'zad-api-offline-v1';
+
+const ESSENTIAL_SHELL_URLS = [
+  '/',
+  '/index.html',
+  '/manifest.webmanifest',
+  '/icon.svg',
+  '/pwa-192x192.png',
+  '/pwa-512x512.png',
+  '/pwa-maskable-512x512.png',
+  '/apple-touch-icon.png',
+];
+
+const CACHEABLE_API_PATHS = new Set([
+  '/api/content',
+  '/api/quran/meta',
+  '/api/quran/read',
+  '/api/quran/locate',
+  '/api/quran/offline-bundle',
+  '/api/quran/user-data',
+  '/api/prayer-times',
+  '/api/prayer-times/cities',
+  '/api/app-settings/public',
+  '/api/quiz/daily',
+  '/api/quiz/offline-pack',
+  '/api/gamification/me',
+  '/api/auth/session',
+]);
+
+async function getOfflinePageFallback(): Promise<Response | undefined> {
+  const candidates = ['/index.html', '/'];
+  for (const url of candidates) {
+    const match = await caches.match(url, { ignoreSearch: true });
+    if (match) return match;
+  }
+  const pagesCache = await caches.open(PAGES_CACHE_NAME);
+  for (const url of candidates) {
+    const match = await pagesCache.match(url, { ignoreSearch: true });
+    if (match) return match;
+  }
+  const shellCache = await caches.open(SHELL_CACHE_NAME);
+  for (const url of candidates) {
+    const match = await shellCache.match(url, { ignoreSearch: true });
+    if (match) return match;
+  }
+  return undefined;
+}
+
 cleanupOutdatedCaches();
 precacheAndRoute((self as unknown as SWGlobalScope).__WB_MANIFEST ?? []);
 
+// Navigation requests: Network First, always falling back to cached app shell offline
+const pagesNetworkFirst = new NetworkFirst({
+  cacheName: PAGES_CACHE_NAME,
+  networkTimeoutSeconds: 4,
+  plugins: [
+    {
+      handlerDidError: async () => {
+        const fallback = await getOfflinePageFallback();
+        return fallback ?? Response.error();
+      },
+    },
+  ],
+});
+
 registerRoute(
   ({ request }) => request.mode === 'navigate',
-  new NetworkFirst({
-    cacheName: 'zad-pages-cache-v1',
-    networkTimeoutSeconds: 4,
-  })
+  pagesNetworkFirst
 );
 
+// Dynamic GET API data: Network First with offline cache fallback
 registerRoute(
   ({ url, request }) =>
     request.method === 'GET' &&
     url.origin === sw.location.origin &&
-    (url.pathname === '/api/content' ||
-      url.pathname === '/api/quran/meta' ||
-      url.pathname === '/api/quran/read' ||
-      url.pathname === '/api/prayer-times' ||
-      url.pathname === '/api/prayer-times/cities' ||
-      url.pathname === '/api/app-settings/public'),
+    CACHEABLE_API_PATHS.has(url.pathname),
   new NetworkFirst({
-    cacheName: 'zad-api-offline-v1',
-    networkTimeoutSeconds: 8,
+    cacheName: API_CACHE_NAME,
+    networkTimeoutSeconds: 6,
   })
 );
 
+// Google Fonts: Cache First
 registerRoute(
   ({ url }) =>
     url.origin === 'https://fonts.googleapis.com' ||
@@ -108,12 +172,73 @@ registerRoute(
   })
 );
 
-sw.addEventListener('install', () => {
-  void sw.skipWaiting();
+// Static JS, CSS, Fonts, Images & Icons (same-origin, non-API): Cache First
+registerRoute(
+  ({ url, request }) =>
+    request.method === 'GET' &&
+    url.origin === sw.location.origin &&
+    !url.pathname.startsWith('/api/') &&
+    !url.pathname.startsWith('/src/sw') &&
+    (request.destination === 'script' ||
+      request.destination === 'style' ||
+      request.destination === 'font' ||
+      request.destination === 'image' ||
+      request.destination === 'worker' ||
+      /\.(?:js|css|svg|png|jpe?g|webp|woff2?|ico|json|webmanifest)$/i.test(
+        url.pathname
+      )),
+  new CacheFirst({
+    cacheName: STATIC_CACHE_NAME,
+  })
+);
+
+setCatchHandler(async ({ request }) => {
+  if (request.destination === 'document' || request.mode === 'navigate') {
+    const fallback = await getOfflinePageFallback();
+    if (fallback) return fallback;
+  }
+  return Response.error();
+});
+
+sw.addEventListener('install', (event: SWExtendableEvent) => {
+  event.waitUntil(
+    (async () => {
+      try {
+        const shellCache = await caches.open(SHELL_CACHE_NAME);
+        await Promise.allSettled(
+          ESSENTIAL_SHELL_URLS.map(async (assetUrl) => {
+            const res = await fetch(assetUrl, { cache: 'reload' });
+            if (res.ok) {
+              await shellCache.put(assetUrl, res);
+            }
+          })
+        );
+      } catch {
+        // Non-fatal in dev/offline install
+      }
+      await sw.skipWaiting();
+    })()
+  );
 });
 
 sw.addEventListener('activate', (event: SWExtendableEvent) => {
   event.waitUntil(sw.clients.claim());
+});
+
+sw.addEventListener('sync', (event: SWSyncEvent) => {
+  if (event.tag === 'zad-offline-sync') {
+    event.waitUntil(
+      (async () => {
+        const allClients = await sw.clients.matchAll({
+          type: 'window',
+          includeUncontrolled: true,
+        });
+        for (const client of allClients) {
+          client.postMessage({ type: 'ZAD_TRIGGER_OFFLINE_SYNC' });
+        }
+      })()
+    );
+  }
 });
 
 function sanitizeNotificationUrl(rawUrl?: string): string {
@@ -132,6 +257,24 @@ function sanitizeNotificationUrl(rawUrl?: string): string {
   return '/';
 }
 
+function sanitizeNotificationImage(rawUrl?: string): string | undefined {
+  if (!rawUrl || typeof rawUrl !== 'string') return undefined;
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return undefined;
+  if (trimmed.startsWith('/') && !trimmed.startsWith('//')) {
+    return trimmed;
+  }
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol === 'https:') {
+      return parsed.href;
+    }
+  } catch {
+    return undefined;
+  }
+  return undefined;
+}
+
 sw.addEventListener('push', (event: SWPushEvent) => {
   let payload: {
     title?: string;
@@ -139,6 +282,7 @@ sw.addEventListener('push', (event: SWPushEvent) => {
     url?: string;
     icon?: string;
     badge?: string;
+    image?: string;
     tag?: string;
     reminderType?: string;
   } = {};
@@ -156,6 +300,7 @@ sw.addEventListener('push', (event: SWPushEvent) => {
   const body =
     payload.body?.trim() || 'تذكير إيماني جديد من منصة زاد المسلم.';
   const targetUrl = sanitizeNotificationUrl(payload.url);
+  const safeImage = sanitizeNotificationImage(payload.image);
 
   const options: SWNotificationOptions = {
     body,
@@ -170,6 +315,10 @@ sw.addEventListener('push', (event: SWPushEvent) => {
       reminderType: payload.reminderType,
     },
   };
+
+  if (safeImage) {
+    options.image = safeImage;
+  }
 
   event.waitUntil(sw.registration.showNotification(title, options));
 });

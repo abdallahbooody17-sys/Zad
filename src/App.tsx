@@ -32,7 +32,10 @@ import { AdminDashboard } from './components/AdminDashboard';
 import { AuthScreen } from './components/AuthScreen';
 import { AvatarCropModal } from './components/AvatarCropModal';
 import { NotificationSettingsView } from './components/NotificationSettingsView';
-import { OfflineIndicator } from './components/OfflineIndicator';
+import {
+  ConnectionStatusBadge,
+  OfflineIndicator,
+} from './components/OfflineIndicator';
 import { PointsAndReferralCard } from './components/PointsAndReferralCard';
 import { PostCard } from './components/PostCard';
 import { PostReaderModal } from './components/PostReaderModal';
@@ -43,10 +46,37 @@ import { QuizSection } from './components/quiz/QuizSection';
 import { useWebPush } from './hooks/useWebPush';
 import { isSupabaseConfigured, supabase } from './lib/supabase';
 import {
+  clearOfflineSession,
+  idbGetKV,
+  idbSetKV,
+  loadOfflineContent,
+  loadOfflineDailyQuiz,
+  loadOfflineGamification,
+  loadOfflineQuizPack,
+  loadOfflineSession,
+  saveOfflineContent,
+  saveOfflineDailyQuiz,
+  saveOfflineGamification,
+  saveOfflineQuizPack,
+  saveOfflineSession,
+  type QuizOfflinePack,
+} from './utils/offlineDb';
+import {
+  applyOptimisticOfflinePoints,
+  enqueueOfflineMutation,
+  triggerOfflineSync,
+} from './utils/offlineSync';
+import {
   getLastPostReading,
   getLastQuranReading,
   type LastPostReadingProgress,
 } from './utils/readingProgress';
+import {
+  getClientCairoDateString,
+  loadSavedQuizSnapshot,
+  mergeDailyQuizStates,
+  saveQuizSnapshot,
+} from './utils/quizStorage';
 import {
   CATEGORIES,
   type AppTab,
@@ -133,8 +163,54 @@ export default function App() {
   const quizReqSeqRef = useRef(0);
   const quizMutationEpochRef = useRef(0);
   const gamificationReqSeqRef = useRef(0);
+  const dailyQuizLoadedKeyRef = useRef<string | null>(null);
+  const dailyQuizInFlightRef = useRef<{ key: string; promise: Promise<void> } | null>(null);
 
-  const webPush = useWebPush(sessionUser?.phone || sessionUser?.id || null);
+  const adminTokenRef = useRef<string | null>(adminToken);
+  adminTokenRef.current = adminToken;
+  const memberTokenRef = useRef<string | null>(memberToken);
+  memberTokenRef.current = memberToken;
+  const profileRoleRef = useRef<Profile['role'] | undefined>(profile?.role);
+  profileRoleRef.current = profile?.role;
+  const dailyQuizRef = useRef<ClientDailyQuizState | null>(dailyQuiz);
+  dailyQuizRef.current = dailyQuiz;
+  const postsLengthRef = useRef<number>(posts.length);
+  postsLengthRef.current = posts.length;
+
+  const getUserAuthHeaders = useCallback(async (): Promise<
+    Record<string, string>
+  > => {
+    const activeMemberToken = memberTokenRef.current;
+    if (activeMemberToken) {
+      return {
+        Authorization: `Bearer ${activeMemberToken}`,
+        'X-Requested-With': 'XMLHttpRequest',
+      };
+    }
+    const activeAdminToken = adminTokenRef.current;
+    if (activeAdminToken) {
+      return {
+        Authorization: `Bearer ${activeAdminToken}`,
+        'X-Requested-With': 'XMLHttpRequest',
+      };
+    }
+    if (supabase) {
+      const { data } = await supabase.auth.getSession();
+      const accessToken = data.session?.access_token;
+      if (accessToken) {
+        return {
+          Authorization: `Bearer ${accessToken}`,
+          'X-Requested-With': 'XMLHttpRequest',
+        };
+      }
+    }
+    return { 'X-Requested-With': 'XMLHttpRequest' };
+  }, []);
+
+  const webPush = useWebPush(
+    sessionUser?.phone || sessionUser?.id || null,
+    getUserAuthHeaders
+  );
 
   const isPasscodeAdmin = Boolean(adminToken);
   const isAdmin = isPasscodeAdmin || profile?.role === 'admin';
@@ -156,12 +232,21 @@ export default function App() {
 
   useEffect(() => {
     const userKey = sessionUser?.id ?? 'guest';
+    let active = true;
     try {
       const savedFavs = localStorage.getItem(`zad_favorites_${userKey}`);
-      setFavorites(savedFavs ? JSON.parse(savedFavs) : []);
+      if (savedFavs) {
+        setFavorites(JSON.parse(savedFavs));
+      } else {
+        setFavorites([]);
+      }
 
       const savedRead = localStorage.getItem(`zad_read_notices_${userKey}`);
-      setReadNoticeIds(savedRead ? JSON.parse(savedRead) : []);
+      if (savedRead) {
+        setReadNoticeIds(JSON.parse(savedRead));
+      } else {
+        setReadNoticeIds([]);
+      }
 
       const savedTasbih = localStorage.getItem(`zad_tasbih_${userKey}`);
       if (savedTasbih) {
@@ -172,7 +257,31 @@ export default function App() {
     } catch {
       // Ignore storage parsing issues
     }
+
+    // Hydrate from IndexedDB as well so offline cold starts always retain state
+    void (async () => {
+      const [idbFavs, idbRead, idbTasbih] = await Promise.all([
+        idbGetKV<string[]>(`favorites:${userKey}`),
+        idbGetKV<string[]>(`read_notices:${userKey}`),
+        idbGetKV<{ count: number; index: number }>(`tasbih:${userKey}`),
+      ]);
+      if (!active) return;
+      if (Array.isArray(idbFavs) && idbFavs.length > 0) {
+        setFavorites((prev) => (prev.length > 0 ? prev : idbFavs));
+      }
+      if (Array.isArray(idbRead) && idbRead.length > 0) {
+        setReadNoticeIds((prev) => (prev.length > 0 ? prev : idbRead));
+      }
+      if (idbTasbih && typeof idbTasbih.count === 'number') {
+        setTasbihCount((prev) => (prev > 0 ? prev : idbTasbih.count));
+        setTasbihIndex((prev) => (prev > 0 ? prev : Number(idbTasbih.index) || 0));
+      }
+    })();
+
     refreshContinueReading(userKey);
+    return () => {
+      active = false;
+    };
   }, [sessionUser?.id, refreshContinueReading]);
 
   const loadProfile = useCallback(async (userId: string) => {
@@ -245,7 +354,34 @@ export default function App() {
       error?: string;
     }> => {
       const silent = Boolean(options?.silent);
-      const tokenToUse = overrideToken !== undefined ? overrideToken : adminToken;
+
+      // Hydrate from IndexedDB first if state is currently empty
+      if (postsLengthRef.current === 0) {
+        const cached = await loadOfflineContent();
+        if (cached && cached.posts.length > 0) {
+          setPosts(cached.posts);
+          setHasDatabasePosts(cached.hasDatabasePosts);
+          applyFetchedNotices(cached.notices || []);
+        }
+      }
+
+      if (typeof navigator !== 'undefined' && !navigator.onLine) {
+        const cached = await loadOfflineContent();
+        if (cached && cached.posts.length > 0) {
+          setPosts(cached.posts);
+          setHasDatabasePosts(cached.hasDatabasePosts);
+          applyFetchedNotices(cached.notices || []);
+          return {
+            ok: true,
+            posts: cached.posts,
+            notices: cached.notices || [],
+            source: 'offline-idb',
+          };
+        }
+      }
+
+      const tokenToUse =
+        overrideToken !== undefined ? overrideToken : adminTokenRef.current;
 
       let adminHeadersToUse: Record<string, string> | null = null;
       if (tokenToUse) {
@@ -253,7 +389,7 @@ export default function App() {
           Authorization: `Bearer ${tokenToUse}`,
           'X-Requested-With': 'XMLHttpRequest',
         };
-      } else if (profile?.role === 'admin' && supabase) {
+      } else if (profileRoleRef.current === 'admin' && supabase) {
         const { data } = await supabase.auth.getSession();
         if (data.session?.access_token) {
           adminHeadersToUse = {
@@ -315,11 +451,19 @@ export default function App() {
             };
             const list = payload.posts ?? [];
             const noticeList = payload.notices ?? [];
-            if (list.length > 0 || posts.length === 0) {
+            if (list.length > 0 || postsLengthRef.current === 0) {
               setPosts(list);
               setHasDatabasePosts(list.length > 0);
             }
             applyFetchedNotices(noticeList);
+            if (list.length > 0) {
+              void saveOfflineContent({
+                posts: list,
+                notices: noticeList,
+                hasDatabasePosts: list.length > 0,
+                savedAt: new Date().toISOString(),
+              });
+            }
             return {
               ok: true,
               posts: list,
@@ -364,13 +508,21 @@ export default function App() {
           };
           const list = payload.posts ?? [];
           const noticeList = payload.notices ?? [];
-          setPosts(list);
-          setHasDatabasePosts(
+          const hasDb =
             typeof payload.hasDatabasePosts === 'boolean'
               ? payload.hasDatabasePosts
-              : list.some((p) => !p.isSample)
-          );
+              : list.some((p) => !p.isSample);
+          setPosts(list);
+          setHasDatabasePosts(hasDb);
           applyFetchedNotices(noticeList);
+          if (list.length > 0) {
+            void saveOfflineContent({
+              posts: list,
+              notices: noticeList,
+              hasDatabasePosts: hasDb,
+              savedAt: new Date().toISOString(),
+            });
+          }
           return {
             ok: true,
             posts: list,
@@ -379,45 +531,64 @@ export default function App() {
           };
         }
       } catch {
-        // Fall through to direct Supabase client on transient error
+        // Fall through to direct Supabase client or IndexedDB offline cache
       }
 
       if (isSupabaseConfigured && supabase) {
-        const [{ data: postsData, error: pErr }, { data: noticesData, error: nErr }] =
-          await Promise.all([
-            supabase
-              .from('posts')
-              .select('*')
-              .eq('is_published', true)
-              .order('created_at', { ascending: false }),
-            supabase
-              .from('notifications')
-              .select('*')
-              .order('created_at', { ascending: false })
-              .limit(50),
-          ]);
+        try {
+          const [{ data: postsData, error: pErr }, { data: noticesData, error: nErr }] =
+            await Promise.all([
+              supabase
+                .from('posts')
+                .select('*')
+                .eq('is_published', true)
+                .order('created_at', { ascending: false }),
+              supabase
+                .from('notifications')
+                .select('*')
+                .order('created_at', { ascending: false })
+                .limit(50),
+            ]);
 
-        if (!pErr) {
-          const list = (postsData ?? []) as Post[];
-          setPosts(list);
-          setHasDatabasePosts(list.length > 0);
-          const noticeList =
-            !nErr && noticesData ? (noticesData as Notice[]) : [];
-          if (!nErr && noticesData) {
-            applyFetchedNotices(noticeList);
+          if (!pErr) {
+            const list = (postsData ?? []) as Post[];
+            setPosts(list);
+            setHasDatabasePosts(list.length > 0);
+            const noticeList =
+              !nErr && noticesData ? (noticesData as Notice[]) : [];
+            if (!nErr && noticesData) {
+              applyFetchedNotices(noticeList);
+            }
+            if (list.length > 0) {
+              void saveOfflineContent({
+                posts: list,
+                notices: noticeList,
+                hasDatabasePosts: list.length > 0,
+                savedAt: new Date().toISOString(),
+              });
+            }
+            return {
+              ok: true,
+              posts: list,
+              notices: noticeList,
+              source: 'supabase-client',
+            };
           }
-          return {
-            ok: true,
-            posts: list,
-            notices: noticeList,
-            source: 'supabase-client',
-          };
+        } catch {
+          // Fall back to IndexedDB
         }
+      }
+
+      const offlineFallback = await loadOfflineContent();
+      if (offlineFallback && offlineFallback.posts.length > 0) {
+        setPosts(offlineFallback.posts);
+        setHasDatabasePosts(offlineFallback.hasDatabasePosts);
+        applyFetchedNotices(offlineFallback.notices || []);
         return {
-          ok: false,
-          posts: [],
-          notices: [],
-          error: pErr.message || 'تعذر قراءة المحتوى من قاعدة البيانات.',
+          ok: true,
+          posts: offlineFallback.posts,
+          notices: offlineFallback.notices || [],
+          source: 'offline-idb',
         };
       }
 
@@ -428,7 +599,7 @@ export default function App() {
         error: 'تعذر الاتصال بالخادم لتحديث المحتوى.',
       };
     },
-    [adminToken, profile?.role, applyFetchedNotices, showToast]
+    [applyFetchedNotices, showToast]
   );
 
   useEffect(() => {
@@ -436,6 +607,8 @@ export default function App() {
 
     async function restoreSession() {
       let restored = false;
+      let sessionCheckHadNetworkFailure =
+        typeof navigator !== 'undefined' && !navigator.onLine;
 
       if (isSupabaseConfigured && supabase) {
         try {
@@ -452,29 +625,42 @@ export default function App() {
             const metaAvatar =
               typeof meta.avatar_url === 'string' ? meta.avatar_url : null;
 
-            setSessionUser({ id: user.id, email: phone || user.email || '', phone });
-            const loadedProfile = await loadProfile(user.id);
-            if (!loadedProfile && active) {
-              const fallbackProfile: Profile = {
-                id: user.id,
-                email: phone || user.email || '',
-                phone,
-                full_name: fullName,
-                avatar_url: metaAvatar,
-                role: 'member',
-              };
-              setProfile(fallbackProfile);
-              setEditingName(fullName ?? '');
+            const userSnap = { id: user.id, email: phone || user.email || '', phone };
+            setSessionUser(userSnap);
+            const loadedProfile = await loadProfile(user.id).catch(() => null);
+            let finalProfile = loadedProfile;
+            if (!finalProfile && active) {
+              const offlineSnap = await loadOfflineSession();
+              if (offlineSnap?.user?.id === user.id && offlineSnap.profile) {
+                finalProfile = offlineSnap.profile;
+              } else {
+                finalProfile = {
+                  id: user.id,
+                  email: phone || user.email || '',
+                  phone,
+                  full_name: fullName,
+                  avatar_url: metaAvatar,
+                  role: 'member',
+                };
+              }
+              setProfile(finalProfile);
+              setEditingName(finalProfile.full_name ?? '');
             }
+            void saveOfflineSession({
+              user: userSnap,
+              profile: finalProfile,
+              authSource: 'supabase',
+              savedAt: new Date().toISOString(),
+            });
             await loadContent(null);
             restored = true;
           }
         } catch {
-          // Continue to server session restoration
+          sessionCheckHadNetworkFailure = true;
         }
       }
 
-      if (!restored) {
+      if (!restored && !sessionCheckHadNetworkFailure) {
         try {
           const res = await fetch('/api/auth/session', {
             credentials: 'same-origin',
@@ -490,14 +676,25 @@ export default function App() {
             };
             if (data.authenticated && data.role === 'admin' && data.token) {
               authSourceRef.current = 'admin-cookie';
-              setMemberToken(null);
-              setAdminToken(data.token);
-              setSessionUser({ id: 'passcode-admin', email: 'إدارة زاد المسلم' });
-              setProfile({
+              memberTokenRef.current = null;
+              adminTokenRef.current = data.token;
+              profileRoleRef.current = 'admin';
+              const adminUser = { id: 'passcode-admin', email: 'إدارة زاد المسلم' };
+              const adminProfile: Profile = {
                 id: 'passcode-admin',
                 email: 'إدارة زاد المسلم',
                 full_name: 'مدير المنصة',
                 role: 'admin',
+              };
+              setMemberToken(null);
+              setAdminToken(data.token);
+              setSessionUser(adminUser);
+              setProfile(adminProfile);
+              void saveOfflineSession({
+                user: adminUser,
+                profile: adminProfile,
+                authSource: 'admin-cookie',
+                savedAt: new Date().toISOString(),
               });
               await loadContent(data.token);
               restored = true;
@@ -508,21 +705,46 @@ export default function App() {
               data.token
             ) {
               authSourceRef.current = 'member-cookie';
-              setAdminToken(null);
-              setMemberToken(data.token);
-              setSessionUser({
+              adminTokenRef.current = null;
+              memberTokenRef.current = data.token;
+              profileRoleRef.current = data.user.role;
+              const memberUser = {
                 id: data.user.id,
                 email: data.user.email,
                 phone: data.user.phone ?? undefined,
-              });
+              };
+              setAdminToken(null);
+              setMemberToken(data.token);
+              setSessionUser(memberUser);
               setProfile(data.user);
               setEditingName(data.user.full_name ?? '');
+              void saveOfflineSession({
+                user: memberUser,
+                profile: data.user,
+                authSource: 'member-cookie',
+                savedAt: new Date().toISOString(),
+              });
               await loadContent(null);
               restored = true;
             }
+          } else if (res.status >= 500) {
+            sessionCheckHadNetworkFailure = true;
           }
         } catch {
-          // Ignore network error during session check
+          sessionCheckHadNetworkFailure = true;
+        }
+      }
+
+      if (!restored && sessionCheckHadNetworkFailure && active) {
+        const offlineSnap = await loadOfflineSession();
+        if (offlineSnap?.user?.id && active) {
+          authSourceRef.current = offlineSnap.authSource;
+          profileRoleRef.current = offlineSnap.profile?.role;
+          setSessionUser(offlineSnap.user);
+          setProfile(offlineSnap.profile);
+          setEditingName(offlineSnap.profile?.full_name ?? '');
+          await loadContent(null);
+          restored = true;
         }
       }
 
@@ -549,9 +771,12 @@ export default function App() {
                 ? prev
                 : { id: user.id, email: phone || user.email || '', phone }
             );
-            if (authSourceRef.current === 'supabase') {
+            if (
+              authSourceRef.current === 'supabase' &&
+              (event === 'SIGNED_IN' || event === 'USER_UPDATED')
+            ) {
               await loadProfile(user.id);
-              await loadContent(null);
+              await loadContent(null, { silent: true });
             }
           } else if (
             event === 'SIGNED_OUT' &&
@@ -594,6 +819,7 @@ export default function App() {
       } catch {
         // Ignore storage errors
       }
+      void idbSetKV(`read_notices:${userKey}`, allIds);
     }
   }, [tab, notices, readNoticeIds, sessionUser?.id]);
 
@@ -725,6 +951,7 @@ export default function App() {
       } catch {
         // Ignore storage errors
       }
+      void idbSetKV(`favorites:${userKey}`, next);
       showToast(exists ? 'تمت الإزالة من المفضلة' : 'تم الحفظ في المفضلة');
       return next;
     });
@@ -757,6 +984,7 @@ export default function App() {
     } catch {
       // Ignore storage errors
     }
+    void idbSetKV(`tasbih:${userKey}`, { count: nextCount, index: tasbihIndex });
     if (nextCount > 0 && nextCount % 33 === 0) {
       void triggerGamificationAction('tasbih_round');
     }
@@ -773,6 +1001,7 @@ export default function App() {
     } catch {
       // Ignore storage errors
     }
+    void idbSetKV(`tasbih:${userKey}`, { count: 0, index: tasbihIndex });
   }
 
   function switchTasbihPhrase() {
@@ -787,19 +1016,31 @@ export default function App() {
     } catch {
       // Ignore storage errors
     }
+    void idbSetKV(`tasbih:${userKey}`, { count: tasbihCount, index: nextIdx });
   }
 
   async function handleAdminPasscodeAuthenticated(token: string) {
     explicitSignOutRef.current = false;
     authSourceRef.current = 'admin-cookie';
-    setMemberToken(null);
-    setAdminToken(token);
-    setSessionUser({ id: 'passcode-admin', email: 'إدارة زاد المسلم' });
-    setProfile({
+    memberTokenRef.current = null;
+    adminTokenRef.current = token;
+    profileRoleRef.current = 'admin';
+    const adminUser = { id: 'passcode-admin', email: 'إدارة زاد المسلم' };
+    const adminProfile: Profile = {
       id: 'passcode-admin',
       email: 'إدارة زاد المسلم',
       full_name: 'مدير المنصة',
       role: 'admin',
+    };
+    setMemberToken(null);
+    setAdminToken(token);
+    setSessionUser(adminUser);
+    setProfile(adminProfile);
+    void saveOfflineSession({
+      user: adminUser,
+      profile: adminProfile,
+      authSource: 'admin-cookie',
+      savedAt: new Date().toISOString(),
     });
     await loadContent(token);
     setTab('لوحة الإدارة');
@@ -809,6 +1050,7 @@ export default function App() {
   async function handleSignOut() {
     explicitSignOutRef.current = true;
     authSourceRef.current = 'none';
+    await clearOfflineSession();
     try {
       await fetch('/api/auth/logout', {
         method: 'POST',
@@ -821,12 +1063,18 @@ export default function App() {
     if (supabase) {
       await supabase.auth.signOut().catch(() => undefined);
     }
+    adminTokenRef.current = null;
+    memberTokenRef.current = null;
+    profileRoleRef.current = undefined;
+    dailyQuizRef.current = null;
     setAdminToken(null);
     setMemberToken(null);
     setSessionUser(null);
     setProfile(null);
     setGamification(null);
     setDailyQuiz(null);
+    dailyQuizLoadedKeyRef.current = null;
+    dailyQuizInFlightRef.current = null;
     noticesInitializedRef.current = false;
     knownNoticeIdsRef.current = new Set();
     setTab('الرئيسية');
@@ -888,9 +1136,10 @@ export default function App() {
   const getAdminHeaders = useCallback(async (): Promise<
     Record<string, string>
   > => {
-    if (adminToken) {
+    const activeAdminToken = adminTokenRef.current;
+    if (activeAdminToken) {
       return {
-        Authorization: `Bearer ${adminToken}`,
+        Authorization: `Bearer ${activeAdminToken}`,
         'X-Requested-With': 'XMLHttpRequest',
       };
     }
@@ -905,35 +1154,7 @@ export default function App() {
       }
     }
     return { 'X-Requested-With': 'XMLHttpRequest' };
-  }, [adminToken]);
-
-  const getUserAuthHeaders = useCallback(async (): Promise<
-    Record<string, string>
-  > => {
-    if (memberToken) {
-      return {
-        Authorization: `Bearer ${memberToken}`,
-        'X-Requested-With': 'XMLHttpRequest',
-      };
-    }
-    if (adminToken) {
-      return {
-        Authorization: `Bearer ${adminToken}`,
-        'X-Requested-With': 'XMLHttpRequest',
-      };
-    }
-    if (supabase) {
-      const { data } = await supabase.auth.getSession();
-      const accessToken = data.session?.access_token;
-      if (accessToken) {
-        return {
-          Authorization: `Bearer ${accessToken}`,
-          'X-Requested-With': 'XMLHttpRequest',
-        };
-      }
-    }
-    return { 'X-Requested-With': 'XMLHttpRequest' };
-  }, [memberToken, adminToken]);
+  }, []);
 
   const sessionUserId = sessionUser?.id ?? null;
 
@@ -941,6 +1162,21 @@ export default function App() {
     if (!sessionUserId) return;
     const reqSeq = ++gamificationReqSeqRef.current;
     const epochAtStart = quizMutationEpochRef.current;
+
+    const cachedSummary = await loadOfflineGamification(sessionUserId);
+    if (
+      cachedSummary &&
+      gamificationReqSeqRef.current === reqSeq &&
+      quizMutationEpochRef.current === epochAtStart
+    ) {
+      setGamification((prev) => prev ?? cachedSummary);
+    }
+
+    if (typeof navigator !== 'undefined' && !navigator.onLine) {
+      setGamificationLoading(false);
+      return;
+    }
+
     setGamificationLoading(true);
     try {
       const headers = await getUserAuthHeaders();
@@ -956,10 +1192,11 @@ export default function App() {
           quizMutationEpochRef.current === epochAtStart
         ) {
           setGamification(data);
+          void saveOfflineGamification(sessionUserId, data);
         }
       }
     } catch {
-      // Non-fatal
+      // Non-fatal: keep IndexedDB cached summary
     } finally {
       if (gamificationReqSeqRef.current === reqSeq) {
         setGamificationLoading(false);
@@ -967,39 +1204,137 @@ export default function App() {
     }
   }, [sessionUserId, getUserAuthHeaders]);
 
-  const loadDailyQuiz = useCallback(async () => {
-    if (!sessionUserId) return;
-    const reqSeq = ++quizReqSeqRef.current;
-    const epochAtStart = quizMutationEpochRef.current;
-    setDailyQuizLoading(true);
-    try {
-      const headers = await getUserAuthHeaders();
-      const res = await fetch('/api/quiz/daily', {
-        credentials: 'same-origin',
-        cache: 'no-store',
-        headers,
-      });
-      if (res.ok) {
-        const data = (await res.json()) as {
-          daily?: ClientDailyQuizState;
-          summary?: GamificationSummary;
-        };
-        if (
-          quizReqSeqRef.current === reqSeq &&
-          quizMutationEpochRef.current === epochAtStart
-        ) {
-          if (data.daily) setDailyQuiz(data.daily);
-          if (data.summary) setGamification(data.summary);
+  const loadDailyQuiz = useCallback(
+    async (options?: { force?: boolean }) => {
+      if (!sessionUserId) return;
+      const force = Boolean(options?.force);
+      const todayCairo = getClientCairoDateString();
+      const loadKey = `${sessionUserId}:${todayCairo}`;
+
+      // Load today's questions from server at most once per (userId, Cairo day)
+      // unless explicitly requested (retry / midnight rollover)
+      if (
+        !force &&
+        dailyQuizLoadedKeyRef.current === loadKey &&
+        dailyQuizRef.current?.dayDate === todayCairo &&
+        dailyQuizRef.current.questions.length > 0
+      ) {
+        return;
+      }
+
+      if (!force && dailyQuizInFlightRef.current?.key === loadKey) {
+        return dailyQuizInFlightRef.current.promise;
+      }
+
+      // Immediately show cached localStorage or IndexedDB snapshot for today if state isn't populated yet
+      if (
+        !dailyQuizRef.current ||
+        dailyQuizRef.current.dayDate !== todayCairo
+      ) {
+        const cached = loadSavedQuizSnapshot(sessionUserId, todayCairo);
+        if (cached) {
+          dailyQuizRef.current = mergeDailyQuizStates(
+            dailyQuizRef.current,
+            cached.daily
+          );
+          setDailyQuiz(dailyQuizRef.current);
+        } else {
+          const idbCached = await loadOfflineDailyQuiz(sessionUserId, todayCairo);
+          if (idbCached) {
+            dailyQuizRef.current = mergeDailyQuizStates(
+              dailyQuizRef.current,
+              idbCached
+            );
+            setDailyQuiz(dailyQuizRef.current);
+          }
         }
       }
-    } catch {
-      // Non-fatal
-    } finally {
-      if (quizReqSeqRef.current === reqSeq) {
+
+      if (typeof navigator !== 'undefined' && !navigator.onLine) {
         setDailyQuizLoading(false);
+        return;
       }
-    }
-  }, [sessionUserId, getUserAuthHeaders]);
+
+      const reqSeq = ++quizReqSeqRef.current;
+      const epochAtStart = quizMutationEpochRef.current;
+      const hasCurrentDayView =
+        dailyQuizRef.current?.dayDate === todayCairo &&
+        dailyQuizRef.current.questions.length > 0;
+      if (!hasCurrentDayView) {
+        setDailyQuizLoading(true);
+      }
+
+      const task = (async () => {
+        try {
+          const headers = await getUserAuthHeaders();
+          const res = await fetch('/api/quiz/daily', {
+            credentials: 'same-origin',
+            cache: 'no-store',
+            headers,
+          });
+          if (res.ok) {
+            const data = (await res.json()) as {
+              daily?: ClientDailyQuizState;
+              summary?: GamificationSummary;
+            };
+            if (
+              quizReqSeqRef.current === reqSeq &&
+              quizMutationEpochRef.current === epochAtStart &&
+              data.daily
+            ) {
+              const incomingDaily = data.daily;
+              const merged = mergeDailyQuizStates(
+                dailyQuizRef.current,
+                incomingDaily
+              );
+              dailyQuizRef.current = merged;
+              setDailyQuiz(merged);
+              dailyQuizLoadedKeyRef.current = `${sessionUserId}:${merged.dayDate}`;
+              saveQuizSnapshot(sessionUserId, merged);
+              void saveOfflineDailyQuiz(sessionUserId, merged);
+              if (data.summary) {
+                setGamification(data.summary);
+                void saveOfflineGamification(sessionUserId, data.summary);
+              }
+
+              // Pre-cache daily answer pack in IndexedDB for offline grading
+              const existingPack = await loadOfflineQuizPack(
+                sessionUserId,
+                merged.dayDate
+              );
+              if (!existingPack) {
+                fetch('/api/quiz/offline-pack', {
+                  credentials: 'same-origin',
+                  headers,
+                })
+                  .then(async (packRes) => {
+                    if (!packRes.ok) return;
+                    const pack = (await packRes.json()) as QuizOfflinePack;
+                    if (pack?.dayDate && pack?.items) {
+                      await saveOfflineQuizPack(sessionUserId, pack);
+                    }
+                  })
+                  .catch(() => undefined);
+              }
+            }
+          }
+        } catch {
+          // Non-fatal: preserve cached snapshot on transient error
+        } finally {
+          if (dailyQuizInFlightRef.current?.key === loadKey) {
+            dailyQuizInFlightRef.current = null;
+          }
+          if (quizReqSeqRef.current === reqSeq) {
+            setDailyQuizLoading(false);
+          }
+        }
+      })();
+
+      dailyQuizInFlightRef.current = { key: loadKey, promise: task };
+      return task;
+    },
+    [sessionUserId, getUserAuthHeaders]
+  );
 
   const triggerGamificationAction = useCallback(
     async (
@@ -1007,6 +1342,46 @@ export default function App() {
       opts?: { silentIfNoAward?: boolean }
     ) => {
       if (!sessionUser) return;
+      const userId = sessionUser.id;
+      const todayCairo = getClientCairoDateString();
+
+      const enqueueOfflineAction = async () => {
+        const dedupeKey =
+          action === 'tasbih_round'
+            ? `gam:${action}:${userId}:${todayCairo}:${Date.now()}`
+            : action === 'enable_push'
+            ? `gam:${action}:${userId}`
+            : `gam:${action}:${userId}:${todayCairo}`;
+        await enqueueOfflineMutation({
+          dedupeKey,
+          userId,
+          type: 'gamification_action',
+          payload: { action },
+        });
+        const pointsMap: Record<typeof action, { pts: number; label: string }> = {
+          daily_checkin: { pts: 15, label: 'تسجيل الحضور اليومي' },
+          tasbih_round: { pts: 5, label: 'إتمام ٣٣ تسبيحة' },
+          quran_read: { pts: 5, label: 'قراءة ورد القرآن اليومي' },
+          enable_push: { pts: 20, label: 'تفعيل الإشعارات اليومية' },
+        };
+        const info = pointsMap[action];
+        const nextSummary = await applyOptimisticOfflinePoints(
+          userId,
+          info.pts,
+          info.label,
+          action
+        );
+        setGamification(nextSummary);
+        if (!opts?.silentIfNoAward && action === 'tasbih_round') {
+          showToast(`+${toArDigits(info.pts)} نقاط للتسبيح (محفوظة محلياً)`);
+        }
+      };
+
+      if (typeof navigator !== 'undefined' && !navigator.onLine) {
+        await enqueueOfflineAction();
+        return;
+      }
+
       try {
         const headers = await getUserAuthHeaders();
         const res = await fetch('/api/gamification/action', {
@@ -1018,7 +1393,12 @@ export default function App() {
           },
           body: JSON.stringify({ action }),
         });
-        if (!res.ok) return;
+        if (!res.ok) {
+          if (res.status >= 500) {
+            await enqueueOfflineAction();
+          }
+          return;
+        }
         const data = (await res.json()) as {
           awarded?: boolean;
           message?: string;
@@ -1026,6 +1406,7 @@ export default function App() {
         };
         if (data.summary) {
           setGamification(data.summary);
+          void saveOfflineGamification(userId, data.summary);
         }
         if (data.awarded && data.message) {
           showToast(data.message);
@@ -1033,7 +1414,7 @@ export default function App() {
           showToast(data.message);
         }
       } catch {
-        // Non-fatal
+        await enqueueOfflineAction();
       }
     },
     [sessionUser, getUserAuthHeaders, showToast]
@@ -1159,10 +1540,77 @@ export default function App() {
   }, [sessionUser, uploadingAvatar, getUserAuthHeaders, loadGamification, showToast]);
 
   useEffect(() => {
-    if (!sessionUserId) return;
+    if (!sessionUserId || loading) return;
+    const todayCairo = getClientCairoDateString();
+    const cached = loadSavedQuizSnapshot(sessionUserId, todayCairo);
+    if (cached) {
+      setDailyQuiz((prev) => mergeDailyQuizStates(prev, cached.daily));
+    }
     void loadGamification();
     void loadDailyQuiz();
-  }, [sessionUserId, loadGamification, loadDailyQuiz]);
+  }, [sessionUserId, loading, loadGamification, loadDailyQuiz]);
+
+  // Auto-sync queued offline changes when connection returns or app resumes online
+  useEffect(() => {
+    if (!sessionUserId || loading) return;
+
+    const runSync = () => {
+      if (typeof navigator !== 'undefined' && !navigator.onLine) return;
+      void triggerOfflineSync(getUserAuthHeaders, {
+        onQuizSynced: (mergedDaily, syncedSummary) => {
+          quizMutationEpochRef.current += 1;
+          const merged = mergeDailyQuizStates(dailyQuizRef.current, mergedDaily);
+          dailyQuizRef.current = merged;
+          dailyQuizLoadedKeyRef.current = `${sessionUserId}:${merged.dayDate}`;
+          setDailyQuiz(merged);
+          saveQuizSnapshot(sessionUserId, merged);
+          void saveOfflineDailyQuiz(sessionUserId, merged);
+          setGamification(syncedSummary);
+          void saveOfflineGamification(sessionUserId, syncedSummary);
+        },
+        onGamificationSynced: (syncedSummary) => {
+          setGamification(syncedSummary);
+          void saveOfflineGamification(sessionUserId, syncedSummary);
+        },
+        onSyncCompleted: (count) => {
+          if (count > 0) {
+            void loadGamification();
+            void loadDailyQuiz({ force: true });
+            void loadContent(undefined, { silent: true });
+            showToast('تمت مزامنة تقدمك ونقاطك بنجاح بعد عودة الاتصال.');
+          }
+        },
+      });
+    };
+
+    runSync();
+    window.addEventListener('online', runSync);
+
+    const handleSwSyncMsg = (event: MessageEvent) => {
+      const data = event.data as { type?: string } | undefined;
+      if (data?.type === 'ZAD_TRIGGER_OFFLINE_SYNC') {
+        runSync();
+      }
+    };
+    if ('serviceWorker' in navigator) {
+      navigator.serviceWorker.addEventListener('message', handleSwSyncMsg);
+    }
+
+    return () => {
+      window.removeEventListener('online', runSync);
+      if ('serviceWorker' in navigator) {
+        navigator.serviceWorker.removeEventListener('message', handleSwSyncMsg);
+      }
+    };
+  }, [
+    sessionUserId,
+    loading,
+    getUserAuthHeaders,
+    loadGamification,
+    loadDailyQuiz,
+    loadContent,
+    showToast,
+  ]);
 
   // Keep posts & admin updates/duas/notices live across all users automatically
   useEffect(() => {
@@ -1213,7 +1661,7 @@ export default function App() {
   }, [sessionUserId, loadContent]);
 
   useEffect(() => {
-    if (!sessionUserId) return;
+    if (!sessionUserId || loading) return;
     if (
       tab === 'الرئيسية' ||
       tab === 'المكتبة' ||
@@ -1223,12 +1671,15 @@ export default function App() {
       void loadContent(undefined, { silent: true });
     }
     if (tab === 'الرئيسية') {
-      void loadDailyQuiz();
       refreshContinueReading(sessionUserId);
-    } else if (tab === 'اختبر دينك' && !dailyQuiz) {
-      void loadDailyQuiz();
     }
-  }, [tab, sessionUserId, dailyQuiz, loadContent, loadDailyQuiz, refreshContinueReading]);
+    if (tab === 'الرئيسية' || tab === 'اختبر دينك') {
+      const todayKey = `${sessionUserId}:${getClientCairoDateString()}`;
+      if (dailyQuizLoadedKeyRef.current !== todayKey) {
+        void loadDailyQuiz();
+      }
+    }
+  }, [tab, sessionUserId, loading, loadContent, loadDailyQuiz, refreshContinueReading]);
 
   async function adminFetch(url: string, init: RequestInit = {}) {
     const baseHeaders = await getAdminHeaders();
@@ -1489,11 +1940,20 @@ export default function App() {
           explicitSignOutRef.current = false;
           authSourceRef.current =
             supabase && supabaseSession ? 'supabase' : 'member-cookie';
+          adminTokenRef.current = null;
+          memberTokenRef.current = token ?? null;
+          profileRoleRef.current = loadedProfile?.role;
           setAdminToken(null);
           setMemberToken(token ?? null);
           setSessionUser(user);
           setProfile(loadedProfile);
           setEditingName(loadedProfile?.full_name ?? '');
+          void saveOfflineSession({
+            user,
+            profile: loadedProfile,
+            authSource: supabase && supabaseSession ? 'supabase' : 'member-cookie',
+            savedAt: new Date().toISOString(),
+          });
           if (supabase && supabaseSession) {
             await supabase.auth
               .setSession({
@@ -1592,6 +2052,7 @@ export default function App() {
           </button>
 
           <div className="flex items-center gap-1.5 shrink-0">
+            <ConnectionStatusBadge />
             <PWAInstallButton compact />
 
             {isAdmin && (
@@ -2565,15 +3026,22 @@ export default function App() {
 
           {tab === 'اختبر دينك' && (
             <QuizSection
+              userId={sessionUser.id}
               daily={dailyQuiz}
               loading={dailyQuizLoading}
               summary={gamification}
               getAuthHeaders={getUserAuthHeaders}
-              onRefreshDaily={loadDailyQuiz}
+              onRefreshDaily={() => loadDailyQuiz({ force: true })}
               onUpdateQuizState={(nextDaily, nextSummary) => {
                 quizMutationEpochRef.current += 1;
-                setDailyQuiz(nextDaily);
+                const merged = mergeDailyQuizStates(dailyQuizRef.current, nextDaily);
+                dailyQuizRef.current = merged;
+                dailyQuizLoadedKeyRef.current = `${sessionUser.id}:${merged.dayDate}`;
+                setDailyQuiz(merged);
+                saveQuizSnapshot(sessionUser.id, merged);
+                void saveOfflineDailyQuiz(sessionUser.id, merged);
                 setGamification(nextSummary);
+                void saveOfflineGamification(sessionUser.id, nextSummary);
               }}
               onNotifyToast={showToast}
             />
@@ -2600,6 +3068,7 @@ export default function App() {
               notices={notices}
               hasDatabasePosts={hasDatabasePosts}
               isDemoMode={false}
+              currentPushEndpoint={webPush.currentEndpoint}
               getAdminHeaders={getAdminHeaders}
               onNotifyToast={showToast}
               onRefreshContent={() => loadContent()}

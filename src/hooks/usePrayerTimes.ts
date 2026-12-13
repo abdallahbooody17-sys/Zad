@@ -5,6 +5,12 @@ import type {
   PrayerTimesPayload,
   SavedPrayerLocation,
 } from '../types';
+import {
+  idbGetKV,
+  idbSetKV,
+  loadOfflinePrayerTimes,
+  saveOfflinePrayerTimes,
+} from '../utils/offlineDb';
 
 const LOCATION_STORAGE_KEY = 'zad_prayer_location_v1';
 const CACHE_STORAGE_KEY = 'zad_prayer_cache_v1';
@@ -191,21 +197,47 @@ export function usePrayerTimes() {
   );
 
   const loadCities = useCallback(async () => {
+    const cachedCities = await idbGetKV<EgyptCityItem[]>('prayer_cities');
+    if (cachedCities && cachedCities.length > 0) {
+      setCities(cachedCities);
+    }
+    if (typeof navigator !== 'undefined' && !navigator.onLine) return;
     try {
       const res = await fetch('/api/prayer-times/cities');
       if (res.ok) {
         const json = (await res.json()) as { cities?: EgyptCityItem[] };
         if (Array.isArray(json.cities)) {
           setCities(json.cities);
+          void idbSetKV('prayer_cities', json.cities);
         }
       }
     } catch {
-      // Keep empty until retried
+      // Keep cached cities until retried
     }
   }, []);
 
   const fetchTimings = useCallback(
     async (loc: SavedPrayerLocation) => {
+      const locKey =
+        loc.mode === 'city' && loc.cityKey
+          ? `city:${loc.cityKey}`
+          : `gps:${loc.lat.toFixed(2)}:${loc.lon.toFixed(2)}`;
+
+      if (!data) {
+        const idbCached =
+          (await loadOfflinePrayerTimes(locKey)) ||
+          (await loadOfflinePrayerTimes('latest'));
+        if (idbCached?.timings) {
+          setData(idbCached);
+          setNextPrayer(computeNextPrayer(idbCached));
+        }
+      }
+
+      if (typeof navigator !== 'undefined' && !navigator.onLine) {
+        setLoading(false);
+        return;
+      }
+
       setLoading(true);
       setError(null);
       try {
@@ -229,6 +261,8 @@ export function usePrayerTimes() {
         const payload = (await res.json()) as PrayerTimesPayload;
         setData(payload);
         setNextPrayer(computeNextPrayer(payload));
+        void saveOfflinePrayerTimes(locKey, payload);
+        void saveOfflinePrayerTimes('latest', payload);
         try {
           localStorage.setItem(CACHE_STORAGE_KEY, JSON.stringify(payload));
           // Update GPS resolved cityName if returned from backend
@@ -246,16 +280,26 @@ export function usePrayerTimes() {
           // Ignore storage error
         }
       } catch (err: unknown) {
-        setError(
-          err instanceof Error
-            ? err.message
-            : 'تعذر الاتصال لجلب مواقيت الصلاة الحقيقية.'
-        );
+        if (!data) {
+          const idbCached =
+            (await loadOfflinePrayerTimes(locKey)) ||
+            (await loadOfflinePrayerTimes('latest'));
+          if (idbCached?.timings) {
+            setData(idbCached);
+            setNextPrayer(computeNextPrayer(idbCached));
+          } else {
+            setError(
+              err instanceof Error
+                ? err.message
+                : 'تعذر الاتصال لجلب مواقيت الصلاة الحقيقية.'
+            );
+          }
+        }
       } finally {
         setLoading(false);
       }
     },
-    []
+    [data]
   );
 
   useEffect(() => {

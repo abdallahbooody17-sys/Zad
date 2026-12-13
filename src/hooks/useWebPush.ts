@@ -1,5 +1,9 @@
 import { useCallback, useEffect, useState } from 'react';
-import { DEFAULT_PUSH_PREFERENCES, type PushPreferences } from '../types';
+import {
+  DEFAULT_PUSH_PREFERENCES,
+  type PushPreferences,
+  type SavedPrayerLocation,
+} from '../types';
 
 function urlBase64ToUint8Array(base64String: string): Uint8Array<ArrayBuffer> {
   const padding = '='.repeat((4 - (base64String.length % 4)) % 4);
@@ -22,17 +26,61 @@ function getDeviceLabel(): string {
   return 'Web Browser';
 }
 
-function arrayBufferToBase64Url(buffer: ArrayBuffer | null | undefined): string | null {
+function getBrowserTimezone(): string {
+  try {
+    return Intl.DateTimeFormat().resolvedOptions().timeZone || 'Africa/Cairo';
+  } catch {
+    return 'Africa/Cairo';
+  }
+}
+
+function getSavedPrayerLocation(): {
+  lat: number;
+  lon: number;
+  cityKey?: string;
+} | null {
+  try {
+    const raw = window.localStorage.getItem('zad_prayer_location_v1');
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<SavedPrayerLocation>;
+    if (
+      typeof parsed.lat === 'number' &&
+      typeof parsed.lon === 'number' &&
+      Number.isFinite(parsed.lat) &&
+      Number.isFinite(parsed.lon)
+    ) {
+      return {
+        lat: parsed.lat,
+        lon: parsed.lon,
+        cityKey: parsed.cityKey,
+      };
+    }
+  } catch {
+    // Ignore storage error
+  }
+  return null;
+}
+
+function arrayBufferToBase64Url(
+  buffer: ArrayBuffer | null | undefined
+): string | null {
   if (!buffer) return null;
   const bytes = new Uint8Array(buffer);
   let binary = '';
   for (let i = 0; i < bytes.byteLength; i += 1) {
     binary += String.fromCharCode(bytes[i]);
   }
-  return window.btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+  return window
+    .btoa(binary)
+    .replace(/\+/g, '-')
+    .replace(/\//g, '_')
+    .replace(/=+$/, '');
 }
 
-export function useWebPush(userIdentifier?: string | null) {
+export function useWebPush(
+  userIdentifier?: string | null,
+  getAuthHeaders?: () => Promise<Record<string, string>>
+) {
   const [supported, setSupported] = useState(false);
   const [isIOSNeedsInstall, setIsIOSNeedsInstall] = useState(false);
   const [permission, setPermission] = useState<NotificationPermission>('default');
@@ -46,6 +94,22 @@ export function useWebPush(userIdentifier?: string | null) {
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  const buildRequestHeaders = useCallback(async (): Promise<
+    Record<string, string>
+  > => {
+    const base: Record<string, string> = {
+      'Content-Type': 'application/json',
+      'X-Requested-With': 'XMLHttpRequest',
+    };
+    if (!getAuthHeaders) return base;
+    try {
+      const auth = await getAuthHeaders();
+      return { ...base, ...auth };
+    } catch {
+      return base;
+    }
+  }, [getAuthHeaders]);
 
   const syncStatus = useCallback(async () => {
     setError(null);
@@ -132,7 +196,11 @@ export function useWebPush(userIdentifier?: string | null) {
         }
       }
 
-      // Auto-subscribe if browser notification permission is already granted and user didn't opt out
+      const headers = await buildRequestHeaders();
+      const timezone = getBrowserTimezone();
+      const prayerLocation = getSavedPrayerLocation();
+
+      // Re-subscribe silently ONLY if permission was already explicitly granted previously and user didn't opt out
       if (
         !existingSub &&
         currentPerm === 'granted' &&
@@ -147,13 +215,16 @@ export function useWebPush(userIdentifier?: string | null) {
           });
           await fetch('/api/push/subscribe', {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
+            credentials: 'same-origin',
+            headers,
             body: JSON.stringify({
               subscription: existingSub.toJSON(),
               oldEndpoint: oldEndpointToReplace,
               preferences,
               userIdentifier: userIdentifier || null,
               deviceLabel: getDeviceLabel(),
+              timezone,
+              prayerLocation,
             }),
           });
         } catch {
@@ -171,6 +242,7 @@ export function useWebPush(userIdentifier?: string | null) {
       setCurrentEndpoint(existingSub.endpoint);
       const statusRes = await fetch('/api/push/subscription-status', {
         method: 'POST',
+        credentials: 'same-origin',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ endpoint: existingSub.endpoint }),
       });
@@ -186,16 +258,19 @@ export function useWebPush(userIdentifier?: string | null) {
           if (statusData.preferences) {
             setPreferences(statusData.preferences);
           }
-          // Refresh userIdentifier association silently when logged in
-          if (statusData.isActive && userIdentifier) {
+          // Refresh user_id, timezone, and prayerLocation association silently when active
+          if (statusData.isActive) {
             void fetch('/api/push/subscribe', {
               method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
+              credentials: 'same-origin',
+              headers,
               body: JSON.stringify({
                 subscription: existingSub.toJSON(),
                 preferences: statusData.preferences || preferences,
-                userIdentifier,
+                userIdentifier: userIdentifier || null,
                 deviceLabel: getDeviceLabel(),
+                timezone,
+                prayerLocation,
               }),
             }).catch(() => undefined);
           }
@@ -203,12 +278,15 @@ export function useWebPush(userIdentifier?: string | null) {
           // Re-sync browser subscription with backend if missing in DB
           const syncRes = await fetch('/api/push/subscribe', {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
+            credentials: 'same-origin',
+            headers,
             body: JSON.stringify({
               subscription: existingSub.toJSON(),
               preferences,
               userIdentifier: userIdentifier || null,
               deviceLabel: getDeviceLabel(),
+              timezone,
+              prayerLocation,
             }),
           });
           setIsSubscribed(syncRes.ok);
@@ -221,7 +299,7 @@ export function useWebPush(userIdentifier?: string | null) {
     } finally {
       setLoading(false);
     }
-  }, [userIdentifier]);
+  }, [buildRequestHeaders, userIdentifier]);
 
   useEffect(() => {
     void syncStatus();
@@ -323,15 +401,19 @@ export function useWebPush(userIdentifier?: string | null) {
         });
       }
 
+      const headers = await buildRequestHeaders();
       const res = await fetch('/api/push/subscribe', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        credentials: 'same-origin',
+        headers,
         body: JSON.stringify({
           subscription: subscription.toJSON(),
           oldEndpoint,
           preferences,
           userIdentifier: userIdentifier || null,
           deviceLabel: getDeviceLabel(),
+          timezone: getBrowserTimezone(),
+          prayerLocation: getSavedPrayerLocation(),
         }),
       });
 
@@ -363,7 +445,15 @@ export function useWebPush(userIdentifier?: string | null) {
     } finally {
       setBusy(false);
     }
-  }, [isIOSNeedsInstall, preferences, supported, userIdentifier, vapidConfigured, vapidPublicKey]);
+  }, [
+    buildRequestHeaders,
+    isIOSNeedsInstall,
+    preferences,
+    supported,
+    userIdentifier,
+    vapidConfigured,
+    vapidPublicKey,
+  ]);
 
   const disablePush = useCallback(async (): Promise<{
     ok: boolean;
@@ -377,9 +467,11 @@ export function useWebPush(userIdentifier?: string | null) {
       const endpoint = existingSub?.endpoint || currentEndpoint;
 
       if (endpoint) {
+        const headers = await buildRequestHeaders();
         await fetch('/api/push/unsubscribe', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          credentials: 'same-origin',
+          headers,
           body: JSON.stringify({ endpoint }),
         });
       }
@@ -404,7 +496,7 @@ export function useWebPush(userIdentifier?: string | null) {
     } finally {
       setBusy(false);
     }
-  }, [currentEndpoint]);
+  }, [buildRequestHeaders, currentEndpoint]);
 
   const updatePreferences = useCallback(
     async (next: PushPreferences): Promise<boolean> => {
@@ -414,13 +506,17 @@ export function useWebPush(userIdentifier?: string | null) {
       }
       setBusy(true);
       try {
+        const headers = await buildRequestHeaders();
         const res = await fetch('/api/push/preferences', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          credentials: 'same-origin',
+          headers,
           body: JSON.stringify({
             endpoint: currentEndpoint,
             preferences: next,
             isActive: true,
+            timezone: getBrowserTimezone(),
+            prayerLocation: getSavedPrayerLocation(),
           }),
         });
         return res.ok;
@@ -430,7 +526,7 @@ export function useWebPush(userIdentifier?: string | null) {
         setBusy(false);
       }
     },
-    [currentEndpoint, isSubscribed]
+    [buildRequestHeaders, currentEndpoint, isSubscribed]
   );
 
   return {
@@ -439,6 +535,7 @@ export function useWebPush(userIdentifier?: string | null) {
     permission,
     vapidConfigured,
     isSubscribed,
+    currentEndpoint,
     preferences,
     loading,
     busy,
