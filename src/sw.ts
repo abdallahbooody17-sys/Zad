@@ -385,7 +385,27 @@ sw.addEventListener('push', (event: SWPushEvent) => {
     options.image = safeImage;
   }
 
-  event.waitUntil(sw.registration.showNotification(title, options));
+  event.waitUntil(
+    (async () => {
+      await sw.registration.showNotification(title, options);
+      try {
+        const allClients = await sw.clients.matchAll({
+          type: 'window',
+          includeUncontrolled: true,
+        });
+        for (const client of allClients) {
+          client.postMessage({
+            type: 'ZAD_PUSH_RECEIVED',
+            title,
+            body,
+            reminderType: payload.reminderType,
+          });
+        }
+      } catch {
+        // Ignore client postMessage errors
+      }
+    })()
+  );
 });
 
 sw.addEventListener('notificationclick', (event: SWNotificationEvent) => {

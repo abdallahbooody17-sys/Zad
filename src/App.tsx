@@ -47,6 +47,10 @@ import { QuizSection } from './components/quiz/QuizSection';
 import { useWebPush } from './hooks/useWebPush';
 import { isSupabaseConfigured, supabase } from './lib/supabase';
 import {
+  initNotificationSoundUnlock,
+  playCalmNotificationSound,
+} from './utils/notificationSound';
+import {
   clearOfflineSession,
   idbGetKV,
   idbSetKV,
@@ -236,6 +240,10 @@ export default function App() {
       // Ignore sessionStorage errors
     }
   }, [showToast]);
+
+  useEffect(() => {
+    return initNotificationSoundUnlock();
+  }, []);
 
   const refreshContinueReading = useCallback((userKey: string) => {
     setLastPostRead(getLastPostReading(userKey));
@@ -469,6 +477,7 @@ export default function App() {
         );
         if (fresh.length > 0) {
           showToast(`إشعار جديد: ${fresh[0].title}`);
+          playCalmNotificationSound();
         }
       } else {
         noticesInitializedRef.current = true;
@@ -1881,6 +1890,8 @@ export default function App() {
       const data = event.data as { type?: string } | undefined;
       if (data?.type === 'ZAD_TRIGGER_OFFLINE_SYNC') {
         runSync();
+      } else if (data?.type === 'ZAD_PUSH_RECEIVED') {
+        playCalmNotificationSound();
       }
     };
     if ('serviceWorker' in navigator) {
@@ -2329,15 +2340,15 @@ export default function App() {
   return (
     <div className="min-h-[100dvh] bg-[#060809] text-[#f1f2ec]">
       <main className="relative w-full max-w-[480px] min-h-[100dvh] mx-auto pb-24 bg-[radial-gradient(ellipse_at_85%_0%,rgba(33,105,77,0.14),transparent_36%)] bg-[#080a0c] sm:border-x sm:border-[#1a241e]">
-        <header className="sticky top-0 z-30 h-14 px-2.5 sm:px-3 flex items-center justify-between gap-1.5 bg-[#080a0c]/88 backdrop-blur-md border-b border-[#18221d]">
+        <header className="sticky top-0 z-30 h-14 px-2 sm:px-3 flex items-center justify-between gap-1.5 bg-[#080a0c]/88 backdrop-blur-md border-b border-[#18221d]">
           <button
             type="button"
             onClick={() => setTab('الرئيسية')}
-            className="flex items-center gap-1.5 sm:gap-2 text-right min-h-[44px] min-w-0"
+            className="flex items-center gap-1.5 sm:gap-2 text-right min-h-[44px] shrink-0"
           >
             <div
-              className={`w-8 h-8 grid place-items-center text-[#c9ad72] bg-gradient-to-br from-[#193d30] to-[#0f1915] border border-[#2f5b47] shrink-0 overflow-hidden ${
-                profile?.avatar_url ? 'rounded-full' : 'rounded-[11px]'
+              className={`w-7 h-7 sm:w-8 sm:h-8 grid place-items-center text-[#c9ad72] bg-gradient-to-br from-[#193d30] to-[#0f1915] border border-[#2f5b47] shrink-0 overflow-hidden ${
+                profile?.avatar_url ? 'rounded-full' : 'rounded-[10px]'
               }`}
             >
               {profile?.avatar_url ? (
@@ -2347,10 +2358,10 @@ export default function App() {
                   className="w-full h-full object-cover"
                 />
               ) : (
-                <Moon size={16} />
+                <Moon size={15} />
               )}
             </div>
-            <span className="text-[13px] sm:text-[14px] font-bold text-[#f1f2ec] whitespace-nowrap truncate">
+            <span className="text-[12.5px] sm:text-[14px] font-bold text-[#f1f2ec] whitespace-nowrap tracking-[-0.01em]">
               زاد المسلم
             </span>
           </button>
@@ -2366,13 +2377,13 @@ export default function App() {
                   setShowNotificationSettings(false);
                   setTab('لوحة الإدارة');
                 }}
-                className={`min-h-[34px] px-2.5 rounded-full border text-[11px] font-medium flex items-center gap-1 transition-colors whitespace-nowrap ${
+                className={`min-h-[32px] px-2 rounded-full border text-[10.5px] font-medium flex items-center gap-1 transition-colors whitespace-nowrap ${
                   tab === 'لوحة الإدارة'
                     ? 'border-[#c9ad72] bg-[#2a2315] text-[#f0d89d]'
                     : 'border-[#54472a] bg-[#1b1811] text-[#c9ad72]'
                 }`}
               >
-                <ShieldCheck size={12} />
+                <ShieldCheck size={11} />
                 <span>الإدارة</span>
               </button>
             )}
@@ -2384,11 +2395,11 @@ export default function App() {
                 setTab('الإشعارات');
               }}
               aria-label="الإشعارات"
-              className="relative min-w-[40px] min-h-[40px] rounded-[11px] border border-[#1d2822] bg-[#101613] text-[#b7c5bb] grid place-items-center"
+              className="relative min-w-[34px] min-h-[34px] rounded-[10px] border border-[#1d2822] bg-[#101613] text-[#b7c5bb] grid place-items-center"
             >
-              <Bell size={17} />
+              <Bell size={16} />
               {unreadNoticesCount > 0 && (
-                <span className="absolute top-1.5 left-1.5 min-w-[15px] h-[15px] px-1 rounded-full bg-[#c9ad72] text-[#080a0c] text-[9px] font-bold grid place-items-center tabular-nums">
+                <span className="absolute top-1 left-1 min-w-[14px] h-[14px] px-1 rounded-full bg-[#c9ad72] text-[#080a0c] text-[9px] font-bold grid place-items-center tabular-nums">
                   {unreadNoticesCount}
                 </span>
               )}

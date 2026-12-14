@@ -63,10 +63,9 @@ export const ConnectionStatusBadge: React.FC = () => {
   return (
     <span
       title="متصل بالإنترنت"
-      className="min-h-[30px] px-2 rounded-full border border-[#244234] bg-[#0f1a15] text-[#83d2a7] text-[10px] font-semibold inline-flex items-center gap-1 whitespace-nowrap"
+      className="min-h-[28px] px-2 rounded-full border border-[#244234] bg-[#0f1a15] text-[#83d2a7] text-[10px] font-semibold inline-flex items-center gap-1 whitespace-nowrap"
     >
       <span className="w-1.5 h-1.5 rounded-full bg-[#55c69a] shrink-0" />
-      <Wifi size={11} className="text-[#55c69a] shrink-0" />
       <span>متصل</span>
     </span>
   );

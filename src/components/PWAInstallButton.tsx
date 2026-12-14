@@ -279,12 +279,12 @@ export const PWAInstallButton: React.FC<PWAInstallButtonProps> = ({
           type="button"
           onClick={() => void handleInstallClick()}
           title="تحميل المنصة وتثبيتها كتطبيق مستقل"
-          className="min-h-[34px] px-2.5 rounded-full border border-[#54472a] bg-gradient-to-l from-[#241f13] to-[#132920] text-[#f0d89d] text-[11px] font-semibold flex items-center gap-1 whitespace-nowrap hover:border-[#c9ad72] transition-colors"
+          className="min-h-[32px] px-2 rounded-full border border-[#54472a] bg-gradient-to-l from-[#241f13] to-[#132920] text-[#f0d89d] text-[10.5px] font-semibold flex items-center gap-1 whitespace-nowrap hover:border-[#c9ad72] transition-colors"
         >
           {isIOS && !isInstallable ? (
-            <Smartphone size={13} className="text-[#c9ad72] shrink-0" />
+            <Smartphone size={12} className="text-[#c9ad72] shrink-0" />
           ) : (
-            <Download size={13} className="text-[#c9ad72] shrink-0" />
+            <Download size={12} className="text-[#c9ad72] shrink-0" />
           )}
           <span>تحميل المنصة</span>
         </button>
