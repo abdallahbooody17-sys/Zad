@@ -34,6 +34,17 @@ jobs:
       - name: Prepare Android
         run: |
           npm install @capacitor/core @capacitor/cli @capacitor/android --legacy-peer-deps
+          WEB_DIR="dist"
+          if [ ! -d "$WEB_DIR" ] && [ -d "build" ]; then
+            WEB_DIR="build"
+          fi
+          cat <<EOF > capacitor.config.json
+          {
+            "appId": "com.zadalmuslim.app",
+            "appName": "Zad Al-Muslim",
+            "webDir": "$WEB_DIR"
+          }
+          EOF
           npx cap add android
           npx cap sync android
 
