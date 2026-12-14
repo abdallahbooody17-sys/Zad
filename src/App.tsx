@@ -42,6 +42,8 @@ import { PostCard } from './components/PostCard';
 import { PostReaderModal } from './components/PostReaderModal';
 import { PrayerAndDateBanner } from './components/PrayerAndDateBanner';
 import { PWAInstallButton } from './components/PWAInstallButton';
+import { HomeBrandFooter } from './components/HomeBrandFooter';
+import { WelcomeModal } from './components/WelcomeModal';
 import { QuranSection } from './components/quran/QuranSection';
 import { QuizSection } from './components/quiz/QuizSection';
 import { useWebPush } from './hooks/useWebPush';
@@ -153,6 +155,7 @@ export default function App() {
 
   const [loading, setLoading] = useState(true);
   const [toast, setToast] = useState<string | null>(null);
+  const [showWelcomeModal, setShowWelcomeModal] = useState(false);
   const [showNotificationSettings, setShowNotificationSettings] =
     useState(false);
   const [quranInitialJump, setQuranInitialJump] = useState<{
@@ -1193,10 +1196,12 @@ export default function App() {
     });
     await loadContent(token);
     setTab('لوحة الإدارة');
+    setShowWelcomeModal(true);
     showToast('تم تسجيل دخول الأدمن بنجاح.');
   }
 
   async function handleSignOut() {
+    setShowWelcomeModal(false);
     explicitSignOutRef.current = true;
     authSourceRef.current = 'none';
     await clearOfflineSession();
@@ -2279,6 +2284,7 @@ export default function App() {
           }
           await loadContent(null);
           setTab('الرئيسية');
+          setShowWelcomeModal(true);
           if (referralMessage) {
             showToast(referralMessage);
           }
@@ -2871,6 +2877,8 @@ export default function App() {
                   ))}
                 </div>
               </section>
+
+              <HomeBrandFooter />
             </>
           )}
 
@@ -3534,6 +3542,15 @@ export default function App() {
             );
           })}
         </nav>
+
+        <WelcomeModal
+          open={showWelcomeModal}
+          onStartJourney={() => {
+            setShowWelcomeModal(false);
+            setShowNotificationSettings(false);
+            setTab('الرئيسية');
+          }}
+        />
 
         <PostReaderModal
           post={selectedPost}
