@@ -85,17 +85,21 @@ import {
 export type ContentCategory =
   | 'أدعية'
   | 'أذكار'
+  | 'استغفار'
   | 'آيات قرآنية'
   | 'أحاديث'
   | 'قصص الأنبياء'
+  | 'قصص القرآن والعبر'
   | 'خواطر إيمانية';
 
 const ALLOWED_CATEGORIES: ContentCategory[] = [
   'أدعية',
   'أذكار',
+  'استغفار',
   'آيات قرآنية',
   'أحاديث',
   'قصص الأنبياء',
+  'قصص القرآن والعبر',
   'خواطر إيمانية',
 ];
 
@@ -1209,21 +1213,27 @@ function mergePostsWithStarterContent(dbPosts: StoredPost[]): StoredPost[] {
   ).length;
   const duaCount = upgradedDbPosts.filter((p) => p.category === 'أدعية').length;
   const adhkarCount = upgradedDbPosts.filter((p) => p.category === 'أذكار').length;
+  const istighfarCount = upgradedDbPosts.filter((p) => p.category === 'استغفار').length;
   const quranVerseCount = upgradedDbPosts.filter(
     (p) => p.category === 'آيات قرآنية'
   ).length;
   const hadithCount = upgradedDbPosts.filter((p) => p.category === 'أحاديث').length;
+  const quranStoriesCount = upgradedDbPosts.filter(
+    (p) => p.category === 'قصص القرآن والعبر'
+  ).length;
   const thoughtsCount = upgradedDbPosts.filter(
     (p) => p.category === 'خواطر إيمانية'
   ).length;
 
   if (
     fiftyPageProphets < 25 ||
-    duaCount < 8 ||
+    duaCount < 62 ||
     adhkarCount < 6 ||
+    istighfarCount < 50 ||
     quranVerseCount < 5 ||
-    hadithCount < 5 ||
-    thoughtsCount < 3
+    hadithCount < 105 ||
+    quranStoriesCount < 50 ||
+    thoughtsCount < 23
   ) {
     const existingIds = new Set(upgradedDbPosts.map((p) => String(p.id || '')));
     const existingTitles = new Set(
@@ -1306,6 +1316,78 @@ export function createApiRouter(): express.Router {
     );
     res.setHeader('Pragma', 'no-cache');
     next();
+  });
+
+  // Digital Asset Links for Android TWA (Trusted Web Activity) verification
+  router.get('/assetlinks', (_req: Request, res: Response) => {
+    const packageName =
+      (process.env.TWA_PACKAGE_NAME || 'com.zadalmuslim.app').trim() ||
+      'com.zadalmuslim.app';
+    const rawEnv = (
+      process.env.TWA_SHA256_FINGERPRINT ||
+      process.env.ANDROID_TWA_SHA256 ||
+      ''
+    ).trim();
+
+    const envFingerprints = rawEnv
+      .split(/[\s,;]+/)
+      .map((item) => item.trim().toUpperCase())
+      .map((item) => {
+        if (/^[0-9A-F]{64}$/.test(item)) {
+          return item.match(/.{2}/g)?.join(':') || item;
+        }
+        return item;
+      })
+      .filter((item) => /^[0-9A-F]{2}(:[0-9A-F]{2}){31}$/.test(item));
+
+    if (envFingerprints.length > 0) {
+      res.setHeader('Cache-Control', 'public, max-age=300');
+      res.setHeader('Content-Type', 'application/json; charset=utf-8');
+      res.json([
+        {
+          relation: ['delegate_permission/common.handle_all_urls'],
+          target: {
+            namespace: 'android_app',
+            package_name: packageName,
+            sha256_cert_fingerprints: envFingerprints,
+          },
+        },
+      ]);
+      return;
+    }
+
+    const candidates = [
+      path.resolve(process.cwd(), 'public', '.well-known', 'assetlinks.json'),
+      path.resolve(process.cwd(), 'dist', '.well-known', 'assetlinks.json'),
+    ];
+    for (const filePath of candidates) {
+      try {
+        if (fs.existsSync(filePath)) {
+          const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+          if (Array.isArray(parsed)) {
+            res.setHeader('Cache-Control', 'public, max-age=300');
+            res.setHeader('Content-Type', 'application/json; charset=utf-8');
+            res.json(parsed);
+            return;
+          }
+        }
+      } catch {
+        // Ignore malformed local fallback
+      }
+    }
+
+    res.setHeader('Cache-Control', 'public, max-age=300');
+    res.setHeader('Content-Type', 'application/json; charset=utf-8');
+    res.json([
+      {
+        relation: ['delegate_permission/common.handle_all_urls'],
+        target: {
+          namespace: 'android_app',
+          package_name: packageName,
+          sha256_cert_fingerprints: [],
+        },
+      },
+    ]);
   });
 
   // Public content read (serves Supabase first, falls back cleanly to server-store or starter posts)
@@ -2983,14 +3065,17 @@ export function createApiRouter(): express.Router {
             })
           );
           if (rows.length > 0) {
-            const { error } = await sb.from('posts').insert(rows);
-            if (error) {
-              const formatted = formatSupabaseDbError(
-                error,
-                'تعذر حفظ المحتوى المبدئي في قاعدة البيانات'
-              );
-              res.status(formatted.status).json({ error: formatted.message });
-              return;
+            for (let i = 0; i < rows.length; i += 80) {
+              const chunk = rows.slice(i, i + 80);
+              const { error } = await sb.from('posts').insert(chunk);
+              if (error) {
+                const formatted = formatSupabaseDbError(
+                  error,
+                  'تعذر حفظ المحتوى المبدئي في قاعدة البيانات'
+                );
+                res.status(formatted.status).json({ error: formatted.message });
+                return;
+              }
             }
           }
           res.status(201).json({ ok: true, inserted: rows.length });

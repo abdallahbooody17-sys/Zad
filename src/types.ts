@@ -13,9 +13,11 @@ export type Profile = {
 export type ContentCategory =
   | 'أدعية'
   | 'أذكار'
+  | 'استغفار'
   | 'آيات قرآنية'
   | 'أحاديث'
   | 'قصص الأنبياء'
+  | 'قصص القرآن والعبر'
   | 'خواطر إيمانية';
 
 export type Post = {
@@ -41,9 +43,11 @@ export type Notice = {
 export const CONTENT_CATEGORIES: ContentCategory[] = [
   'أدعية',
   'أذكار',
+  'استغفار',
   'آيات قرآنية',
   'أحاديث',
   'قصص الأنبياء',
+  'قصص القرآن والعبر',
   'خواطر إيمانية',
 ];
 

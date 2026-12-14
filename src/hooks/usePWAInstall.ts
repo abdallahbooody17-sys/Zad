@@ -5,6 +5,15 @@ interface BeforeInstallPromptEvent extends Event {
   userChoice: Promise<{ outcome: 'accepted' | 'dismissed'; platform: string }>;
 }
 
+export type PWABrowserType =
+  | 'chrome'
+  | 'samsung'
+  | 'edge'
+  | 'firefox'
+  | 'opera'
+  | 'safari'
+  | 'other';
+
 let globalDeferredPrompt: BeforeInstallPromptEvent | null = null;
 let globalInstalled = false;
 const listeners = new Set<() => void>();
@@ -13,7 +22,9 @@ function checkIsStandalone(): boolean {
   if (typeof window === 'undefined') return false;
   return (
     window.matchMedia('(display-mode: standalone)').matches ||
-    (window.navigator as unknown as { standalone?: boolean }).standalone === true
+    window.matchMedia('(display-mode: fullscreen)').matches ||
+    (window.navigator as unknown as { standalone?: boolean }).standalone === true ||
+    document.referrer.startsWith('android-app://')
   );
 }
 
@@ -24,6 +35,18 @@ function checkIsInIframe(): boolean {
   } catch {
     return true;
   }
+}
+
+function detectBrowserType(): PWABrowserType {
+  if (typeof window === 'undefined') return 'other';
+  const ua = window.navigator.userAgent.toLowerCase();
+  if (/samsungbrowser/i.test(ua)) return 'samsung';
+  if (/edg\/|edga\/|edgios\//i.test(ua)) return 'edge';
+  if (/opr\/|opera/i.test(ua)) return 'opera';
+  if (/firefox\/|fxios\//i.test(ua)) return 'firefox';
+  if (/chrome\/|crios\//i.test(ua)) return 'chrome';
+  if (/safari\//i.test(ua)) return 'safari';
+  return 'other';
 }
 
 function notifyListeners() {
@@ -66,10 +89,15 @@ if (typeof window !== 'undefined') {
 export function usePWAInstall() {
   const [deferredPrompt, setDeferredPrompt] =
     useState<BeforeInstallPromptEvent | null>(() => globalDeferredPrompt);
-  const [isInstalled, setIsInstalled] = useState<boolean>(() =>
-    globalInstalled || checkIsStandalone()
+  const [isInstalled, setIsInstalled] = useState<boolean>(
+    () => globalInstalled || checkIsStandalone()
   );
   const [isInIframe] = useState<boolean>(() => checkIsInIframe());
+  const [browserType] = useState<PWABrowserType>(() => detectBrowserType());
+  const [isAndroid] = useState<boolean>(() => {
+    if (typeof window === 'undefined') return false;
+    return /android/i.test(window.navigator.userAgent);
+  });
   const [isIOS] = useState<boolean>(() => {
     if (typeof window === 'undefined') return false;
     const ua = window.navigator.userAgent.toLowerCase();
@@ -123,7 +151,9 @@ export function usePWAInstall() {
     isInstallable: Boolean(deferredPrompt),
     isInstalled,
     isIOS,
+    isAndroid,
     isInIframe,
+    browserType,
     install,
   };
 }

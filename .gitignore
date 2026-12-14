@@ -7,3 +7,9 @@ data/
 *.log
 .env*
 !.env.example
+*.jks
+*.keystore
+twa-android/.gradle/
+twa-android/build/
+twa-android/app/build/
+twa-android/local.properties

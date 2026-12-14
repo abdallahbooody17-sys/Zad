@@ -77,10 +77,18 @@ interface SWGlobalScope {
 
 const sw = self as unknown as SWGlobalScope;
 
-const SHELL_CACHE_NAME = 'zad-app-shell-v1';
-const PAGES_CACHE_NAME = 'zad-pages-cache-v1';
-const STATIC_CACHE_NAME = 'zad-static-cache-v1';
+const SHELL_CACHE_NAME = 'zad-app-shell-v2';
+const PAGES_CACHE_NAME = 'zad-pages-cache-v2';
+const STATIC_CACHE_NAME = 'zad-static-cache-v2';
 const API_CACHE_NAME = 'zad-api-offline-v1';
+const FONTS_CACHE_NAME = 'zad-google-fonts-v1';
+const PRESERVED_RUNTIME_CACHES = new Set([
+  SHELL_CACHE_NAME,
+  PAGES_CACHE_NAME,
+  STATIC_CACHE_NAME,
+  API_CACHE_NAME,
+  FONTS_CACHE_NAME,
+]);
 
 const ESSENTIAL_SHELL_URLS = [
   '/',
@@ -112,10 +120,6 @@ const CACHEABLE_API_PATHS = new Set([
 
 async function getOfflinePageFallback(): Promise<Response | undefined> {
   const candidates = ['/index.html', '/'];
-  for (const url of candidates) {
-    const match = await caches.match(url, { ignoreSearch: true });
-    if (match) return match;
-  }
   const pagesCache = await caches.open(PAGES_CACHE_NAME);
   for (const url of candidates) {
     const match = await pagesCache.match(url, { ignoreSearch: true });
@@ -126,11 +130,22 @@ async function getOfflinePageFallback(): Promise<Response | undefined> {
     const match = await shellCache.match(url, { ignoreSearch: true });
     if (match) return match;
   }
+  for (const url of candidates) {
+    const match = await caches.match(url, { ignoreSearch: true });
+    if (match) return match;
+  }
   return undefined;
 }
 
 cleanupOutdatedCaches();
-precacheAndRoute((self as unknown as SWGlobalScope).__WB_MANIFEST ?? []);
+const precacheEntries = ((self as unknown as SWGlobalScope).__WB_MANIFEST ?? []).filter(
+  (entry) => {
+    const rawUrl = typeof entry === 'string' ? entry : entry.url;
+    const normalized = rawUrl.replace(/^\//, '');
+    return normalized !== 'index.html' && normalized !== '';
+  }
+);
+precacheAndRoute(precacheEntries);
 
 // Navigation requests: Network First, always falling back to cached app shell offline
 const pagesNetworkFirst = new NetworkFirst({
@@ -163,29 +178,44 @@ registerRoute(
   })
 );
 
+// Web App Manifest: Network First with offline fallback so PWA/TWA updates propagate immediately
+registerRoute(
+  ({ url, request }) =>
+    request.method === 'GET' &&
+    url.origin === sw.location.origin &&
+    (url.pathname === '/manifest.webmanifest' || url.pathname === '/manifest.json'),
+  new NetworkFirst({
+    cacheName: SHELL_CACHE_NAME,
+    networkTimeoutSeconds: 4,
+  })
+);
+
 // Google Fonts: Cache First
 registerRoute(
   ({ url }) =>
     url.origin === 'https://fonts.googleapis.com' ||
     url.origin === 'https://fonts.gstatic.com',
   new CacheFirst({
-    cacheName: 'zad-google-fonts-v1',
+    cacheName: FONTS_CACHE_NAME,
   })
 );
 
-// Static JS, CSS, Fonts, Images & Icons (same-origin, non-API): Cache First
+// Static JS, CSS, Fonts, Images & Icons (same-origin, non-API, non-.well-known): Cache First
 registerRoute(
   ({ url, request }) =>
     request.method === 'GET' &&
     url.origin === sw.location.origin &&
     !url.pathname.startsWith('/api/') &&
+    !url.pathname.startsWith('/.well-known/') &&
     !url.pathname.startsWith('/src/sw') &&
+    url.pathname !== '/manifest.webmanifest' &&
+    url.pathname !== '/manifest.json' &&
     (request.destination === 'script' ||
       request.destination === 'style' ||
       request.destination === 'font' ||
       request.destination === 'image' ||
       request.destination === 'worker' ||
-      /\.(?:js|css|svg|png|jpe?g|webp|woff2?|ico|json|webmanifest)$/i.test(
+      /\.(?:js|css|svg|png|jpe?g|webp|woff2?|ico|json)$/i.test(
         url.pathname
       )),
   new CacheFirst({
@@ -223,7 +253,41 @@ sw.addEventListener('install', (event: SWExtendableEvent) => {
 });
 
 sw.addEventListener('activate', (event: SWExtendableEvent) => {
-  event.waitUntil(sw.clients.claim());
+  event.waitUntil(
+    (async () => {
+      try {
+        const cacheNames = await caches.keys();
+        await Promise.all(
+          cacheNames.map((cacheName) => {
+            if (cacheName.startsWith('workbox-precache')) {
+              return Promise.resolve(false);
+            }
+            if (PRESERVED_RUNTIME_CACHES.has(cacheName)) {
+              return Promise.resolve(false);
+            }
+            if (
+              cacheName.startsWith('zad-app-shell-') ||
+              cacheName.startsWith('zad-pages-cache-') ||
+              cacheName.startsWith('zad-static-cache-') ||
+              cacheName.startsWith('zad-google-fonts-')
+            ) {
+              return caches.delete(cacheName);
+            }
+            return Promise.resolve(false);
+          })
+        );
+      } catch {
+        // Non-fatal cache cleanup error
+      }
+      await sw.clients.claim();
+    })()
+  );
+});
+
+sw.addEventListener('message', (event: Event & { data?: { type?: string } }) => {
+  if (event.data?.type === 'SKIP_WAITING') {
+    void sw.skipWaiting();
+  }
 });
 
 sw.addEventListener('sync', (event: SWSyncEvent) => {

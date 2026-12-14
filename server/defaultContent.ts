@@ -1,4 +1,11 @@
 import type { StoredNotice, StoredPost } from './app.ts';
+import {
+  CURATED_DUAS_50,
+  CURATED_HADITH_100,
+  CURATED_ISTIGHFAR_50,
+  CURATED_QURAN_STORIES_50,
+  CURATED_REFLECTIONS_20,
+} from './library/index.ts';
 import { PROPHET_STORIES } from './prophets/index.ts';
 
 const NOW_ISO = new Date().toISOString();
@@ -136,6 +143,7 @@ export const DEFAULT_POSTS: StoredPost[] = [
     created_at: daysAgoIso(12),
     updated_at: NOW_ISO,
   },
+  ...CURATED_DUAS_50,
 
   // =========================================================================
   // أذكار صحيحة من السنة النبوية
@@ -200,6 +208,11 @@ export const DEFAULT_POSTS: StoredPost[] = [
     created_at: daysAgoIso(6),
     updated_at: NOW_ISO,
   },
+
+  // =========================================================================
+  // ٥٠ صيغة وآية وحديث صحيح في الاستغفار والتوبة
+  // =========================================================================
+  ...CURATED_ISTIGHFAR_50,
 
   // =========================================================================
   // آيات قرآنية للتدبر
@@ -308,6 +321,12 @@ export const DEFAULT_POSTS: StoredPost[] = [
     created_at: daysAgoIso(5),
     updated_at: NOW_ISO,
   },
+  ...CURATED_HADITH_100,
+
+  // =========================================================================
+  // ٥٠ قصة إسلامية وعبرة من القرآن والسنة الصحيحة
+  // =========================================================================
+  ...CURATED_QURAN_STORIES_50,
 
   // =========================================================================
   // خواطر إيمانية
@@ -342,6 +361,7 @@ export const DEFAULT_POSTS: StoredPost[] = [
     created_at: daysAgoIso(3),
     updated_at: NOW_ISO,
   },
+  ...CURATED_REFLECTIONS_20,
 ];
 
 export const DEFAULT_NOTICES: StoredNotice[] = [

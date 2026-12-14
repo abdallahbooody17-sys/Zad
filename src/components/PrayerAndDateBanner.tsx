@@ -1,4 +1,5 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
+import { createPortal } from 'react-dom';
 import {
   CalendarDays,
   ChevronDown,
@@ -39,6 +40,17 @@ export function PrayerAndDateBanner({
   const prayer = usePrayerTimes();
   const [cityModalOpen, setCityModalOpen] = useState(false);
   const [citySearch, setCitySearch] = useState('');
+
+  useEffect(() => {
+    if (!cityModalOpen) return;
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setCityModalOpen(false);
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [cityModalOpen]);
 
   const filteredCities = useMemo(() => {
     const q = citySearch.trim().toLowerCase();
@@ -207,11 +219,13 @@ export function PrayerAndDateBanner({
       )}
 
       {/* City Selection Modal */}
-      {cityModalOpen && (
-        <div
-          className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-end sm:items-center justify-center p-0 sm:p-4"
-          onClick={() => setCityModalOpen(false)}
-        >
+      {cityModalOpen &&
+        typeof document !== 'undefined' &&
+        createPortal(
+          <div
+            className="fixed inset-0 z-[100] bg-black/80 backdrop-blur-sm flex items-end sm:items-center justify-center p-0 sm:p-4"
+            onClick={() => setCityModalOpen(false)}
+          >
           <div
             role="dialog"
             aria-modal="true"
@@ -296,7 +310,8 @@ export function PrayerAndDateBanner({
               })}
             </div>
           </div>
-        </div>
+        </div>,
+        document.body
       )}
     </section>
   );

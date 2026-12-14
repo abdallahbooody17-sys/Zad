@@ -226,6 +226,17 @@ export default function App() {
     return () => clearTimeout(timer);
   }, [toast]);
 
+  useEffect(() => {
+    try {
+      if (sessionStorage.getItem('zad_pwa_updated_notice') === '1') {
+        sessionStorage.removeItem('zad_pwa_updated_notice');
+        showToast('تم تحديث منصة زاد المسلم إلى أحدث إصدار تلقائياً');
+      }
+    } catch {
+      // Ignore sessionStorage errors
+    }
+  }, [showToast]);
+
   const refreshContinueReading = useCallback((userKey: string) => {
     setLastPostRead(getLastPostReading(userKey));
     setLastQuranRead(getLastQuranReading(userKey));
@@ -2318,11 +2329,11 @@ export default function App() {
   return (
     <div className="min-h-[100dvh] bg-[#060809] text-[#f1f2ec]">
       <main className="relative w-full max-w-[480px] min-h-[100dvh] mx-auto pb-24 bg-[radial-gradient(ellipse_at_85%_0%,rgba(33,105,77,0.14),transparent_36%)] bg-[#080a0c] sm:border-x sm:border-[#1a241e]">
-        <header className="sticky top-0 z-30 h-14 px-3 flex items-center justify-between gap-2 bg-[#080a0c]/88 backdrop-blur-md border-b border-[#18221d]">
+        <header className="sticky top-0 z-30 h-14 px-2.5 sm:px-3 flex items-center justify-between gap-1.5 bg-[#080a0c]/88 backdrop-blur-md border-b border-[#18221d]">
           <button
             type="button"
             onClick={() => setTab('الرئيسية')}
-            className="flex items-center gap-2 text-right min-h-[44px] min-w-0"
+            className="flex items-center gap-1.5 sm:gap-2 text-right min-h-[44px] min-w-0"
           >
             <div
               className={`w-8 h-8 grid place-items-center text-[#c9ad72] bg-gradient-to-br from-[#193d30] to-[#0f1915] border border-[#2f5b47] shrink-0 overflow-hidden ${
@@ -2339,12 +2350,12 @@ export default function App() {
                 <Moon size={16} />
               )}
             </div>
-            <span className="text-[14px] font-bold text-[#f1f2ec] whitespace-nowrap truncate">
+            <span className="text-[13px] sm:text-[14px] font-bold text-[#f1f2ec] whitespace-nowrap truncate">
               زاد المسلم
             </span>
           </button>
 
-          <div className="flex items-center gap-1.5 shrink-0">
+          <div className="flex items-center gap-1 sm:gap-1.5 shrink-0">
             <ConnectionStatusBadge />
             <PWAInstallButton compact />
 
@@ -2390,6 +2401,35 @@ export default function App() {
         <div className="px-4 pt-4 space-y-5">
           {tab === 'الرئيسية' && (
             <>
+              <button
+                type="button"
+                onClick={() => {
+                  setShowNotificationSettings(false);
+                  setTab('التذكيرات الإسلامية');
+                }}
+                aria-label="الإشعارات والتذكيرات الإسلامية"
+                className="w-full min-h-[44px] px-3.5 py-2 rounded-[14px] border border-[#2a4a3a] bg-gradient-to-l from-[#12241b] to-[#0d1411] hover:border-[#3e7358] flex items-center justify-between gap-2.5 text-right transition-colors"
+              >
+                <div className="flex items-center gap-2 min-w-0">
+                  <span className="w-7 h-7 rounded-[9px] bg-[#1a3a2b] border border-[#32674c] text-[#55c69a] grid place-items-center shrink-0">
+                    <BellRing size={14} />
+                  </span>
+                  <span className="text-[12px] font-bold text-[#f1f2ec] truncate">
+                    الإشعارات الإسلامية
+                  </span>
+                  <span className="text-[10px] font-medium text-[#83d2a7] truncate">
+                    {webPush.isSubscribed && webPush.permission === 'granted'
+                      ? '· مفعّلة'
+                      : '· جدولة وتفعيل'}
+                  </span>
+                </div>
+
+                <span className="shrink-0 flex items-center gap-1 text-[11px] font-semibold text-[#c9ad72] whitespace-nowrap">
+                  <span>إدارة وجدولة</span>
+                  <ChevronLeft size={14} />
+                </span>
+              </button>
+
               <PrayerAndDateBanner onNotifyToast={showToast} />
 
               {/* أكمل القراءة عند آخر موضع توقفت عنده */}

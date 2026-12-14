@@ -1,0 +1,208 @@
+name: Build Zad Al-Muslim Android TWA APK
+
+on:
+  workflow_dispatch:
+    inputs:
+      version_name:
+        description: 'Android versionName (e.g. 1.0.0)'
+        required: false
+        default: '1.0.0'
+      version_code:
+        description: 'Android versionCode integer (e.g. 1)'
+        required: false
+        default: '1'
+  push:
+    branches:
+      - main
+      - master
+    paths:
+      - 'twa-android/**'
+      - '.github/workflows/build-android-apk.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  build-twa-apk:
+    name: Build Signed TWA APK
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android SDK Platform 35 & Build Tools
+        run: |
+          yes | sdkmanager --licenses >/dev/null || true
+          sdkmanager "platforms;android-35" "build-tools;35.0.0"
+
+      - name: Set up Gradle 8.9
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+
+      - name: Prepare Android launcher & splash icons
+        run: |
+          mkdir -p \
+            twa-android/app/src/main/res/mipmap-mdpi \
+            twa-android/app/src/main/res/mipmap-hdpi \
+            twa-android/app/src/main/res/mipmap-xhdpi \
+            twa-android/app/src/main/res/mipmap-xxhdpi \
+            twa-android/app/src/main/res/mipmap-xxxhdpi \
+            twa-android/app/src/main/res/drawable-nodpi
+
+          cp public/pwa-512x512.png twa-android/app/src/main/res/drawable-nodpi/splash.png
+
+          if command -v convert >/dev/null 2>&1; then
+            convert public/pwa-512x512.png -resize 48x48 twa-android/app/src/main/res/mipmap-mdpi/ic_launcher.png
+            convert public/pwa-512x512.png -resize 72x72 twa-android/app/src/main/res/mipmap-hdpi/ic_launcher.png
+            convert public/pwa-512x512.png -resize 96x96 twa-android/app/src/main/res/mipmap-xhdpi/ic_launcher.png
+            convert public/pwa-512x512.png -resize 144x144 twa-android/app/src/main/res/mipmap-xxhdpi/ic_launcher.png
+            convert public/pwa-512x512.png -resize 192x192 twa-android/app/src/main/res/mipmap-xxxhdpi/ic_launcher.png
+            cp twa-android/app/src/main/res/mipmap-mdpi/ic_launcher.png twa-android/app/src/main/res/mipmap-mdpi/ic_launcher_round.png
+            cp twa-android/app/src/main/res/mipmap-hdpi/ic_launcher.png twa-android/app/src/main/res/mipmap-hdpi/ic_launcher_round.png
+            cp twa-android/app/src/main/res/mipmap-xhdpi/ic_launcher.png twa-android/app/src/main/res/mipmap-xhdpi/ic_launcher_round.png
+            cp twa-android/app/src/main/res/mipmap-xxhdpi/ic_launcher.png twa-android/app/src/main/res/mipmap-xxhdpi/ic_launcher_round.png
+            cp twa-android/app/src/main/res/mipmap-xxxhdpi/ic_launcher.png twa-android/app/src/main/res/mipmap-xxxhdpi/ic_launcher_round.png
+          else
+            cp public/pwa-192x192.png twa-android/app/src/main/res/mipmap-xxxhdpi/ic_launcher.png
+            cp public/pwa-192x192.png twa-android/app/src/main/res/mipmap-xxxhdpi/ic_launcher_round.png
+          fi
+
+      - name: Configure release signing keystore
+        id: keystore
+        env:
+          SECRET_KS_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          SECRET_KS_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          SECRET_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          SECRET_KEY_PASS: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          KS_PATH="$RUNNER_TEMP/twa-release.jks"
+          if [ -n "$SECRET_KS_B64" ] && [ -n "$SECRET_KS_PASS" ] && [ -n "$SECRET_KEY_ALIAS" ]; then
+            echo "$SECRET_KS_B64" | base64 -d > "$KS_PATH"
+            KS_PASS="$SECRET_KS_PASS"
+            KEY_ALIAS="$SECRET_KEY_ALIAS"
+            KEY_PASS="${SECRET_KEY_PASS:-$SECRET_KS_PASS}"
+            echo "key_mode=secret" >> "$GITHUB_OUTPUT"
+          else
+            KS_PASS=$(openssl rand -hex 20)
+            KEY_ALIAS="zadalmuslim"
+            KEY_PASS="$KS_PASS"
+            keytool -genkeypair -v \
+              -keystore "$KS_PATH" \
+              -storetype PKCS12 \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 10000 \
+              -alias "$KEY_ALIAS" \
+              -storepass "$KS_PASS" \
+              -keypass "$KEY_PASS" \
+              -dname "CN=Zad Al-Muslim, OU=Mobile, O=Zad Al-Muslim, L=Riyadh, C=SA"
+            echo "key_mode=ephemeral" >> "$GITHUB_OUTPUT"
+          fi
+
+          SHA256=$(keytool -list -v -keystore "$KS_PATH" -alias "$KEY_ALIAS" -storepass "$KS_PASS" \
+            | grep -E 'SHA256:|SHA-256:' | head -n1 | sed -E 's/.*SHA-?256:\s*//' | tr -d '[:space:]' | tr '[:lower:]' '[:upper:]')
+
+          if [[ ! "$SHA256" =~ ^[0-9A-F]{2}(:[0-9A-F]{2}){31}$ ]]; then
+            echo "Failed to extract valid SHA-256 fingerprint from keystore (got: $SHA256)" >&2
+            exit 1
+          fi
+
+          echo "TWA_KEYSTORE_PATH=$KS_PATH" >> "$GITHUB_ENV"
+          echo "TWA_KEYSTORE_PASSWORD=$KS_PASS" >> "$GITHUB_ENV"
+          echo "TWA_KEY_ALIAS=$KEY_ALIAS" >> "$GITHUB_ENV"
+          echo "TWA_KEY_PASSWORD=$KEY_PASS" >> "$GITHUB_ENV"
+          echo "sha256=$SHA256" >> "$GITHUB_OUTPUT"
+
+      - name: Apply optional workflow version overrides
+        if: ${{ github.event_name == 'workflow_dispatch' }}
+        run: |
+          V_CODE="${{ github.event.inputs.version_code }}"
+          V_NAME="${{ github.event.inputs.version_name }}"
+          if [[ "$V_CODE" =~ ^[0-9]+$ ]]; then
+            sed -i -E "s/versionCode [0-9]+/versionCode $V_CODE/" twa-android/app/build.gradle
+          fi
+          if [ -n "$V_NAME" ]; then
+            sed -i -E "s/versionName \"[^\"]+\"/versionName \"$V_NAME\"/" twa-android/app/build.gradle
+          fi
+
+      - name: Build release and debug APKs
+        run: |
+          gradle -p twa-android assembleRelease assembleDebug --no-daemon
+
+      - name: Verify APK signatures and prepare artifacts
+        id: verify
+        env:
+          TWA_SHA256: ${{ steps.keystore.outputs.sha256 }}
+        run: |
+          RELEASE_APK="twa-android/app/build/outputs/apk/release/app-release.apk"
+          DEBUG_APK="twa-android/app/build/outputs/apk/debug/app-debug.apk"
+
+          if [ ! -f "$RELEASE_APK" ]; then
+            echo "Missing release APK at $RELEASE_APK" >&2
+            exit 1
+          fi
+
+          APKSIGNER=$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -n1)
+          if [ -n "$APKSIGNER" ]; then
+            "$APKSIGNER" verify --print-certs "$RELEASE_APK"
+          fi
+
+          mkdir -p twa-build-output
+          cp "$RELEASE_APK" twa-build-output/zad-al-muslim-release.apk
+          if [ -f "$DEBUG_APK" ]; then
+            cp "$DEBUG_APK" twa-build-output/zad-al-muslim-debug.apk
+          fi
+
+          node -e '
+            const fs = require("fs");
+            const payload = [{
+              relation: ["delegate_permission/common.handle_all_urls"],
+              target: {
+                namespace: "android_app",
+                package_name: "com.zadalmuslim.app",
+                sha256_cert_fingerprints: [process.env.TWA_SHA256],
+              },
+            }];
+            fs.writeFileSync("twa-build-output/assetlinks.json", JSON.stringify(payload, null, 2) + "\n");
+            fs.writeFileSync("twa-build-output/sha256-fingerprint.txt", process.env.TWA_SHA256 + "\n");
+          '
+
+      - name: Upload APK and assetlinks artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: zad-al-muslim-twa-apk
+          path: twa-build-output/
+          retention-days: 30
+
+      - name: Write build summary
+        run: |
+          {
+            echo "## Zad Al-Muslim Android TWA APK"
+            echo ""
+            echo "- **Production URL:** \`https://zad-tau-ten.vercel.app\`"
+            echo "- **Android Package:** \`com.zadalmuslim.app\`"
+            echo "- **Signing Key Mode:** \`${{ steps.keystore.outputs.key_mode }}\`"
+            echo "- **Release SHA-256 Fingerprint:** \`${{ steps.keystore.outputs.sha256 }}\`"
+            echo ""
+            echo "### Next Step for Fullscreen Mode (Hide Browser Address Bar)"
+            echo "1. Copy the **Release SHA-256 Fingerprint** above."
+            echo "2. In Vercel Project Settings -> Environment Variables, set:"
+            echo "   - \`TWA_SHA256_FINGERPRINT=${{ steps.keystore.outputs.sha256 }}\`"
+            echo "3. Redeploy or verify \`https://zad-tau-ten.vercel.app/.well-known/assetlinks.json\`."
+            echo "4. Download \`zad-al-muslim-twa-apk\` from the Artifacts section and install \`zad-al-muslim-release.apk\`."
+            if [ "${{ steps.keystore.outputs.key_mode }}" = "ephemeral" ]; then
+              echo ""
+              echo "> **Note:** This build used a temporary CI signing key. For permanent updates with a stable SHA-256 fingerprint, run \`bash twa-android/scripts/generate-signing-key.sh\` locally and save the generated values in GitHub Secrets (\`ANDROID_KEYSTORE_BASE64\`, \`ANDROID_KEYSTORE_PASSWORD\`, \`ANDROID_KEY_ALIAS\`, \`ANDROID_KEY_PASSWORD\`)."
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"

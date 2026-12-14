@@ -1,0 +1,96 @@
+plugins {
+    id 'com.android.application'
+}
+
+def twaManifest = [
+    applicationId              : 'com.zadalmuslim.app',
+    hostName                   : 'zad-tau-ten.vercel.app',
+    launchUrl                  : '/',
+    name                       : 'زاد المسلم',
+    launcherName               : 'زاد المسلم',
+    themeColor                 : '#080a0c',
+    themeColorDark             : '#080a0c',
+    navigationColor            : '#080a0c',
+    navigationColorDark        : '#080a0c',
+    navigationDividerColor     : '#080a0c',
+    navigationDividerColorDark : '#080a0c',
+    backgroundColor            : '#080a0c',
+    enableNotifications        : true,
+    splashScreenFadeOutDuration: 300,
+    fallbackType               : 'webview',
+    orientation                : 'any',
+]
+
+android {
+    namespace 'com.zadalmuslim.app'
+    compileSdk 35
+
+    defaultConfig {
+        applicationId twaManifest.applicationId
+        minSdk 23
+        targetSdk 35
+        versionCode 1
+        versionName "1.0.0"
+
+        resValue "string", "appName", twaManifest.name
+        resValue "string", "launcherName", twaManifest.launcherName
+        resValue "string", "launchUrl", "https://" + twaManifest.hostName + twaManifest.launchUrl
+        resValue "string", "webManifestUrl", "https://" + twaManifest.hostName + "/manifest.webmanifest"
+        resValue "string", "fullScopeUrl", "https://" + twaManifest.hostName + "/"
+        resValue "string", "hostName", twaManifest.hostName
+        resValue "string", "providerAuthority", twaManifest.applicationId + ".fileprovider"
+        resValue "string", "fallbackType", twaManifest.fallbackType
+        resValue "string", "orientation", twaManifest.orientation
+        resValue "bool", "enableNotification", twaManifest.enableNotifications.toString()
+        resValue "integer", "splashScreenFadeOutDuration", twaManifest.splashScreenFadeOutDuration.toString()
+
+        resValue "color", "colorPrimary", twaManifest.themeColor
+        resValue "color", "colorPrimaryDark", twaManifest.themeColorDark
+        resValue "color", "navigationColor", twaManifest.navigationColor
+        resValue "color", "navigationColorDark", twaManifest.navigationColorDark
+        resValue "color", "navigationDividerColor", twaManifest.navigationDividerColor
+        resValue "color", "navigationDividerColorDark", twaManifest.navigationDividerColorDark
+        resValue "color", "backgroundColor", twaManifest.backgroundColor
+    }
+
+    signingConfigs {
+        release {
+            def ksPath = System.getenv("TWA_KEYSTORE_PATH")
+            if (ksPath != null && file(ksPath).exists()) {
+                storeFile file(ksPath)
+                storePassword System.getenv("TWA_KEYSTORE_PASSWORD") ?: ""
+                keyAlias System.getenv("TWA_KEY_ALIAS") ?: ""
+                keyPassword System.getenv("TWA_KEY_PASSWORD") ?: ""
+            }
+        }
+    }
+
+    buildTypes {
+        release {
+            minifyEnabled true
+            shrinkResources true
+            proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
+            if (signingConfigs.release.storeFile != null) {
+                signingConfig signingConfigs.release
+            }
+        }
+        debug {
+            minifyEnabled false
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+
+    lint {
+        checkReleaseBuilds false
+        abortOnError false
+    }
+}
+
+dependencies {
+    implementation 'com.google.androidbrowserhelper:androidbrowserhelper:2.5.0'
+    implementation 'androidx.browser:browser:1.8.0'
+}

@@ -15,6 +15,7 @@ import {
   X,
 } from 'lucide-react';
 import { AvatarCropModal } from './AvatarCropModal';
+import { PWAInstallButton } from './PWAInstallButton';
 import type { Profile, UserRole } from '../types';
 
 interface AuthScreenProps {
@@ -673,6 +674,10 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
             <span>دخول الإدارة</span>
           </button>
         )}
+
+        <div className="mt-4 w-full">
+          <PWAInstallButton />
+        </div>
       </div>
 
       <p className="text-[11px] text-[#6d7a72] mt-6 z-10">

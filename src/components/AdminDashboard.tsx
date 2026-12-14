@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import { createPortal } from 'react-dom';
 import {
   AlertTriangle,
   Award,
@@ -2174,41 +2175,48 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         </div>
       )}
 
-      {confirmDelete && (
-        <div
-          role="dialog"
-          aria-modal="true"
-          className="fixed inset-0 z-50 flex items-center justify-center p-5 bg-black/75 backdrop-blur-sm"
-        >
-          <div className="w-full max-w-[360px] rounded-[22px] border border-[#3b2729] bg-[#141716] p-5 space-y-4 shadow-[0_24px_60px_rgba(0,0,0,0.8)]">
-            <h4 className="text-[15px] font-bold text-[#f1f2ec]">
-              تأكيد الحذف
-            </h4>
-            <p className="text-[12px] text-[#b8c4bc] leading-[1.75]">
-              هل أنت متأكد من حذف «{confirmDelete.label}»؟ لا يمكن التراجع عن
-              هذه الخطوة.
-            </p>
-            <div className="grid grid-cols-2 gap-2.5">
-              <button
-                type="button"
-                disabled={deleting}
-                onClick={handleConfirmDelete}
-                className="min-h-[44px] rounded-[12px] bg-[#9c3238] text-white text-[12px] font-bold flex items-center justify-center gap-1.5"
-              >
-                {deleting && <LoaderCircle size={14} className="animate-spin" />}
-                <span>نعم، احذف</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => setConfirmDelete(null)}
-                className="min-h-[44px] rounded-[12px] border border-[#26352d] bg-[#141c18] text-[#cbd6cf] text-[12px] font-semibold"
-              >
-                إلغاء
-              </button>
+      {confirmDelete &&
+        typeof document !== 'undefined' &&
+        createPortal(
+          <div
+            role="dialog"
+            aria-modal="true"
+            onClick={() => setConfirmDelete(null)}
+            className="fixed inset-0 z-[100] flex items-center justify-center p-5 bg-black/75 backdrop-blur-sm"
+          >
+            <div
+              onClick={(e) => e.stopPropagation()}
+              className="w-full max-w-[360px] rounded-[22px] border border-[#3b2729] bg-[#141716] p-5 space-y-4 shadow-[0_24px_60px_rgba(0,0,0,0.8)]"
+            >
+              <h4 className="text-[15px] font-bold text-[#f1f2ec]">
+                تأكيد الحذف
+              </h4>
+              <p className="text-[12px] text-[#b8c4bc] leading-[1.75]">
+                هل أنت متأكد من حذف «{confirmDelete.label}»؟ لا يمكن التراجع عن
+                هذه الخطوة.
+              </p>
+              <div className="grid grid-cols-2 gap-2.5">
+                <button
+                  type="button"
+                  disabled={deleting}
+                  onClick={handleConfirmDelete}
+                  className="min-h-[44px] rounded-[12px] bg-[#9c3238] text-white text-[12px] font-bold flex items-center justify-center gap-1.5"
+                >
+                  {deleting && <LoaderCircle size={14} className="animate-spin" />}
+                  <span>نعم، احذف</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setConfirmDelete(null)}
+                  className="min-h-[44px] rounded-[12px] border border-[#26352d] bg-[#141c18] text-[#cbd6cf] text-[12px] font-semibold"
+                >
+                  إلغاء
+                </button>
+              </div>
             </div>
-          </div>
-        </div>
-      )}
+          </div>,
+          document.body
+        )}
     </div>
   );
 };
