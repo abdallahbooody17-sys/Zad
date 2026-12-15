@@ -41,8 +41,9 @@
 }
 
 .font-mushaf {
-  font-family: "Amiri Quran", "Amiri", Georgia, serif;
+  font-family: "Amiri Quran", "Scheherazade New", "Amiri", Georgia, serif;
   font-feature-settings: "kern" 1, "liga" 1, "calt" 1;
+  text-rendering: optimizeLegibility;
 }
 
 .no-scrollbar {

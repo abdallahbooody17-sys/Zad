@@ -212,6 +212,41 @@ let memoryQuizStore: QuizStore = {
   dailyProgress: [],
 };
 
+type OnboardingSectionKey =
+  | 'quran'
+  | 'quiz'
+  | 'library'
+  | 'islamic_reminders'
+  | 'notifications'
+  | 'favorites'
+  | 'account';
+
+const ALLOWED_ONBOARDING_SECTIONS = new Set<OnboardingSectionKey>([
+  'quran',
+  'quiz',
+  'library',
+  'islamic_reminders',
+  'notifications',
+  'favorites',
+  'account',
+]);
+
+interface StoredOnboardingState {
+  version: number;
+  mainTourCompleted: boolean;
+  mainTourCompletedAt: string | null;
+  seenSections: Partial<Record<OnboardingSectionKey, string>>;
+  updatedAt: string | null;
+}
+
+interface OnboardingStore {
+  users: Record<string, StoredOnboardingState>;
+}
+
+let memoryOnboardingStore: OnboardingStore = {
+  users: {},
+};
+
 function resolveStorePath(filename: string): string {
   const localDir = path.resolve(process.cwd(), 'data');
   try {
@@ -449,6 +484,111 @@ function getQuizStore(): QuizStore {
 function saveQuizStore(next: QuizStore): void {
   memoryQuizStore = next;
   writeJsonStore('quiz-store.json', next);
+}
+
+function createEmptyOnboardingState(): StoredOnboardingState {
+  return {
+    version: 1,
+    mainTourCompleted: false,
+    mainTourCompletedAt: null,
+    seenSections: {},
+    updatedAt: null,
+  };
+}
+
+function sanitizeOnboardingState(raw: unknown): StoredOnboardingState {
+  if (!raw || typeof raw !== 'object') {
+    return createEmptyOnboardingState();
+  }
+  const obj = raw as Record<string, unknown>;
+  const seenSections: Partial<Record<OnboardingSectionKey, string>> = {};
+  if (obj.seenSections && typeof obj.seenSections === 'object') {
+    for (const [key, val] of Object.entries(
+      obj.seenSections as Record<string, unknown>
+    )) {
+      if (
+        ALLOWED_ONBOARDING_SECTIONS.has(key as OnboardingSectionKey) &&
+        typeof val === 'string' &&
+        val.trim()
+      ) {
+        seenSections[key as OnboardingSectionKey] = val.trim();
+      }
+    }
+  }
+  const mainTourCompleted = Boolean(obj.mainTourCompleted);
+  const mainTourCompletedAt =
+    mainTourCompleted && typeof obj.mainTourCompletedAt === 'string'
+      ? obj.mainTourCompletedAt
+      : null;
+  const updatedAt = typeof obj.updatedAt === 'string' ? obj.updatedAt : null;
+  return {
+    version: 1,
+    mainTourCompleted,
+    mainTourCompletedAt,
+    seenSections,
+    updatedAt,
+  };
+}
+
+function mergeOnboardingStates(
+  aRaw: unknown,
+  bRaw: unknown
+): StoredOnboardingState {
+  const a = sanitizeOnboardingState(aRaw);
+  const b = sanitizeOnboardingState(bRaw);
+  const seenSections: Partial<Record<OnboardingSectionKey, string>> = {
+    ...a.seenSections,
+  };
+  for (const key of ALLOWED_ONBOARDING_SECTIONS) {
+    const aVal = a.seenSections[key];
+    const bVal = b.seenSections[key];
+    if (!aVal && bVal) {
+      seenSections[key] = bVal;
+    } else if (aVal && bVal) {
+      seenSections[key] = aVal <= bVal ? aVal : bVal;
+    }
+  }
+  const mainTourCompleted = a.mainTourCompleted || b.mainTourCompleted;
+  const mainTourCompletedAt = mainTourCompleted
+    ? a.mainTourCompletedAt || b.mainTourCompletedAt || new Date().toISOString()
+    : null;
+  const updatedAtCandidates = [a.updatedAt, b.updatedAt].filter(
+    (v): v is string => typeof v === 'string' && v.length > 0
+  );
+  updatedAtCandidates.sort();
+  return {
+    version: 1,
+    mainTourCompleted,
+    mainTourCompletedAt,
+    seenSections,
+    updatedAt:
+      updatedAtCandidates.length > 0
+        ? updatedAtCandidates[updatedAtCandidates.length - 1]
+        : null,
+  };
+}
+
+function getOnboardingStore(): OnboardingStore {
+  const loaded = readJsonStore<Partial<OnboardingStore>>(
+    'onboarding-store.json',
+    memoryOnboardingStore
+  );
+  const users: Record<string, StoredOnboardingState> = {};
+  if (loaded && typeof loaded.users === 'object' && loaded.users) {
+    for (const [uid, val] of Object.entries(loaded.users)) {
+      if (uid && typeof uid === 'string') {
+        users[uid] = sanitizeOnboardingState(val);
+      }
+    }
+  }
+  const normalized: OnboardingStore = { users };
+  memoryOnboardingStore = normalized;
+  return normalized;
+}
+
+function saveOnboardingStore(next: OnboardingStore): void {
+  memoryOnboardingStore = next;
+  writeJsonStore('onboarding-store.json', next);
 }
 
 function validateAndNormalizeAvatarDataUrl(raw: unknown): string | null {
@@ -2222,6 +2362,177 @@ export function createApiRouter(): express.Router {
     });
 
     res.json({ ok: true, avatar_url: null });
+  });
+
+  // ============================================================================
+  // Interactive Onboarding & First-Visit Section Tours (Per-User Cross-Device)
+  // ============================================================================
+
+  router.get('/onboarding/state', async (req: Request, res: Response) => {
+    const sb = getSupabaseAdminClient();
+    const authUser = await resolveAuthenticatedUser(req, sb);
+    if (!authUser) {
+      res.status(401).json({ error: 'يرجى تسجيل الدخول أولاً.' });
+      return;
+    }
+
+    const store = getOnboardingStore();
+    const localState = store.users[authUser.userId] ?? createEmptyOnboardingState();
+    let remoteState: StoredOnboardingState | null = null;
+    let source: 'supabase' | 'server-store' = 'server-store';
+
+    if (sb && authUser.userId !== 'passcode-admin') {
+      try {
+        const { data: userRes } = await sb.auth.admin.getUserById(authUser.userId);
+        const meta = (userRes?.user?.user_metadata || {}) as Record<string, unknown>;
+        if (meta.onboarding_state && typeof meta.onboarding_state === 'object') {
+          remoteState = sanitizeOnboardingState(meta.onboarding_state);
+          source = 'supabase';
+        }
+      } catch {
+        // Non-fatal fallback to local server store
+      }
+    }
+
+    const merged = mergeOnboardingStates(localState, remoteState);
+    if (
+      JSON.stringify(merged) !== JSON.stringify(localState) ||
+      !store.users[authUser.userId]
+    ) {
+      store.users[authUser.userId] = merged;
+      saveOnboardingStore(store);
+    }
+
+    if (
+      sb &&
+      authUser.userId !== 'passcode-admin' &&
+      remoteState &&
+      JSON.stringify(merged) !== JSON.stringify(remoteState)
+    ) {
+      try {
+        const { data: userRes } = await sb.auth.admin.getUserById(authUser.userId);
+        if (userRes?.user) {
+          await sb.auth.admin.updateUserById(authUser.userId, {
+            user_metadata: {
+              ...(userRes.user.user_metadata || {}),
+              onboarding_state: merged,
+            },
+          });
+        }
+      } catch {
+        // Non-fatal backfill
+      }
+    }
+
+    res.json({ ok: true, state: merged, source });
+  });
+
+  router.post('/onboarding/state', async (req: Request, res: Response) => {
+    const sb = getSupabaseAdminClient();
+    const authUser = await resolveAuthenticatedUser(req, sb);
+    if (!authUser) {
+      res.status(401).json({ error: 'يرجى تسجيل الدخول أولاً.' });
+      return;
+    }
+
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<
+      string,
+      unknown
+    >;
+    const nowIso = new Date().toISOString();
+
+    const store = getOnboardingStore();
+    const existingLocal =
+      store.users[authUser.userId] ?? createEmptyOnboardingState();
+    let existingRemote: StoredOnboardingState | null = null;
+    let existingUserMeta: Record<string, unknown> | null = null;
+
+    if (sb && authUser.userId !== 'passcode-admin') {
+      try {
+        const { data: userRes } = await sb.auth.admin.getUserById(authUser.userId);
+        if (userRes?.user) {
+          existingUserMeta = (userRes.user.user_metadata || {}) as Record<
+            string,
+            unknown
+          >;
+          if (
+            existingUserMeta.onboarding_state &&
+            typeof existingUserMeta.onboarding_state === 'object'
+          ) {
+            existingRemote = sanitizeOnboardingState(
+              existingUserMeta.onboarding_state
+            );
+          }
+        }
+      } catch {
+        // Non-fatal
+      }
+    }
+
+    let nextState = mergeOnboardingStates(existingLocal, existingRemote);
+
+    if (body.state && typeof body.state === 'object') {
+      nextState = mergeOnboardingStates(nextState, body.state);
+    }
+
+    if (body.mainTourCompleted === true && !nextState.mainTourCompleted) {
+      nextState = {
+        ...nextState,
+        mainTourCompleted: true,
+        mainTourCompletedAt: nextState.mainTourCompletedAt || nowIso,
+        updatedAt: nowIso,
+      };
+    }
+
+    const rawMarkSection =
+      typeof body.markSectionSeen === 'string' ? body.markSectionSeen.trim() : '';
+    if (
+      rawMarkSection &&
+      ALLOWED_ONBOARDING_SECTIONS.has(rawMarkSection as OnboardingSectionKey)
+    ) {
+      const sectionKey = rawMarkSection as OnboardingSectionKey;
+      if (!nextState.seenSections[sectionKey]) {
+        nextState = {
+          ...nextState,
+          seenSections: {
+            ...nextState.seenSections,
+            [sectionKey]: nowIso,
+          },
+          updatedAt: nowIso,
+        };
+      }
+    }
+
+    if (!nextState.updatedAt) {
+      nextState = { ...nextState, updatedAt: nowIso };
+    }
+
+    store.users[authUser.userId] = nextState;
+    saveOnboardingStore(store);
+
+    let source: 'supabase' | 'server-store' = 'server-store';
+    if (sb && authUser.userId !== 'passcode-admin') {
+      try {
+        if (!existingUserMeta) {
+          const { data: userRes } = await sb.auth.admin.getUserById(authUser.userId);
+          existingUserMeta = (userRes?.user?.user_metadata || {}) as Record<
+            string,
+            unknown
+          >;
+        }
+        await sb.auth.admin.updateUserById(authUser.userId, {
+          user_metadata: {
+            ...(existingUserMeta || {}),
+            onboarding_state: nextState,
+          },
+        });
+        source = 'supabase';
+      } catch {
+        // Non-fatal: local store already persisted
+      }
+    }
+
+    res.json({ ok: true, state: nextState, source });
   });
 
   // ============================================================================

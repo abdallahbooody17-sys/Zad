@@ -10,14 +10,18 @@ import {
   Check,
   ChevronLeft,
   ChevronRight,
+  Compass,
+  Feather,
   Flame,
   Heart,
+  HeartHandshake,
   HelpCircle,
   House,
   LoaderCircle,
   LogOut,
   Moon,
   RotateCcw,
+  ScrollText,
   Search,
   Settings,
   ShieldCheck,
@@ -43,9 +47,11 @@ import { PostReaderModal } from './components/PostReaderModal';
 import { PrayerAndDateBanner } from './components/PrayerAndDateBanner';
 import { PWAInstallButton } from './components/PWAInstallButton';
 import { HomeBrandFooter } from './components/HomeBrandFooter';
+import { OnboardingTourModal } from './components/OnboardingTourModal';
 import { WelcomeModal } from './components/WelcomeModal';
 import { QuranSection } from './components/quran/QuranSection';
 import { QuizSection } from './components/quiz/QuizSection';
+import { useOnboarding } from './hooks/useOnboarding';
 import { useWebPush } from './hooks/useWebPush';
 import { isSupabaseConfigured, supabase } from './lib/supabase';
 import {
@@ -86,6 +92,7 @@ import {
 } from './utils/quizStorage';
 import {
   CATEGORIES,
+  CONTENT_CATEGORIES,
   type AppTab,
   type ClientDailyQuizState,
   type ContentCategory,
@@ -108,6 +115,55 @@ const LIBRARY_PAGE_SIZE = 6;
 const ARABIC_DIGITS = ['٠', '١', '٢', '٣', '٤', '٥', '٦', '٧', '٨', '٩'];
 function toArDigits(n: number): string {
   return String(n).replace(/\d/g, (d) => ARABIC_DIGITS[Number(d)] ?? d);
+}
+
+function getLibraryCategoryMeta(cat: ContentCategory): {
+  icon: React.ReactNode;
+  iconBoxClass: string;
+} {
+  switch (cat) {
+    case 'أدعية':
+      return {
+        icon: <HeartHandshake size={21} />,
+        iconBoxClass: 'bg-[#173326] border-[#2e634a] text-[#55c69a]',
+      };
+    case 'أذكار':
+      return {
+        icon: <Sparkles size={21} />,
+        iconBoxClass: 'bg-[#221d12] border-[#544626] text-[#d9bd7e]',
+      };
+    case 'استغفار':
+      return {
+        icon: <RotateCcw size={21} />,
+        iconBoxClass: 'bg-[#162d24] border-[#2b5846] text-[#7ad4ac]',
+      };
+    case 'آيات قرآنية':
+      return {
+        icon: <BookText size={21} />,
+        iconBoxClass: 'bg-[#231d11] border-[#5b4b28] text-[#e7ca88]',
+      };
+    case 'أحاديث':
+      return {
+        icon: <ScrollText size={21} />,
+        iconBoxClass: 'bg-[#182e24] border-[#315d49] text-[#8be0b8]',
+      };
+    case 'قصص الأنبياء':
+      return {
+        icon: <Compass size={21} />,
+        iconBoxClass: 'bg-[#211b10] border-[#524323] text-[#d6ba78]',
+      };
+    case 'قصص القرآن والعبر':
+      return {
+        icon: <BookMarked size={21} />,
+        iconBoxClass: 'bg-[#183026] border-[#2f5b47] text-[#66cf9e]',
+      };
+    case 'خواطر إيمانية':
+    default:
+      return {
+        icon: <Feather size={21} />,
+        iconBoxClass: 'bg-[#1f1b13] border-[#4b3e24] text-[#cbb075]',
+      };
+  }
 }
 
 export default function App() {
@@ -219,6 +275,13 @@ export default function App() {
     sessionUser?.phone || sessionUser?.id || null,
     getUserAuthHeaders
   );
+
+  const onboarding = useOnboarding({
+    userId: sessionUser?.id ?? null,
+    getAuthHeaders: getUserAuthHeaders,
+    showWelcomeModal,
+    isModalBlocked: Boolean(selectedPost || pendingAvatarFile),
+  });
 
   const isPasscodeAdmin = Boolean(adminToken);
   const isAdmin = isPasscodeAdmin || profile?.role === 'admin';
@@ -2758,6 +2821,7 @@ export default function App() {
                     type="button"
                     onClick={() => {
                       if (item.targetTab === 'القرآن') {
+                        setQuranInitialJump(null);
                         setTab('القرآن');
                       } else {
                         setCategory(item.category);
@@ -2884,7 +2948,7 @@ export default function App() {
 
           {tab === 'المكتبة' && (
             <section className="space-y-4">
-              <div className="flex items-end justify-between">
+              {category === 'الكل' ? (
                 <div>
                   <span className="text-[11px] text-[#55c69a] font-semibold">
                     مكتبة شاملة ومنظمة
@@ -2893,10 +2957,36 @@ export default function App() {
                     المكتبة الإيمانية
                   </h1>
                 </div>
-                <span className="text-[11px] text-[#93a098] tabular-nums">
-                  {toArDigits(visiblePosts.length)} محتوى
-                </span>
-              </div>
+              ) : (
+                <div className="space-y-2.5">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setCategory('الكل');
+                      setQuery('');
+                      setLibraryPage(1);
+                    }}
+                    className="inline-flex items-center gap-1.5 min-h-[42px] px-3.5 rounded-[12px] border border-[#24362c] bg-[#101713] hover:border-[#3b5d4b] text-[12px] font-semibold text-[#b8cec0] transition-colors"
+                  >
+                    <ChevronRight size={16} className="text-[#55c69a]" />
+                    <span>العودة إلى أقسام المكتبة</span>
+                  </button>
+
+                  <div className="flex items-end justify-between gap-2">
+                    <div>
+                      <span className="text-[11px] text-[#55c69a] font-semibold">
+                        المكتبة الإيمانية
+                      </span>
+                      <h1 className="text-[20px] font-bold text-[#f1f2ec] mt-0.5">
+                        {category}
+                      </h1>
+                    </div>
+                    <span className="text-[12px] text-[#8fa397] tabular-nums">
+                      ({toArDigits(visiblePosts.length)})
+                    </span>
+                  </div>
+                </div>
+              )}
 
               <div className="flex items-center gap-2.5 bg-[#101613] border border-[#223029] rounded-[14px] px-3.5 h-12 focus-within:border-[#55c69a]">
                 <Search size={17} className="text-[#839188] shrink-0" />
@@ -2918,86 +3008,106 @@ export default function App() {
                 )}
               </div>
 
-              <div className="flex gap-1.5 overflow-x-auto no-scrollbar pb-1">
-                {CATEGORIES.map((c) => {
-                  const count = categoryCounts[c] ?? 0;
-                  return (
-                    <button
-                      key={c}
-                      type="button"
-                      onClick={() => {
-                        setCategory(c);
-                        setLibraryPage(1);
-                      }}
-                      className={`min-h-[40px] px-3.5 rounded-full text-[11px] font-medium whitespace-nowrap border transition-colors ${
-                        category === c
-                          ? 'bg-[#1b3c2d] border-[#32664b] text-[#a5e1bd]'
-                          : 'bg-[#101613] border-[#202c26] text-[#93a098] hover:text-[#e3ebe5]'
-                      }`}
-                    >
-                      {c} ({toArDigits(count)})
-                    </button>
-                  );
-                })}
-              </div>
-
-              <div className="space-y-3">
-                {pagedLibraryPosts.map((post) => (
-                  <PostCard
-                    key={post.id}
-                    post={post}
-                    isFavorite={favorites.includes(post.id)}
-                    onToggleFavorite={toggleFavorite}
-                    onOpen={setSelectedPost}
-                    onCopy={copyPost}
-                  />
-                ))}
-
-                {visiblePosts.length === 0 && (
-                  <div className="min-h-[200px] flex flex-col items-center justify-center gap-2 rounded-[18px] border border-[#1d2722] bg-[#0d1210] p-6 text-center">
-                    <BookOpen size={26} className="text-[#64746a]" />
-                    <b className="text-[13px] text-[#c2ccc4]">
-                      لا يوجد محتوى مطابق للبحث
-                    </b>
-                    <small className="text-[11px] text-[#7f8e84]">
-                      جرّب قسماً آخر أو كلمة بحث مختلفة.
-                    </small>
-                  </div>
-                )}
-              </div>
-
-              {totalLibraryPages > 1 && (
-                <div className="flex items-center justify-between gap-2 rounded-[16px] border border-[#1e2a23] bg-[#0d1310] p-2.5">
-                  <button
-                    type="button"
-                    disabled={safeLibraryPage <= 1}
-                    onClick={() => {
-                      setLibraryPage((p) => Math.max(1, p - 1));
-                      window.scrollTo({ top: 0, behavior: 'smooth' });
-                    }}
-                    className="min-h-[40px] px-3.5 rounded-[11px] border border-[#24332b] bg-[#121a16] text-[#e4ece7] text-[12px] font-bold flex items-center gap-1 disabled:opacity-40 whitespace-nowrap"
-                  >
-                    <ChevronRight size={15} />
-                    <span>السابقة</span>
-                  </button>
-
-                  <span className="text-[11px] font-bold text-[#c9ad72] tabular-nums whitespace-nowrap">
-                    صفحة {toArDigits(safeLibraryPage)} من {toArDigits(totalLibraryPages)}
-                  </span>
-
-                  <button
-                    type="button"
-                    disabled={safeLibraryPage >= totalLibraryPages}
-                    onClick={() => {
-                      setLibraryPage((p) => Math.min(totalLibraryPages, p + 1));
-                      window.scrollTo({ top: 0, behavior: 'smooth' });
-                    }}
-                    className="min-h-[40px] px-3.5 rounded-[11px] border border-[#4c3e24] bg-[#1e1910] text-[#f0d89d] text-[12px] font-bold flex items-center gap-1 disabled:opacity-40 whitespace-nowrap"
-                  >
-                    <span>التالية</span>
-                    <ChevronLeft size={15} />
-                  </button>
+              {category === 'الكل' && query.trim() === '' ? (
+                <div className="space-y-2.5">
+                  {CONTENT_CATEGORIES.map((c) => {
+                    const count = categoryCounts[c] ?? 0;
+                    const meta = getLibraryCategoryMeta(c);
+                    return (
+                      <button
+                        key={c}
+                        type="button"
+                        onClick={() => {
+                          setCategory(c);
+                          setLibraryPage(1);
+                          window.scrollTo({ top: 0, behavior: 'smooth' });
+                        }}
+                        className="w-full flex items-center justify-between gap-3.5 text-right rounded-[18px] border border-[#1f2c25] bg-gradient-to-l from-[#121916] to-[#0c110f] hover:border-[#396851] active:scale-[0.99] px-4 py-3.5 transition-all"
+                      >
+                        <div className="flex items-center gap-3.5 min-w-0">
+                          <span
+                            className={`w-12 h-12 rounded-[14px] border grid place-items-center shrink-0 ${meta.iconBoxClass}`}
+                          >
+                            {meta.icon}
+                          </span>
+                          <div className="min-w-0">
+                            <b className="block text-[15px] font-bold text-[#f1f2ec] leading-snug">
+                              {c}
+                            </b>
+                            <span className="block text-[12px] text-[#8fa397] mt-0.5 tabular-nums">
+                              ({toArDigits(count)})
+                            </span>
+                          </div>
+                        </div>
+                        <ChevronLeft
+                          size={19}
+                          className="text-[#8ba094] shrink-0"
+                        />
+                      </button>
+                    );
+                  })}
                 </div>
+              ) : (
+                <>
+                  <div className="space-y-3">
+                    {pagedLibraryPosts.map((post) => (
+                      <PostCard
+                        key={post.id}
+                        post={post}
+                        isFavorite={favorites.includes(post.id)}
+                        onToggleFavorite={toggleFavorite}
+                        onOpen={setSelectedPost}
+                        onCopy={copyPost}
+                      />
+                    ))}
+
+                    {visiblePosts.length === 0 && (
+                      <div className="min-h-[200px] flex flex-col items-center justify-center gap-2 rounded-[18px] border border-[#1d2722] bg-[#0d1210] p-6 text-center">
+                        <BookOpen size={26} className="text-[#64746a]" />
+                        <b className="text-[13px] text-[#c2ccc4]">
+                          لا يوجد محتوى مطابق للبحث
+                        </b>
+                        <small className="text-[11px] text-[#7f8e84]">
+                          جرّب قسماً آخر أو كلمة بحث مختلفة.
+                        </small>
+                      </div>
+                    )}
+                  </div>
+
+                  {totalLibraryPages > 1 && (
+                    <div className="flex items-center justify-between gap-2 rounded-[16px] border border-[#1e2a23] bg-[#0d1310] p-2.5">
+                      <button
+                        type="button"
+                        disabled={safeLibraryPage <= 1}
+                        onClick={() => {
+                          setLibraryPage((p) => Math.max(1, p - 1));
+                          window.scrollTo({ top: 0, behavior: 'smooth' });
+                        }}
+                        className="min-h-[40px] px-3.5 rounded-[11px] border border-[#24332b] bg-[#121a16] text-[#e4ece7] text-[12px] font-bold flex items-center gap-1 disabled:opacity-40 whitespace-nowrap"
+                      >
+                        <ChevronRight size={15} />
+                        <span>السابقة</span>
+                      </button>
+
+                      <span className="text-[11px] font-bold text-[#c9ad72] tabular-nums whitespace-nowrap">
+                        صفحة {toArDigits(safeLibraryPage)} من {toArDigits(totalLibraryPages)}
+                      </span>
+
+                      <button
+                        type="button"
+                        disabled={safeLibraryPage >= totalLibraryPages}
+                        onClick={() => {
+                          setLibraryPage((p) => Math.min(totalLibraryPages, p + 1));
+                          window.scrollTo({ top: 0, behavior: 'smooth' });
+                        }}
+                        className="min-h-[40px] px-3.5 rounded-[11px] border border-[#4c3e24] bg-[#1e1910] text-[#f0d89d] text-[12px] font-bold flex items-center gap-1 disabled:opacity-40 whitespace-nowrap"
+                      >
+                        <span>التالية</span>
+                        <ChevronLeft size={15} />
+                      </button>
+                    </div>
+                  )}
+                </>
               )}
             </section>
           )}
@@ -3043,7 +3153,12 @@ export default function App() {
                     </div>
                     <button
                       type="button"
-                      onClick={() => setTab('المكتبة')}
+                      onClick={() => {
+                        setCategory('الكل');
+                        setQuery('');
+                        setLibraryPage(1);
+                        setTab('المكتبة');
+                      }}
                       className="min-h-[44px] px-5 rounded-[12px] bg-[#1b3c2d] border border-[#32664b] text-[#a5e1bd] text-[12px] font-semibold"
                     >
                       تصفح المكتبة
@@ -3521,6 +3636,14 @@ export default function App() {
                 type="button"
                 onClick={() => {
                   setShowNotificationSettings(false);
+                  if (item.name === 'المكتبة') {
+                    setCategory('الكل');
+                    setQuery('');
+                    setLibraryPage(1);
+                  }
+                  if (item.name === 'القرآن') {
+                    setQuranInitialJump(null);
+                  }
                   setTab(item.name);
                 }}
                 className={`relative min-h-[48px] flex flex-col items-center justify-center gap-1 transition-colors ${
@@ -3550,6 +3673,11 @@ export default function App() {
             setShowNotificationSettings(false);
             setTab('الرئيسية');
           }}
+        />
+
+        <OnboardingTourModal
+          open={onboarding.isOpen}
+          onStartNow={onboarding.completeOnboarding}
         />
 
         <PostReaderModal

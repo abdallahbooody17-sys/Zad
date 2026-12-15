@@ -1,10 +1,10 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  BookMarked,
+  Bookmark,
   BookOpen,
-  Compass,
+  ChevronRight,
+  Headphones,
   LoaderCircle,
-  MapPin,
   Search,
 } from 'lucide-react';
 import { useQuranAudio } from '../../hooks/useQuranAudio';
@@ -19,14 +19,16 @@ import type {
   QuranSearchMatch,
   QuranUserSettings,
 } from '../../types';
+import { CustomSelectSheet } from '../CustomSelectSheet';
 import { AyahDetailModal } from './AyahDetailModal';
+import { QuranAudioView } from './QuranAudioView';
 import { QuranIndexView } from './QuranIndexView';
 import { QuranReaderView } from './QuranReaderView';
 import { QuranSavedView } from './QuranSavedView';
 import { QuranSearchView } from './QuranSearchView';
 import { toArabicDigits } from './QuranUtils';
 
-type QuranSectionTab = 'reader' | 'index' | 'search' | 'saved';
+type QuranSectionView = 'home' | 'reader' | 'index' | 'audio' | 'saved' | 'search';
 
 interface QuranSectionProps {
   userKey: string;
@@ -35,6 +37,13 @@ interface QuranSectionProps {
   onNotifyToast: (msg: string) => void;
   onProgressSaved?: () => void;
 }
+
+const VIEW_TITLES: Record<Exclude<QuranSectionView, 'home' | 'reader'>, string> = {
+  index: 'تصفح السور والأجزاء',
+  audio: 'الاستماع للقرآن',
+  saved: 'العلامات المرجعية',
+  search: 'البحث في القرآن',
+};
 
 export function QuranSection({
   userKey,
@@ -46,7 +55,12 @@ export function QuranSection({
   const quran = useQuranData(userKey, getAuthHeaders);
   const audio = useQuranAudio(quran.settings.preferred_reciter);
 
-  const [activeTab, setActiveTab] = useState<QuranSectionTab>('reader');
+  const [activeView, setActiveView] = useState<QuranSectionView>(
+    initialJump && initialJump.surah >= 1 ? 'reader' : 'home'
+  );
+  const [readerReturnView, setReaderReturnView] =
+    useState<Exclude<QuranSectionView, 'reader'>>('home');
+
   const [readerMode, setReaderMode] = useState<QuranReaderMode>('page');
   const [readerValue, setReaderValue] = useState<number>(1);
   const [highlightAyah, setHighlightAyah] = useState<{
@@ -62,39 +76,57 @@ export function QuranSection({
   const [selectedAyah, setSelectedAyah] = useState<QuranAyah | null>(null);
   const [appliedInitialRestore, setAppliedInitialRestore] = useState(false);
 
+  // Quick Access state (bottom card on Quran home screen)
+  const [quickSurah, setQuickSurah] = useState<string>('1');
+  const [quickPage, setQuickPage] = useState<string>('1');
+  const [quickTarget, setQuickTarget] = useState<'surah' | 'page'>('page');
+  const [quickSyncedFromProgress, setQuickSyncedFromProgress] = useState(false);
+
   const lastAutoSavedPageRef = useRef<number | null>(null);
   const hasUserNavigatedRef = useRef(false);
 
   const openPage = useCallback(
     (
       pageNumber: number,
-      highlight?: { surahNumber: number; ayahNumber: number }
+      highlight?: { surahNumber: number; ayahNumber: number },
+      fromView?: Exclude<QuranSectionView, 'reader'>
     ) => {
       const safePage = Math.max(1, Math.min(604, Math.round(pageNumber) || 1));
+      setReaderReturnView(
+        fromView ?? (activeView === 'reader' ? readerReturnView : activeView)
+      );
       setReaderMode('page');
       setReaderValue(safePage);
       setHighlightAyah(highlight ?? null);
-      setActiveTab('reader');
-      window.scrollTo({ top: 0, behavior: 'smooth' });
+      setActiveView('reader');
     },
-    []
+    [activeView, readerReturnView]
   );
 
   const locateAndOpenPage = useCallback(
-    async (params: {
-      mode?: 'surah' | 'juz' | 'hizbQuarter' | 'ayah';
-      value?: number;
-      surah?: number;
-      ayah?: number;
-    }) => {
+    async (
+      params: {
+        mode?: 'surah' | 'juz' | 'hizbQuarter' | 'ayah';
+        value?: number;
+        surah?: number;
+        ayah?: number;
+      },
+      fromView?: Exclude<QuranSectionView, 'reader'>
+    ) => {
       hasUserNavigatedRef.current = true;
+      const originView =
+        fromView ?? (activeView === 'reader' ? readerReturnView : activeView);
       setLocatingPage(true);
       try {
         const loc = await quran.locatePage(params);
-        openPage(loc.page, {
-          surahNumber: loc.surahNumber,
-          ayahNumber: loc.ayahNumber,
-        });
+        openPage(
+          loc.page,
+          {
+            surahNumber: loc.surahNumber,
+            ayahNumber: loc.ayahNumber,
+          },
+          originView
+        );
       } catch (err: unknown) {
         onNotifyToast(
           err instanceof Error ? err.message : 'تعذر الانتقال إلى الصفحة المطلوبة.'
@@ -103,31 +135,40 @@ export function QuranSection({
         setLocatingPage(false);
       }
     },
-    [onNotifyToast, openPage, quran.locatePage]
+    [activeView, readerReturnView, onNotifyToast, openPage, quran.locatePage]
   );
 
-  // Restore last reading page (1..604) on first load unless deep-linked
+  // Restore last reading progress & prefill quick access selectors once
   useEffect(() => {
     if (appliedInitialRestore) return;
     if (initialJump && initialJump.surah >= 1 && initialJump.surah <= 114) {
       setAppliedInitialRestore(true);
-      void locateAndOpenPage({
-        mode: 'ayah',
-        surah: initialJump.surah,
-        ayah: initialJump.ayah || 1,
-      });
+      void locateAndOpenPage(
+        {
+          mode: 'ayah',
+          surah: initialJump.surah,
+          ayah: initialJump.ayah || 1,
+        },
+        'home'
+      );
       return;
     }
     if (!quran.userDataLoaded && !quran.progress) {
       return;
     }
     if (quran.progress) {
+      const safePage = Math.max(1, Math.min(604, quran.progress.page_number || 1));
       setReaderMode('page');
-      setReaderValue(Math.max(1, Math.min(604, quran.progress.page_number || 1)));
+      setReaderValue(safePage);
       setHighlightAyah({
         surahNumber: quran.progress.surah_number,
         ayahNumber: quran.progress.ayah_number,
       });
+      if (!quickSyncedFromProgress) {
+        setQuickSurah(String(quran.progress.surah_number || 1));
+        setQuickPage(String(safePage));
+        setQuickSyncedFromProgress(true);
+      }
     }
     setAppliedInitialRestore(true);
   }, [
@@ -135,6 +176,7 @@ export function QuranSection({
     quran.progress,
     quran.userDataLoaded,
     appliedInitialRestore,
+    quickSyncedFromProgress,
     locateAndOpenPage,
   ]);
 
@@ -165,11 +207,14 @@ export function QuranSection({
   ]);
 
   useEffect(() => {
-    void loadCurrentSegment();
-  }, [loadCurrentSegment]);
+    if (activeView === 'reader') {
+      void loadCurrentSegment();
+    }
+  }, [activeView, loadCurrentSegment]);
 
-  // Auto-save last read page once the user turns pages in the Mushaf
+  // Auto-save last read page once the user opens or turns pages in the Mushaf reader
   useEffect(() => {
+    if (activeView !== 'reader') return;
     if (!appliedInitialRestore || !hasUserNavigatedRef.current) return;
     if (!segment || segment.ayahs.length === 0 || readerMode !== 'page') return;
     if (lastAutoSavedPageRef.current === readerValue) return;
@@ -179,6 +224,7 @@ export function QuranSection({
       onProgressSaved?.();
     });
   }, [
+    activeView,
     appliedInitialRestore,
     segment,
     readerMode,
@@ -193,37 +239,106 @@ export function QuranSection({
     highlight?: { surahNumber: number; ayahNumber: number }
   ) {
     hasUserNavigatedRef.current = true;
+    const originView = activeView === 'reader' ? readerReturnView : activeView;
     if (mode === 'page') {
-      openPage(value, highlight);
+      openPage(value, highlight, originView);
       return;
     }
-    void locateAndOpenPage({
-      mode,
-      value,
-      surah: highlight?.surahNumber,
-      ayah: highlight?.ayahNumber,
-    });
+    void locateAndOpenPage(
+      {
+        mode,
+        value,
+        surah: highlight?.surahNumber,
+        ayah: highlight?.ayahNumber,
+      },
+      originView
+    );
   }
 
   function openFromSearchMatch(match: QuranSearchMatch) {
     hasUserNavigatedRef.current = true;
     if (match.page && match.page >= 1 && match.page <= 604) {
-      openPage(match.page, {
-        surahNumber: match.surahNumber,
-        ayahNumber: match.numberInSurah,
-      });
+      openPage(
+        match.page,
+        {
+          surahNumber: match.surahNumber,
+          ayahNumber: match.numberInSurah,
+        },
+        'search'
+      );
       return;
     }
-    void locateAndOpenPage({
-      mode: 'ayah',
-      surah: match.surahNumber,
-      ayah: match.numberInSurah,
-    });
+    void locateAndOpenPage(
+      {
+        mode: 'ayah',
+        surah: match.surahNumber,
+        ayah: match.numberInSurah,
+      },
+      'search'
+    );
   }
 
   function handleUpdateSettings(partial: Partial<QuranUserSettings>) {
     void quran.updateSettings(partial);
   }
+
+  function handleResumeReading() {
+    hasUserNavigatedRef.current = true;
+    if (quran.progress) {
+      openPage(
+        quran.progress.page_number || 1,
+        {
+          surahNumber: quran.progress.surah_number,
+          ayahNumber: quran.progress.ayah_number,
+        },
+        'home'
+      );
+      return;
+    }
+    openPage(1, { surahNumber: 1, ayahNumber: 1 }, 'home');
+  }
+
+  async function handleQuickSurahChange(val: string) {
+    setQuickSurah(val);
+    setQuickTarget('surah');
+    const sNum = Number(val);
+    if (Number.isInteger(sNum) && sNum >= 1 && sNum <= 114) {
+      try {
+        const loc = await quran.locatePage({ mode: 'surah', value: sNum });
+        if (loc?.page >= 1 && loc.page <= 604) {
+          setQuickPage(String(loc.page));
+        }
+      } catch {
+        // Non-fatal: quickTarget='surah' still resolves on button click
+      }
+    }
+  }
+
+  function handleQuickStart() {
+    hasUserNavigatedRef.current = true;
+    if (quickTarget === 'page') {
+      const pNum = Math.max(1, Math.min(604, Number(quickPage) || 1));
+      openPage(pNum, undefined, 'home');
+      return;
+    }
+    const sNum = Math.max(1, Math.min(114, Number(quickSurah) || 1));
+    void locateAndOpenPage({ mode: 'surah', value: sNum }, 'home');
+  }
+
+  const pageDropdownOptions = useMemo(
+    () =>
+      Array.from({ length: 604 }, (_, i) => {
+        const p = i + 1;
+        return {
+          value: String(p),
+          label: `صفحة ${toArabicDigits(p)}`,
+        };
+      }),
+    []
+  );
+
+  const resumePageNum = quran.progress?.page_number || 1;
+  const resumeSurahName = quran.progress?.surah_name || 'سورة الفاتحة';
 
   const selectedKey = selectedAyah
     ? `${selectedAyah.surahNumber}:${selectedAyah.numberInSurah}`
@@ -234,108 +349,49 @@ export function QuranSection({
 
   return (
     <section className="space-y-4 pb-6">
-      {/* Ornate Header Card */}
-      <div className="rounded-[24px] border border-[#4c3e24] bg-[radial-gradient(circle_at_15%_15%,rgba(201,173,114,0.18),transparent_55%),linear-gradient(135deg,#17140d,#0b1310_72%)] p-4.5 space-y-3">
-        <div className="flex items-start justify-between gap-3">
-          <div>
-            <span className="text-[11px] font-semibold text-[#c9ad72]">
-              المصحف الشريف المرتل والمفسر
-            </span>
-            <h1 className="font-amiri text-[26px] font-bold text-[#f5f2e8] leading-snug">
-              القرآن الكريم
-            </h1>
-            <p className="text-[11px] text-[#9eb0a5]">
-              مصحف المدينة المنورة • ٦٠٤ صفحات • ١١٤ سورة • ٣٠ جزءاً
-            </p>
-          </div>
-          <span className="w-11 h-11 rounded-[14px] bg-[#211c11] border border-[#564628] text-[#c9ad72] grid place-items-center shrink-0">
-            <BookOpen size={20} />
-          </span>
-        </div>
-
-        {/* Resume Last Read Pill Banner */}
-        {quran.progress && (
+      {/* Sub-page Back Header (only on non-home, non-fullscreen views) */}
+      {activeView !== 'home' && activeView !== 'reader' && (
+        <div className="flex items-center justify-between gap-2 rounded-[18px] border border-[#24342b] bg-[#0e1511] px-3 py-2">
           <button
             type="button"
-            onClick={() =>
-              openPage(quran.progress!.page_number || 1, {
-                surahNumber: quran.progress!.surah_number,
-                ayahNumber: quran.progress!.ayah_number,
-              })
-            }
-            className="w-full min-h-[44px] rounded-[14px] border border-[#2d5843] bg-[#12261c]/90 hover:bg-[#173124] px-3.5 py-2 flex items-center justify-between gap-2 text-right transition-colors"
+            onClick={() => {
+              setActiveView('home');
+              window.scrollTo({ top: 0, behavior: 'smooth' });
+            }}
+            className="min-h-[46px] px-3 rounded-[12px] border border-[#2a4536] bg-[#14231b] hover:border-[#4b8667] text-[#e5f5ec] text-[14px] font-bold flex items-center gap-1.5 transition-colors"
           >
-            <div className="flex items-center gap-2 min-w-0">
-              <MapPin size={15} className="text-[#55c69a] shrink-0" />
-              <span className="text-[11px] font-semibold text-[#dbf3e3] truncate">
-                متابعة القراءة: صفحة {toArabicDigits(quran.progress.page_number)} —{' '}
-                {quran.progress.surah_name} (آية{' '}
-                {toArabicDigits(quran.progress.ayah_number)})
-              </span>
-            </div>
-            <span className="text-[10px] font-bold text-[#c9ad72] shrink-0">
-              متابعة
-            </span>
+            <ChevronRight size={18} className="text-[#55c69a]" />
+            <span>العودة</span>
           </button>
-        )}
-      </div>
 
-      {/* Sub-Section Navigation */}
-      <div className="grid grid-cols-[0.9fr_1.3fr_0.85fr_1.15fr] gap-1 bg-[#0e1411] border border-[#1f2c25] rounded-[16px] p-1">
-        {[
-          { id: 'reader' as const, label: 'المصحف', icon: <BookOpen size={14} /> },
-          { id: 'index' as const, label: 'السور والأجزاء', icon: <Compass size={14} /> },
-          { id: 'search' as const, label: 'البحث', icon: <Search size={14} /> },
-          {
-            id: 'saved' as const,
-            label:
-              quran.bookmarks.length > 0
-                ? `علاماتي (${toArabicDigits(quran.bookmarks.length)})`
-                : 'علاماتي',
-            icon: <BookMarked size={14} />,
-          },
-        ].map((tabItem) => {
-          const active = activeTab === tabItem.id;
-          return (
-            <button
-              key={tabItem.id}
-              type="button"
-              onClick={() => setActiveTab(tabItem.id)}
-              className={`min-h-[44px] rounded-[12px] text-[10.5px] font-semibold flex items-center justify-center gap-1 transition-colors whitespace-nowrap px-1 ${
-                active
-                  ? 'bg-[#1a3a2b] border border-[#3a7558] text-[#e5f5ec]'
-                  : 'text-[#8ea095] hover:text-[#e5ece7]'
-              }`}
-            >
-              {tabItem.icon}
-              <span>{tabItem.label}</span>
-            </button>
-          );
-        })}
-      </div>
-
-      {locatingPage && (
-        <div className="rounded-[12px] border border-[#3a311e] bg-[#15130d] px-3.5 py-2 flex items-center justify-center gap-2 text-[11px] text-[#e7ca88]">
-          <LoaderCircle size={14} className="animate-spin" />
-          <span>جاري فتح الصفحة المطلوبة في المصحف...</span>
+          <h2 className="text-[16px] font-bold text-[#f0d89d] truncate px-1">
+            {VIEW_TITLES[activeView]}
+          </h2>
         </div>
       )}
 
-      {/* Meta Loading / Error Guard for Index & Reader */}
+      {locatingPage && (
+        <div className="rounded-[14px] border border-[#3a311e] bg-[#15130d] px-4 py-3 flex items-center justify-center gap-2 text-[13px] font-semibold text-[#e7ca88]">
+          <LoaderCircle size={16} className="animate-spin" />
+          <span>جاري فتح المصحف الشريف...</span>
+        </div>
+      )}
+
+      {/* Meta Loading / Error Guard */}
       {quran.metaLoading && !quran.meta ? (
-        <div className="py-16 flex flex-col items-center justify-center gap-2.5 text-[#55c69a]">
-          <LoaderCircle size={24} className="animate-spin" />
-          <span className="text-[12px] text-[#9eb0a5]">
-            جاري تجهيز فهرس المصحف الشريف...
+        <div className="py-16 flex flex-col items-center justify-center gap-3 text-[#55c69a]">
+          <LoaderCircle size={28} className="animate-spin" />
+          <span className="text-[14px] text-[#9eb0a5]">
+            جاري تجهيز القرآن الكريم...
           </span>
         </div>
       ) : quran.metaError && !quran.meta ? (
-        <div className="rounded-[18px] border border-[#543034] bg-[#1c1113] p-5 text-center space-y-3">
-          <p className="text-[12px] text-[#eba0a0]">{quran.metaError}</p>
+        <div className="rounded-[20px] border border-[#543034] bg-[#1c1113] p-5 text-center space-y-3">
+          <p className="text-[14px] text-[#eba0a0]">{quran.metaError}</p>
           <button
             type="button"
             onClick={() => void quran.reloadMeta()}
-            className="min-h-[44px] px-5 rounded-[12px] bg-[#2a2315] border border-[#c9ad72] text-[#f0d89d] text-[12px] font-bold"
+            className="min-h-[48px] px-6 rounded-[14px] bg-[#2a2315] border border-[#c9ad72] text-[#f0d89d] text-[14px] font-bold"
           >
             إعادة التحميل
           </button>
@@ -343,7 +399,186 @@ export function QuranSection({
       ) : (
         quran.meta && (
           <>
-            {activeTab === 'reader' && (
+            {/* ==============================================================
+                SENIOR-FRIENDLY QURAN HOME (Calm Selection Screen)
+               ============================================================== */}
+            {activeView === 'home' && (
+              <div className="space-y-4">
+                {/* 1. Top Main Card: Resume Reading */}
+                <div className="rounded-[24px] border border-[#4c3e24] bg-[radial-gradient(circle_at_15%_15%,rgba(201,173,114,0.18),transparent_55%),linear-gradient(135deg,#17140d,#0b1310_72%)] p-5 space-y-4">
+                  <div className="flex items-center justify-between gap-3">
+                    <h1 className="font-amiri text-[30px] sm:text-[32px] font-bold text-[#f5f2e8] leading-snug">
+                      القرآن الكريم
+                    </h1>
+                    <span className="w-14 h-14 rounded-[18px] bg-[#211c11] border border-[#564628] text-[#c9ad72] grid place-items-center shrink-0">
+                      <BookOpen size={28} />
+                    </span>
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={handleResumeReading}
+                    className="w-full min-h-[60px] rounded-[16px] bg-gradient-to-l from-[#247656] to-[#3ca77a] hover:brightness-105 active:scale-[0.99] px-4 py-3 text-white text-center shadow-[0_12px_28px_rgba(29,118,88,0.34)] transition-all"
+                  >
+                    <span className="block text-[16px] sm:text-[17px] font-bold leading-snug">
+                      استكمال القراءة
+                    </span>
+                    <span className="block text-[13px] font-medium text-[#e4f9ee] mt-0.5">
+                      (متابعة من صفحة {toArabicDigits(resumePageNum)} -{' '}
+                      {resumeSurahName})
+                    </span>
+                  </button>
+                </div>
+
+                {/* 2. 4 Big Cards (2×2 Grid) */}
+                <div className="grid grid-cols-2 gap-3.5">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setActiveView('index');
+                      window.scrollTo({ top: 0, behavior: 'smooth' });
+                    }}
+                    className="min-h-[154px] rounded-[22px] border border-[#24382d] bg-gradient-to-b from-[#131d17] to-[#0c120f] hover:border-[#498766] active:scale-[0.98] p-4 flex flex-col items-center justify-center text-center gap-3 transition-all"
+                  >
+                    <span className="w-13 h-13 rounded-[16px] bg-[#1a3a2b] border border-[#346e52] text-[#55c69a] grid place-items-center">
+                      <BookOpen size={26} />
+                    </span>
+                    <div className="space-y-1">
+                      <b className="block text-[16px] font-bold text-[#f1f2ec] leading-snug">
+                        قراءة المصحف
+                      </b>
+                      <small className="block text-[12px] text-[#9eb0a5] leading-snug">
+                        تصفح السور والأجزاء
+                      </small>
+                    </div>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setActiveView('audio');
+                      window.scrollTo({ top: 0, behavior: 'smooth' });
+                    }}
+                    className="min-h-[154px] rounded-[22px] border border-[#3c3420] bg-gradient-to-b from-[#19160e] to-[#0e1210] hover:border-[#c9ad72]/70 active:scale-[0.98] p-4 flex flex-col items-center justify-center text-center gap-3 transition-all"
+                  >
+                    <span className="w-13 h-13 rounded-[16px] bg-[#251f12] border border-[#5a4a28] text-[#d9bd7e] grid place-items-center">
+                      <Headphones size={26} />
+                    </span>
+                    <div className="space-y-1">
+                      <b className="block text-[16px] font-bold text-[#f1f2ec] leading-snug">
+                        الاستماع للقرآن
+                      </b>
+                      <small className="block text-[12px] text-[#9eb0a5] leading-snug">
+                        بأصوات كبار المشايخ
+                      </small>
+                    </div>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setActiveView('saved');
+                      window.scrollTo({ top: 0, behavior: 'smooth' });
+                    }}
+                    className="min-h-[154px] rounded-[22px] border border-[#3c3420] bg-gradient-to-b from-[#18150e] to-[#0d1210] hover:border-[#c9ad72]/70 active:scale-[0.98] p-4 flex flex-col items-center justify-center text-center gap-3 transition-all"
+                  >
+                    <span className="w-13 h-13 rounded-[16px] bg-[#241e12] border border-[#564726] text-[#e7ca88] grid place-items-center">
+                      <Bookmark size={26} />
+                    </span>
+                    <div className="space-y-1">
+                      <b className="block text-[16px] font-bold text-[#f1f2ec] leading-snug">
+                        العلامات المرجعية
+                      </b>
+                      <small className="block text-[12px] text-[#9eb0a5] leading-snug">
+                        الصفحات والآيات المحفوظة
+                      </small>
+                    </div>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setActiveView('search');
+                      window.scrollTo({ top: 0, behavior: 'smooth' });
+                    }}
+                    className="min-h-[154px] rounded-[22px] border border-[#24382d] bg-gradient-to-b from-[#131d17] to-[#0c120f] hover:border-[#498766] active:scale-[0.98] p-4 flex flex-col items-center justify-center text-center gap-3 transition-all"
+                  >
+                    <span className="w-13 h-13 rounded-[16px] bg-[#183327] border border-[#2f5d47] text-[#66cf9e] grid place-items-center">
+                      <Search size={26} />
+                    </span>
+                    <div className="space-y-1">
+                      <b className="block text-[16px] font-bold text-[#f1f2ec] leading-snug">
+                        البحث في القرآن
+                      </b>
+                      <small className="block text-[12px] text-[#9eb0a5] leading-snug">
+                        ابحث عن آية أو كلمة
+                      </small>
+                    </div>
+                  </button>
+                </div>
+
+                {/* 3. Bottom Quick Access Card */}
+                <div className="rounded-[22px] border border-[#24352c] bg-[#0e1511] p-5 space-y-4">
+                  <h2 className="text-[17px] font-bold text-[#f4ead5]">
+                    الوصول السريع
+                  </h2>
+
+                  <div className="grid grid-cols-2 gap-3">
+                    <div className="space-y-1.5">
+                      <span className="block text-[13px] font-semibold text-[#b4c6bb]">
+                        اختر السورة
+                      </span>
+                      <CustomSelectSheet
+                        ariaLabel="اختر السورة"
+                        value={quickSurah}
+                        options={quran.meta.surahs.map((s) => ({
+                          value: String(s.number),
+                          label: s.name,
+                          subtitle: `سورة ${toArabicDigits(s.number)} • ${toArabicDigits(
+                            s.numberOfAyahs
+                          )} آية`,
+                        }))}
+                        onChange={(val) => void handleQuickSurahChange(val)}
+                        title="اختيار السورة"
+                        searchPlaceholder="ابحث باسم السورة..."
+                        triggerClassName="w-full min-h-[54px] px-3.5 rounded-[14px] border border-[#2c4035] bg-[#0a0f0c] text-[14px] font-bold text-[#f0d89d]"
+                      />
+                    </div>
+
+                    <div className="space-y-1.5">
+                      <span className="block text-[13px] font-semibold text-[#b4c6bb]">
+                        رقم الصفحة
+                      </span>
+                      <CustomSelectSheet
+                        ariaLabel="اختر رقم الصفحة"
+                        value={quickPage}
+                        options={pageDropdownOptions}
+                        onChange={(val) => {
+                          setQuickPage(val);
+                          setQuickTarget('page');
+                        }}
+                        title="اختيار رقم الصفحة"
+                        searchPlaceholder="ابحث برقم الصفحة (١ إلى ٦٠٤)..."
+                        triggerClassName="w-full min-h-[54px] px-3.5 rounded-[14px] border border-[#2c4035] bg-[#0a0f0c] text-[14px] font-bold text-[#f1f2ec]"
+                      />
+                    </div>
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={handleQuickStart}
+                    className="w-full min-h-[54px] rounded-[15px] bg-gradient-to-l from-[#247656] to-[#3ca77a] hover:brightness-105 active:scale-[0.99] text-white text-[16px] font-bold shadow-[0_10px_24px_rgba(29,118,88,0.3)] transition-all"
+                  >
+                    ابدأ القراءة الآن
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {/* ==============================================================
+                DEDICATED FULL-SCREEN MUSHAF READER
+               ============================================================== */}
+            {activeView === 'reader' && (
               <QuranReaderView
                 meta={quran.meta}
                 segment={segment}
@@ -355,25 +590,15 @@ export function QuranSection({
                 settings={quran.settings}
                 favoriteKeys={quran.favoriteKeys}
                 bookmarkMap={quran.bookmarkMap}
-                pageBookmarkCountMap={quran.pageBookmarkCountMap}
                 activeAudioAyah={audio.activeAyah}
                 isAudioPlaying={audio.isPlaying}
                 audioLoading={audio.audioLoading}
                 audioError={audio.audioError}
+                onExitReader={() => setActiveView(readerReturnView)}
                 onRetryLoad={() => void loadCurrentSegment()}
                 onNavigate={(m, v) => openSegment(m, v)}
-                onJumpToSurahPage={(surahNum) =>
-                  void locateAndOpenPage({ mode: 'surah', value: surahNum })
-                }
                 onSelectAyah={setSelectedAyah}
                 onUpdateSettings={handleUpdateSettings}
-                onAddBookmark={async (ayah, opts) => {
-                  await quran.addBookmark(ayah, opts);
-                  onNotifyToast(
-                    `تم حفظ العلامة المرجعية في صفحة ${toArabicDigits(ayah.page)}.`
-                  );
-                }}
-                onPlayContinuous={audio.playContinuousFromAyah}
                 onTogglePlayPause={() => void audio.togglePlayPause()}
                 onStopAudio={audio.stopAudio}
                 onAudioNext={audio.playNext}
@@ -381,26 +606,55 @@ export function QuranSection({
               />
             )}
 
-            {activeTab === 'index' && (
+            {activeView === 'index' && (
               <QuranIndexView
                 meta={quran.meta}
                 onOpenSegment={(m, v, hl) => openSegment(m, v, hl)}
-                onLocateAndOpenPage={(params) => void locateAndOpenPage(params)}
+                onLocateAndOpenPage={(params) =>
+                  void locateAndOpenPage(params, 'index')
+                }
               />
             )}
 
-            {activeTab === 'search' && (
+            {activeView === 'audio' && (
+              <QuranAudioView
+                meta={quran.meta}
+                settings={quran.settings}
+                defaultSurahNumber={quran.progress?.surah_number || 1}
+                activeAudioAyah={audio.activeAyah}
+                isAudioPlaying={audio.isPlaying}
+                audioLoading={audio.audioLoading}
+                audioError={audio.audioError}
+                onSelectReciter={(reciterId) =>
+                  handleUpdateSettings({ preferred_reciter: reciterId })
+                }
+                onLoadSurahAyahs={(surahNum) =>
+                  quran.readSegment('surah', surahNum, false)
+                }
+                onPlayContinuous={audio.playContinuousFromAyah}
+                onTogglePlayPause={() => void audio.togglePlayPause()}
+                onStopAudio={audio.stopAudio}
+                onAudioNext={audio.playNext}
+                onAudioPrev={audio.playPrev}
+                onOpenSurahReader={(surahNum) =>
+                  void locateAndOpenPage({ mode: 'surah', value: surahNum }, 'audio')
+                }
+                onNotifyToast={onNotifyToast}
+              />
+            )}
+
+            {activeView === 'search' && (
               <QuranSearchView onOpenMatch={openFromSearchMatch} />
             )}
 
-            {activeTab === 'saved' && (
+            {activeView === 'saved' && (
               <QuranSavedView
                 progress={quran.progress}
                 bookmarks={quran.bookmarks}
                 favorites={quran.favorites}
                 onOpenPageLocation={(pageNum, hl) => {
                   hasUserNavigatedRef.current = true;
-                  openPage(pageNum, hl);
+                  openPage(pageNum, hl, 'saved');
                 }}
                 onUpdateBookmark={async (id, patch) => {
                   await quran.updateBookmark(id, patch);
@@ -433,12 +687,14 @@ export function QuranSection({
       )}
 
       {/* Honest Source Attribution Footer */}
-      <footer className="rounded-[14px] border border-[#1d2822] bg-[#0b0f0d] px-3.5 py-2.5 text-center text-[10px] text-[#7c8e83] leading-[1.7]">
-        النص القرآني بالرسم العثماني الموثق (مصحف المدينة المنورة) • التفاسير
-        منقولة بأمانة من كتب الميسر والسعدي وابن كثير والطبري والقرطبي.
-      </footer>
+      {activeView !== 'reader' && (
+        <footer className="rounded-[14px] border border-[#1d2822] bg-[#0b0f0d] px-3.5 py-2.5 text-center text-[11px] text-[#7c8e83] leading-[1.7]">
+          النص القرآني بالرسم العثماني الموثق (مصحف المدينة المنورة) • التفاسير
+          منقولة بأمانة من كتب الميسر والسعدي وابن كثير والطبري والقرطبي.
+        </footer>
+      )}
 
-      {/* Ayah Detail & Tafsir Modal */}
+      {/* Ayah Tap Choices Modal (Tafsir / Audio / Bookmark) */}
       <AyahDetailModal
         ayah={selectedAyah}
         preferredTafsir={quran.settings.preferred_tafsir}
@@ -463,6 +719,10 @@ export function QuranSection({
           } else {
             void audio.playSingleAyah(ayah, segment?.ayahs || [ayah]);
           }
+        }}
+        onPlayContinuousFromAyah={(ayah) => {
+          const queue = segment?.ayahs || [ayah];
+          void audio.playContinuousFromAyah(ayah, queue);
         }}
         onToggleFavorite={async (ayah) => {
           const res = await quran.toggleFavoriteAyah(ayah);

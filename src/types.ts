@@ -882,4 +882,30 @@ export const ISLAMIC_TIMEZONE_OPTIONS: Array<{
   { value: 'America/New_York', labelAr: 'نيويورك / أمريكا (America/New_York)' },
 ];
 
+export type OnboardingSectionKey =
+  | 'quran'
+  | 'quiz'
+  | 'library'
+  | 'islamic_reminders'
+  | 'notifications'
+  | 'favorites'
+  | 'account';
+
+export const ONBOARDING_SECTION_KEYS: OnboardingSectionKey[] = [
+  'quran',
+  'quiz',
+  'library',
+  'islamic_reminders',
+  'notifications',
+  'favorites',
+  'account',
+];
+
+export interface UserOnboardingState {
+  version: number;
+  mainTourCompleted: boolean;
+  mainTourCompletedAt: string | null;
+  seenSections: Partial<Record<OnboardingSectionKey, string>>;
+  updatedAt: string | null;
+}
 
