@@ -20,6 +20,10 @@ import type {
   QuizAnswerResponse,
   QuranBookmark,
 } from '../types';
+import {
+  reconcileGamificationSummary,
+  saveGamificationSnapshot,
+} from './gamificationHelpers';
 
 export interface OfflineSyncStatus {
   pendingCount: number;
@@ -517,18 +521,17 @@ export async function applyOptimisticOfflinePoints(
   const currentPoints = existing?.points ?? 0;
   const nextPoints = Math.max(0, currentPoints + pointsDelta);
   const goalTarget = existing?.goal_target ?? 5000;
-  const goalPercent = Math.min(100, Math.round((nextPoints / goalTarget) * 100));
   const nowIso = new Date().toISOString();
 
-  const nextSummary: GamificationSummary = {
+  const nextSummary: GamificationSummary = reconcileGamificationSummary({
     points: nextPoints,
-    badge_title: existing?.badge_title || 'طالب علم مجتهد',
+    badge_title: existing?.badge_title || 'طالب علم',
     next_badge_title: existing?.next_badge_title ?? null,
-    points_to_next_badge: Math.max(0, (existing?.points_to_next_badge ?? 0) - pointsDelta),
-    progress_percent: existing?.progress_percent ?? 0,
+    points_to_next_badge: 0,
+    progress_percent: 0,
     goal_target: goalTarget,
-    goal_progress_percent: goalPercent,
-    points_to_goal: Math.max(0, goalTarget - nextPoints),
+    goal_progress_percent: 0,
+    points_to_goal: 0,
     goal_reached: nextPoints >= goalTarget,
     goal_5000_reached_at:
       existing?.goal_5000_reached_at ??
@@ -562,8 +565,9 @@ export async function applyOptimisticOfflinePoints(
         : existing?.transactions || [],
     leaderboard: existing?.leaderboard || [],
     source: existing?.source || 'server-store',
-  };
+  });
 
+  saveGamificationSnapshot(userId, nextSummary);
   await saveOfflineGamification(userId, nextSummary);
   return nextSummary;
 }

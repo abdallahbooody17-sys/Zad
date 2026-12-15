@@ -13,6 +13,7 @@ import {
   Compass,
   Feather,
   Flame,
+  Headphones,
   Heart,
   HeartHandshake,
   HelpCircle,
@@ -49,8 +50,10 @@ import { PWAInstallButton } from './components/PWAInstallButton';
 import { HomeBrandFooter } from './components/HomeBrandFooter';
 import { OnboardingTourModal } from './components/OnboardingTourModal';
 import { WelcomeModal } from './components/WelcomeModal';
+import { RareRecitationsView } from './components/RareRecitationsView';
 import { QuranSection } from './components/quran/QuranSection';
 import { QuizSection } from './components/quiz/QuizSection';
+import { RARE_RECITATIONS } from './data/rareRecitations';
 import { useOnboarding } from './hooks/useOnboarding';
 import { useWebPush } from './hooks/useWebPush';
 import { isSupabaseConfigured, supabase } from './lib/supabase';
@@ -60,6 +63,7 @@ import {
 } from './utils/notificationSound';
 import {
   clearOfflineSession,
+  idbCountSyncItems,
   idbGetKV,
   idbSetKV,
   loadOfflineContent,
@@ -79,6 +83,13 @@ import {
   enqueueOfflineMutation,
   triggerOfflineSync,
 } from './utils/offlineSync';
+import {
+  getGamificationStorageKey,
+  getVisualProgressPercent,
+  loadSavedGamificationSnapshot,
+  reconcileGamificationSummary,
+  saveGamificationSnapshot,
+} from './utils/gamificationHelpers';
 import {
   getLastPostReading,
   getLastQuranReading,
@@ -111,6 +122,7 @@ const TASBIH_PHRASES = [
 ];
 
 const LIBRARY_PAGE_SIZE = 6;
+const RARE_RECITATIONS_CATEGORY = 'تلاوات نادرة';
 
 const ARABIC_DIGITS = ['٠', '١', '٢', '٣', '٤', '٥', '٦', '٧', '٨', '٩'];
 function toArDigits(n: number): string {
@@ -224,6 +236,8 @@ export default function App() {
   const avatarInputRef = useRef<HTMLInputElement>(null);
   const knownNoticeIdsRef = useRef<Set<string>>(new Set());
   const noticesInitializedRef = useRef(false);
+  const knownPostIdsRef = useRef<Set<string>>(new Set());
+  const postsInitializedRef = useRef(false);
   const quizReqSeqRef = useRef(0);
   const quizMutationEpochRef = useRef(0);
   const gamificationReqSeqRef = useRef(0);
@@ -536,7 +550,8 @@ export default function App() {
   );
 
   const applyFetchedNotices = useCallback(
-    (incomingNotices: Notice[]) => {
+    (incomingNotices: Notice[]): boolean => {
+      let alerted = false;
       if (noticesInitializedRef.current) {
         const fresh = incomingNotices.filter(
           (n) => !knownNoticeIdsRef.current.has(n.id)
@@ -544,12 +559,39 @@ export default function App() {
         if (fresh.length > 0) {
           showToast(`إشعار جديد: ${fresh[0].title}`);
           playCalmNotificationSound();
+          alerted = true;
         }
       } else {
         noticesInitializedRef.current = true;
       }
       knownNoticeIdsRef.current = new Set(incomingNotices.map((n) => n.id));
       setNotices(incomingNotices);
+      return alerted;
+    },
+    [showToast]
+  );
+
+  const applyFetchedPosts = useCallback(
+    (incomingPosts: Post[], hasDb: boolean, alertIfNew: boolean) => {
+      const publishedCustom = incomingPosts.filter(
+        (p) => p.is_published !== false && !p.isSample
+      );
+      if (postsInitializedRef.current) {
+        if (alertIfNew) {
+          const fresh = publishedCustom.filter(
+            (p) => !knownPostIdsRef.current.has(p.id)
+          );
+          if (fresh.length > 0) {
+            showToast(`منشور جديد في ${fresh[0].category}: ${fresh[0].title}`);
+            playCalmNotificationSound();
+          }
+        }
+      } else if (incomingPosts.length > 0) {
+        postsInitializedRef.current = true;
+      }
+      knownPostIdsRef.current = new Set(publishedCustom.map((p) => p.id));
+      setPosts(incomingPosts);
+      setHasDatabasePosts(hasDb);
     },
     [showToast]
   );
@@ -571,8 +613,7 @@ export default function App() {
       if (postsLengthRef.current === 0) {
         const cached = await loadOfflineContent();
         if (cached && cached.posts.length > 0) {
-          setPosts(cached.posts);
-          setHasDatabasePosts(cached.hasDatabasePosts);
+          applyFetchedPosts(cached.posts, cached.hasDatabasePosts, false);
           applyFetchedNotices(cached.notices || []);
         }
       }
@@ -580,8 +621,7 @@ export default function App() {
       if (typeof navigator !== 'undefined' && !navigator.onLine) {
         const cached = await loadOfflineContent();
         if (cached && cached.posts.length > 0) {
-          setPosts(cached.posts);
-          setHasDatabasePosts(cached.hasDatabasePosts);
+          applyFetchedPosts(cached.posts, cached.hasDatabasePosts, false);
           applyFetchedNotices(cached.notices || []);
           return {
             ok: true,
@@ -663,11 +703,10 @@ export default function App() {
             };
             const list = payload.posts ?? [];
             const noticeList = payload.notices ?? [];
+            const alertedNotice = applyFetchedNotices(noticeList);
             if (list.length > 0 || postsLengthRef.current === 0) {
-              setPosts(list);
-              setHasDatabasePosts(list.length > 0);
+              applyFetchedPosts(list, list.length > 0, !alertedNotice && silent);
             }
-            applyFetchedNotices(noticeList);
             if (list.length > 0) {
               void saveOfflineContent({
                 posts: list,
@@ -724,9 +763,8 @@ export default function App() {
             typeof payload.hasDatabasePosts === 'boolean'
               ? payload.hasDatabasePosts
               : list.some((p) => !p.isSample);
-          setPosts(list);
-          setHasDatabasePosts(hasDb);
-          applyFetchedNotices(noticeList);
+          const alertedNotice = applyFetchedNotices(noticeList);
+          applyFetchedPosts(list, hasDb, !alertedNotice);
           if (list.length > 0) {
             void saveOfflineContent({
               posts: list,
@@ -764,13 +802,11 @@ export default function App() {
 
           if (!pErr) {
             const list = (postsData ?? []) as Post[];
-            setPosts(list);
-            setHasDatabasePosts(list.length > 0);
             const noticeList =
               !nErr && noticesData ? (noticesData as Notice[]) : [];
-            if (!nErr && noticesData) {
-              applyFetchedNotices(noticeList);
-            }
+            const alertedNotice =
+              !nErr && noticesData ? applyFetchedNotices(noticeList) : false;
+            applyFetchedPosts(list, list.length > 0, !alertedNotice);
             if (list.length > 0) {
               void saveOfflineContent({
                 posts: list,
@@ -793,8 +829,7 @@ export default function App() {
 
       const offlineFallback = await loadOfflineContent();
       if (offlineFallback && offlineFallback.posts.length > 0) {
-        setPosts(offlineFallback.posts);
-        setHasDatabasePosts(offlineFallback.hasDatabasePosts);
+        applyFetchedPosts(offlineFallback.posts, offlineFallback.hasDatabasePosts, false);
         applyFetchedNotices(offlineFallback.notices || []);
         return {
           ok: true,
@@ -811,7 +846,7 @@ export default function App() {
         error: 'تعذر الاتصال بالخادم لتحديث المحتوى.',
       };
     },
-    [applyFetchedNotices, showToast]
+    [applyFetchedNotices, applyFetchedPosts, showToast]
   );
 
   useEffect(() => {
@@ -1047,11 +1082,19 @@ export default function App() {
       const tabParam = parsed.searchParams.get('tab');
       const catParam = parsed.searchParams.get('category');
 
-      if (catParam && CATEGORIES.includes(catParam as 'الكل' | ContentCategory)) {
+      if (
+        catParam &&
+        (CATEGORIES.includes(catParam as 'الكل' | ContentCategory) ||
+          catParam === RARE_RECITATIONS_CATEGORY)
+      ) {
         setCategory(catParam);
       }
 
-      if (tabParam === 'quran') {
+      if (tabParam === 'rare-recitations') {
+        setShowNotificationSettings(false);
+        setCategory(RARE_RECITATIONS_CATEGORY);
+        setTab('المكتبة');
+      } else if (tabParam === 'quran') {
         setShowNotificationSettings(false);
         const sParam = Number(parsed.searchParams.get('surah') || 0);
         const aParam = Number(parsed.searchParams.get('ayah') || 0);
@@ -1294,6 +1337,8 @@ export default function App() {
     dailyQuizInFlightRef.current = null;
     noticesInitializedRef.current = false;
     knownNoticeIdsRef.current = new Set();
+    postsInitializedRef.current = false;
+    knownPostIdsRef.current = new Set();
     setTab('الرئيسية');
   }
 

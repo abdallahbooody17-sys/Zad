@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Award,
   BookOpen,
@@ -32,6 +32,10 @@ import {
   saveQuizNavigation,
   saveQuizSnapshot,
 } from '../../utils/quizStorage';
+import {
+  getVisualProgressPercent,
+  reconcileGamificationSummary,
+} from '../../utils/gamificationHelpers';
 
 interface QuizSectionProps {
   userId: string;
@@ -97,6 +101,8 @@ export const QuizSection: React.FC<QuizSectionProps> = ({
   );
 
   const submitting = submittingIndex !== null;
+  const feedbackRef = useRef<HTMLDivElement | null>(null);
+  const pendingScrollToFeedbackRef = useRef<string | null>(null);
 
   // Sync only when day changes, userId changes, or activeQuestionId is missing/invalid
   useEffect(() => {
@@ -161,6 +167,50 @@ export const QuizSection: React.FC<QuizSectionProps> = ({
     return daily.questions[activeIndex] ?? daily.questions[0];
   }, [daily, activeIndex]);
 
+  useEffect(() => {
+    if (
+      !currentQuestion ||
+      !currentQuestion.answered ||
+      pendingScrollToFeedbackRef.current !== currentQuestion.id
+    ) {
+      return;
+    }
+    pendingScrollToFeedbackRef.current = null;
+    let raf2 = 0;
+    const raf1 = window.requestAnimationFrame(() => {
+      raf2 = window.requestAnimationFrame(() => {
+        const el = feedbackRef.current;
+        if (!el) return;
+        const rect = el.getBoundingClientRect();
+        const headerClearance = 76;
+        const bottomNavClearance = 92;
+        const availableHeight =
+          window.innerHeight - headerClearance - bottomNavClearance;
+        const topTarget = window.scrollY + rect.top - headerClearance;
+        const bottomTarget =
+          window.scrollY + rect.bottom + bottomNavClearance - window.innerHeight;
+
+        let targetY = topTarget;
+        if (rect.height <= availableHeight) {
+          // Frame grading + explanation + Next button cleanly inside viewport
+          targetY = Math.round((bottomTarget + topTarget) / 2);
+          targetY = Math.max(bottomTarget, Math.min(topTarget, targetY));
+        } else {
+          // Keep Next button & lower explanation visible if block exceeds viewport height
+          targetY = Math.max(topTarget, bottomTarget);
+        }
+        window.scrollTo({
+          top: Math.max(0, targetY),
+          behavior: 'smooth',
+        });
+      });
+    });
+    return () => {
+      window.cancelAnimationFrame(raf1);
+      if (raf2) window.cancelAnimationFrame(raf2);
+    };
+  }, [currentQuestion]);
+
   if (loading && !daily) {
     return (
       <div className="rounded-[22px] border border-[#223029] bg-[#101613] p-8 flex flex-col items-center justify-center gap-3 text-center">
@@ -191,11 +241,16 @@ export const QuizSection: React.FC<QuizSectionProps> = ({
     );
   }
 
-  const totalPoints = summary?.points ?? 0;
-  const goalTarget = summary?.goal_target ?? 5000;
-  const goalPercent = summary?.goal_progress_percent ?? Math.min(100, Math.round((totalPoints / goalTarget) * 100));
-  const pointsToGoal = summary?.points_to_goal ?? Math.max(0, goalTarget - totalPoints);
-  const goalReached = summary?.goal_reached ?? totalPoints >= goalTarget;
+  const reconciledSummary = summary ? reconcileGamificationSummary(summary) : null;
+  const totalPoints = reconciledSummary?.points ?? 0;
+  const goalTarget = reconciledSummary?.goal_target ?? 5000;
+  const goalPercent =
+    reconciledSummary?.goal_progress_percent ??
+    (totalPoints > 0 ? Math.max(1, Math.min(99, Math.round((totalPoints / goalTarget) * 100))) : 0);
+  const goalBarWidth = getVisualProgressPercent(totalPoints, goalTarget);
+  const pointsToGoal =
+    reconciledSummary?.points_to_goal ?? Math.max(0, goalTarget - totalPoints);
+  const goalReached = reconciledSummary?.goal_reached ?? totalPoints >= goalTarget;
   const dailyPercent =
     daily.dailyTarget > 0
       ? Math.round((daily.answeredCount / daily.dailyTarget) * 100)
@@ -299,6 +354,7 @@ export const QuizSection: React.FC<QuizSectionProps> = ({
       },
     });
 
+    pendingScrollToFeedbackRef.current = submittedQuestionId;
     setActiveQuestionId(submittedQuestionId);
     if (dailyCompleted && !reviewMode) {
       setAwaitingCompletionSummary(true);
@@ -361,6 +417,7 @@ export const QuizSection: React.FC<QuizSectionProps> = ({
       }
 
       // Keep user on the exact answered question so they read grading, explanation, and reference
+      pendingScrollToFeedbackRef.current = submittedQuestionId;
       setActiveQuestionId(submittedQuestionId);
       if (data.dailyCompleted && !reviewMode) {
         setAwaitingCompletionSummary(true);
@@ -466,10 +523,10 @@ export const QuizSection: React.FC<QuizSectionProps> = ({
               {toAr(totalPoints)} / {toAr(goalTarget)} ({toAr(goalPercent)}%)
             </span>
           </div>
-          <div className="w-full h-2 rounded-full bg-[#060908] border border-[#252c22] overflow-hidden">
+          <div className="w-full h-2.5 rounded-full bg-[#060908] border border-[#252c22] overflow-hidden">
             <div
               className="h-full rounded-full bg-gradient-to-l from-[#c9ad72] to-[#e9cc84] transition-all duration-500"
-              style={{ width: `${goalPercent}%` }}
+              style={{ width: `${goalBarWidth}%` }}
             />
           </div>
           <div className="flex items-center justify-between text-[10px] text-[#90a096]">
@@ -737,7 +794,10 @@ export const QuizSection: React.FC<QuizSectionProps> = ({
 
             {/* التقييم الفوري + التفسير + سبب خطأ باقي الاختيارات + المرجع */}
             {currentQuestion.answered && (
-              <div className="pt-2 space-y-3 border-t border-[#1e2a23]">
+              <div
+                ref={feedbackRef}
+                className="pt-2 space-y-3 border-t border-[#1e2a23]"
+              >
                 <div
                   className={`rounded-[15px] border p-3.5 flex items-center justify-between gap-3 ${
                     currentQuestion.isCorrect

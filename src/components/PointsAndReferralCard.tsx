@@ -13,6 +13,11 @@ import {
   UserRound,
 } from 'lucide-react';
 import type { GamificationSummary } from '../types';
+import {
+  getNextBadgeThreshold,
+  getVisualProgressPercent,
+  reconcileGamificationSummary,
+} from '../utils/gamificationHelpers';
 
 interface PointsAndReferralCardProps {
   summary: GamificationSummary | null;
@@ -116,9 +121,17 @@ export const PointsAndReferralCard: React.FC<PointsAndReferralCardProps> = ({
     }
   }
 
+  const reconciled = reconcileGamificationSummary(summary);
+  const rankTarget = getNextBadgeThreshold(reconciled.points);
+  const rankBarWidth = rankTarget
+    ? getVisualProgressPercent(reconciled.points, rankTarget)
+    : 100;
+  const goalTarget = reconciled.goal_target ?? 5000;
+  const goalBarWidth = getVisualProgressPercent(reconciled.points, goalTarget);
+
   const displayedTx = showAllTx
-    ? summary.transactions
-    : summary.transactions.slice(0, 4);
+    ? reconciled.transactions
+    : reconciled.transactions.slice(0, 4);
 
   return (
     <div className="space-y-4">
@@ -134,14 +147,14 @@ export const PointsAndReferralCard: React.FC<PointsAndReferralCardProps> = ({
                 رصيد النقاط والرتبة
               </span>
               <h2 className="text-[17px] font-bold text-[#f1f2ec] mt-0.5">
-                {summary.badge_title}
+                {reconciled.badge_title}
               </h2>
             </div>
           </div>
 
           <div className="text-left shrink-0">
             <span className="block text-[22px] font-extrabold text-[#f0d89d] tabular-nums leading-none">
-              {summary.points}
+              {reconciled.points}
             </span>
             <small className="text-[10px] text-[#9eb0a5]">نقطة</small>
           </div>
@@ -149,45 +162,45 @@ export const PointsAndReferralCard: React.FC<PointsAndReferralCardProps> = ({
 
         {/* شريط التقدم للرتبة التالية */}
         <div className="space-y-1.5">
-          <div className="flex items-center justify-between text-[11px]">
+          <div className="flex items-center justify-between text-[11px] gap-2">
             <span className="text-[#a5b5ab]">
-              {summary.next_badge_title
-                ? `متبقي ${summary.points_to_next_badge} نقطة للوصول إلى «${summary.next_badge_title}»`
+              {reconciled.next_badge_title
+                ? `متبقي ${reconciled.points_to_next_badge} نقطة للوصول إلى «${reconciled.next_badge_title}»`
                 : 'وصلت إلى أعلى رتبة في المنصة ما شاء الله'}
             </span>
-            <span className="text-[#c9ad72] font-bold tabular-nums">
-              {summary.progress_percent}%
+            <span className="text-[#c9ad72] font-bold tabular-nums shrink-0">
+              {rankTarget ? `${reconciled.points} / ${rankTarget} (${reconciled.progress_percent}%)` : '100%'}
             </span>
           </div>
-          <div className="w-full h-2 rounded-full bg-[#090d0b] border border-[#222f28] overflow-hidden">
+          <div className="w-full h-2.5 rounded-full bg-[#090d0b] border border-[#222f28] overflow-hidden">
             <div
               className="h-full rounded-full bg-gradient-to-l from-[#c9ad72] to-[#55c69a] transition-all duration-500"
-              style={{ width: `${summary.progress_percent}%` }}
+              style={{ width: `${rankBarWidth}%` }}
             />
           </div>
         </div>
 
         {/* هدف 5000 نقطة */}
         <div className="rounded-[14px] border border-[#2d382d] bg-[#0b100e] p-3 space-y-1.5">
-          <div className="flex items-center justify-between text-[11px]">
+          <div className="flex items-center justify-between text-[11px] gap-2">
             <span className="flex items-center gap-1.5 text-[#f0d89d] font-semibold">
               <Target size={13} className="text-[#c9ad72]" />
-              <span>الهدف الكبير: {summary.goal_target ?? 5000} نقطة</span>
+              <span>الهدف الكبير: {goalTarget} نقطة</span>
             </span>
-            <span className="text-[#55c69a] font-bold tabular-nums">
-              {summary.points} / {summary.goal_target ?? 5000} ({summary.goal_progress_percent ?? 0}%)
+            <span className="text-[#55c69a] font-bold tabular-nums shrink-0">
+              {reconciled.points} / {goalTarget} ({reconciled.goal_progress_percent}%)
             </span>
           </div>
-          <div className="w-full h-2 rounded-full bg-[#060807] border border-[#222d26] overflow-hidden">
+          <div className="w-full h-2.5 rounded-full bg-[#060807] border border-[#222d26] overflow-hidden">
             <div
               className="h-full rounded-full bg-gradient-to-l from-[#e0bc66] to-[#55c69a] transition-all duration-500"
-              style={{ width: `${summary.goal_progress_percent ?? 0}%` }}
+              style={{ width: `${goalBarWidth}%` }}
             />
           </div>
           <p className="text-[10px] text-[#8d9d93]">
-            {summary.goal_reached
+            {reconciled.goal_reached
               ? 'مبارك! حققت هدف ٥٠٠٠ نقطة ويستمر رصيدك في الزيادة مع كل إنجاز.'
-              : `متبقي ${summary.points_to_goal ?? Math.max(0, 5000 - summary.points)} نقطة لتحقيق الهدف.`}
+              : `متبقي ${reconciled.points_to_goal} نقطة لتحقيق الهدف.`}
           </p>
         </div>
 

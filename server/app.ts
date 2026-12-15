@@ -1562,12 +1562,17 @@ export function createApiRouter(): express.Router {
                 (n) => (n as { is_published?: boolean }).is_published !== false
               )
             : [];
+          const store = getContentStore();
+          const fallbackNotices =
+            Array.isArray(store.notices) && store.notices.length > 0
+              ? store.notices
+              : DEFAULT_NOTICES;
 
           res.json({
             source: 'supabase',
             hasDatabasePosts: dbPosts.length > 0,
             posts: resolvedPosts,
-            notices: rawNotices.length > 0 ? rawNotices : DEFAULT_NOTICES,
+            notices: rawNotices.length > 0 ? rawNotices : fallbackNotices,
           });
           return;
         }
@@ -3170,12 +3175,13 @@ export function createApiRouter(): express.Router {
           const dbPosts = (posts ?? []) as StoredPost[];
           const merged = mergePostsWithStarterContent(dbPosts);
           const store = getContentStore();
+          const dbNotices = !nErr && Array.isArray(notices) ? notices : [];
           const resolvedNotices =
-            !nErr && Array.isArray(notices)
-              ? notices.length > 0
-                ? notices
-                : DEFAULT_NOTICES
-              : store.notices;
+            dbNotices.length > 0
+              ? dbNotices
+              : store.notices.length > 0
+              ? store.notices
+              : DEFAULT_NOTICES;
 
           res.json({
             source: 'supabase',

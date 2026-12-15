@@ -60,9 +60,12 @@ export function computeGoalProgress(points: number): {
 } {
   const safePoints = Math.max(0, Number(points) || 0);
   const reached = safePoints >= GOAL_POINTS_TARGET;
+  const rawPercent = Math.round((safePoints / GOAL_POINTS_TARGET) * 100);
   const percent = reached
     ? 100
-    : Math.max(0, Math.min(99, Math.round((safePoints / GOAL_POINTS_TARGET) * 100)));
+    : safePoints > 0
+    ? Math.max(1, Math.min(99, rawPercent))
+    : 0;
   return {
     goal_target: GOAL_POINTS_TARGET,
     goal_progress_percent: percent,
@@ -77,9 +80,10 @@ export function computeBadgeProgress(points: number): {
   points_to_next_badge: number;
   progress_percent: number;
 } {
+  const safePoints = Math.max(0, Number(points) || 0);
   let currentIdx = 0;
   for (let i = 0; i < BADGE_TIERS.length; i += 1) {
-    if (points >= BADGE_TIERS[i].min) currentIdx = i;
+    if (safePoints >= BADGE_TIERS[i].min) currentIdx = i;
   }
   const currentTier = BADGE_TIERS[currentIdx];
   const nextTier = BADGE_TIERS[currentIdx + 1] ?? null;
@@ -91,13 +95,13 @@ export function computeBadgeProgress(points: number): {
       progress_percent: 100,
     };
   }
-  const span = nextTier.min - currentTier.min;
-  const gained = points - currentTier.min;
-  const percent = Math.max(0, Math.min(100, Math.round((gained / span) * 100)));
+  const rawPercent = Math.round((safePoints / nextTier.min) * 100);
+  const percent =
+    safePoints > 0 ? Math.max(1, Math.min(99, rawPercent)) : 0;
   return {
     badge_title: currentTier.title,
     next_badge_title: nextTier.title,
-    points_to_next_badge: Math.max(0, nextTier.min - points),
+    points_to_next_badge: Math.max(0, nextTier.min - safePoints),
     progress_percent: percent,
   };
 }

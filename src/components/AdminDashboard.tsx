@@ -485,7 +485,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         setPushImageUrl('');
         setScheduleEnabled(false);
         setScheduledFor('');
-        await loadPushOverview();
+        await Promise.all([loadPushOverview(), onRefreshContent()]);
         return;
       }
 
