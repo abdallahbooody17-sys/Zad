@@ -16,6 +16,7 @@ import {
   type RareRecitationItem,
   type RareRecitationType,
 } from '../data/rareRecitations';
+import { pauseBackgroundSurahAudio } from '../utils/quranSurahPlayer';
 
 interface RareRecitationsViewProps {
   searchQuery: string;
@@ -119,7 +120,13 @@ export const RareRecitationsView: React.FC<RareRecitationsViewProps> = ({
     audio.addEventListener('loadedmetadata', handleLoadedMetadata);
     audio.addEventListener('error', handleError);
 
+    const handleSurahAudioPlay = () => {
+      audio.pause();
+    };
+    window.addEventListener('zad:surah-audio-play', handleSurahAudioPlay);
+
     return () => {
+      window.removeEventListener('zad:surah-audio-play', handleSurahAudioPlay);
       audio.pause();
       audio.src = '';
       audio.removeEventListener('playing', handlePlaying);
@@ -168,6 +175,7 @@ export const RareRecitationsView: React.FC<RareRecitationsViewProps> = ({
 
     if (shouldAutoPlayRef.current) {
       shouldAutoPlayRef.current = false;
+      pauseBackgroundSurahAudio();
       setIsBuffering(true);
       void audio.play().catch(() => {
         setIsBuffering(false);
@@ -195,6 +203,7 @@ export const RareRecitationsView: React.FC<RareRecitationsViewProps> = ({
       audio.src = activeTrack.audioUrl;
     }
     if (audio.paused) {
+      pauseBackgroundSurahAudio();
       setIsBuffering(true);
       setHasError(false);
       void audio.play().catch(() => {

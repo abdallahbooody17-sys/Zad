@@ -19,6 +19,7 @@ import type {
   QuranSearchMatch,
   QuranUserSettings,
 } from '../../types';
+import { pauseBackgroundSurahAudio } from '../../utils/quranSurahPlayer';
 import { CustomSelectSheet } from '../CustomSelectSheet';
 import { AyahDetailModal } from './AyahDetailModal';
 import { QuranAudioView } from './QuranAudioView';
@@ -28,12 +29,14 @@ import { QuranSavedView } from './QuranSavedView';
 import { QuranSearchView } from './QuranSearchView';
 import { toArabicDigits } from './QuranUtils';
 
-type QuranSectionView = 'home' | 'reader' | 'index' | 'audio' | 'saved' | 'search';
+export type QuranSectionView = 'home' | 'reader' | 'index' | 'audio' | 'saved' | 'search';
 
 interface QuranSectionProps {
   userKey: string;
   getAuthHeaders: () => Promise<Record<string, string>>;
   initialJump?: { surah: number; ayah?: number } | null;
+  openAudioNonce?: number;
+  onViewChange?: (view: QuranSectionView) => void;
   onNotifyToast: (msg: string) => void;
   onProgressSaved?: () => void;
 }
@@ -49,6 +52,8 @@ export function QuranSection({
   userKey,
   getAuthHeaders,
   initialJump,
+  openAudioNonce = 0,
+  onViewChange,
   onNotifyToast,
   onProgressSaved,
 }: QuranSectionProps) {
@@ -56,8 +61,34 @@ export function QuranSection({
   const audio = useQuranAudio(quran.settings.preferred_reciter);
 
   const [activeView, setActiveView] = useState<QuranSectionView>(
-    initialJump && initialJump.surah >= 1 ? 'reader' : 'home'
+    openAudioNonce > 0
+      ? 'audio'
+      : initialJump && initialJump.surah >= 1
+      ? 'reader'
+      : 'home'
   );
+  const lastAudioNonceRef = useRef(openAudioNonce);
+
+  useEffect(() => {
+    onViewChange?.(activeView);
+  }, [activeView, onViewChange]);
+
+  useEffect(() => {
+    if (openAudioNonce > 0 && openAudioNonce !== lastAudioNonceRef.current) {
+      lastAudioNonceRef.current = openAudioNonce;
+      setActiveView('audio');
+    }
+  }, [openAudioNonce]);
+
+  useEffect(() => {
+    const handleSurahPlay = () => {
+      audio.stopAudio();
+    };
+    window.addEventListener('zad:surah-audio-play', handleSurahPlay);
+    return () => {
+      window.removeEventListener('zad:surah-audio-play', handleSurahPlay);
+    };
+  }, [audio.stopAudio]);
   const [readerReturnView, setReaderReturnView] =
     useState<Exclude<QuranSectionView, 'reader'>>('home');
 
@@ -621,25 +652,9 @@ export function QuranSection({
                 meta={quran.meta}
                 settings={quran.settings}
                 defaultSurahNumber={quran.progress?.surah_number || 1}
-                activeAudioAyah={audio.activeAyah}
-                isAudioPlaying={audio.isPlaying}
-                audioLoading={audio.audioLoading}
-                audioError={audio.audioError}
                 onSelectReciter={(reciterId) =>
                   handleUpdateSettings({ preferred_reciter: reciterId })
                 }
-                onLoadSurahAyahs={(surahNum) =>
-                  quran.readSegment('surah', surahNum, false)
-                }
-                onPlayContinuous={audio.playContinuousFromAyah}
-                onTogglePlayPause={() => void audio.togglePlayPause()}
-                onStopAudio={audio.stopAudio}
-                onAudioNext={audio.playNext}
-                onAudioPrev={audio.playPrev}
-                onOpenSurahReader={(surahNum) =>
-                  void locateAndOpenPage({ mode: 'surah', value: surahNum }, 'audio')
-                }
-                onNotifyToast={onNotifyToast}
               />
             )}
 
@@ -717,10 +732,12 @@ export function QuranSection({
           if (audio.activeAyah?.number === ayah.number && audio.isPlaying) {
             void audio.togglePlayPause();
           } else {
+            pauseBackgroundSurahAudio();
             void audio.playSingleAyah(ayah, segment?.ayahs || [ayah]);
           }
         }}
         onPlayContinuousFromAyah={(ayah) => {
+          pauseBackgroundSurahAudio();
           const queue = segment?.ayahs || [ayah];
           void audio.playContinuousFromAyah(ayah, queue);
         }}

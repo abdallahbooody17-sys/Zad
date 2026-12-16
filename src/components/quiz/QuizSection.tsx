@@ -91,8 +91,12 @@ export const QuizSection: React.FC<QuizSectionProps> = ({
   const [lastSyncedDay, setLastSyncedDay] = useState<string | null>(
     () => daily?.dayDate ?? null
   );
-  const [submittingIndex, setSubmittingIndex] = useState<0 | 1 | 2 | 3 | null>(null);
-  const [submitError, setSubmitError] = useState<string | null>(null);
+  const [pendingOptionById, setPendingOptionById] = useState<
+    Record<string, 0 | 1 | 2 | 3>
+  >({});
+  const [errorById, setErrorById] = useState<
+    Record<string, { message: string; selectedIndex: 0 | 1 | 2 | 3 }>
+  >({});
   const [reviewMode, setReviewMode] = useState(
     () => Boolean(initialNav?.reviewMode)
   );
@@ -100,9 +104,64 @@ export const QuizSection: React.FC<QuizSectionProps> = ({
     () => Boolean(initialNav?.awaitingCompletionSummary)
   );
 
-  const submitting = submittingIndex !== null;
   const feedbackRef = useRef<HTMLDivElement | null>(null);
   const pendingScrollToFeedbackRef = useRef<string | null>(null);
+  const activeQuestionIdRef = useRef<string | null>(activeQuestionId);
+  activeQuestionIdRef.current = activeQuestionId;
+  const mountedRef = useRef(true);
+  const requestCounterRef = useRef(0);
+  const inFlightRef = useRef<
+    Map<
+      string,
+      {
+        requestId: number;
+        controller: AbortController;
+        timerId: number | null;
+        timedOut: boolean;
+      }
+    >
+  >(new Map());
+
+  const abortPendingForQuestion = (questionId: string | null | undefined) => {
+    if (!questionId) return;
+    const entry = inFlightRef.current.get(questionId);
+    if (entry) {
+      if (entry.timerId !== null) {
+        window.clearTimeout(entry.timerId);
+      }
+      inFlightRef.current.delete(questionId);
+      try {
+        entry.controller.abort();
+      } catch {
+        // Ignore abort errors
+      }
+    }
+    setPendingOptionById((prev) => {
+      if (!(questionId in prev)) return prev;
+      const next = { ...prev };
+      delete next[questionId];
+      return next;
+    });
+  };
+
+  useEffect(() => {
+    mountedRef.current = true;
+    const inFlightMap = inFlightRef.current;
+    return () => {
+      mountedRef.current = false;
+      for (const entry of inFlightMap.values()) {
+        if (entry.timerId !== null) {
+          window.clearTimeout(entry.timerId);
+        }
+        try {
+          entry.controller.abort();
+        } catch {
+          // Ignore abort errors
+        }
+      }
+      inFlightMap.clear();
+    };
+  }, []);
 
   // Sync only when day changes, userId changes, or activeQuestionId is missing/invalid
   useEffect(() => {
@@ -116,9 +175,12 @@ export const QuizSection: React.FC<QuizSectionProps> = ({
       const savedNav = loadSavedQuizNavigation(userId, daily.dayDate);
       setLastSyncedDay(daily.dayDate);
       if (dayChanged) {
+        for (const qid of Array.from(inFlightRef.current.keys())) {
+          abortPendingForQuestion(qid);
+        }
         setReviewMode(Boolean(savedNav?.reviewMode));
         setAwaitingCompletionSummary(Boolean(savedNav?.awaitingCompletionSummary));
-        setSubmitError(null);
+        setErrorById({});
       }
       if (
         savedNav?.activeQuestionId &&
@@ -258,10 +320,18 @@ export const QuizSection: React.FC<QuizSectionProps> = ({
 
   async function tryOfflineAnswer(
     submittedQuestionId: string,
-    selectedIndex: 0 | 1 | 2 | 3
+    selectedIndex: 0 | 1 | 2 | 3,
+    requestId?: number
   ): Promise<boolean> {
     if (!daily) return false;
     const pack = await loadOfflineQuizPack(userId, daily.dayDate);
+    if (!mountedRef.current) return false;
+    if (requestId !== undefined) {
+      const entry = inFlightRef.current.get(submittedQuestionId);
+      if (!entry || entry.requestId !== requestId) return false;
+    }
+    if (activeQuestionIdRef.current !== submittedQuestionId) return false;
+
     const packItem = pack?.items?.[submittedQuestionId];
     if (!packItem) return false;
 
@@ -330,15 +400,18 @@ export const QuizSection: React.FC<QuizSectionProps> = ({
     };
 
     const prevPoints = summary?.points ?? 0;
-    const goalTarget = summary?.goal_target ?? 5000;
+    const summaryGoalTarget = summary?.goal_target ?? 5000;
     const nextSummary = await applyOptimisticOfflinePoints(
       userId,
       pointsAwarded,
       isCorrect ? 'إجابة صحيحة في اختبر دينك' : 'مشاركة في اختبر دينك',
       'quiz_answer'
     );
+    if (!mountedRef.current || activeQuestionIdRef.current !== submittedQuestionId) {
+      return false;
+    }
     const goalJustReached =
-      prevPoints < goalTarget && nextSummary.points >= goalTarget;
+      prevPoints < summaryGoalTarget && nextSummary.points >= summaryGoalTarget;
 
     await saveOfflineDailyQuiz(userId, nextDaily);
     saveQuizSnapshot(userId, nextDaily);
@@ -355,7 +428,6 @@ export const QuizSection: React.FC<QuizSectionProps> = ({
     });
 
     pendingScrollToFeedbackRef.current = submittedQuestionId;
-    setActiveQuestionId(submittedQuestionId);
     if (dailyCompleted && !reviewMode) {
       setAwaitingCompletionSummary(true);
     }
@@ -372,26 +444,70 @@ export const QuizSection: React.FC<QuizSectionProps> = ({
   }
 
   async function handleSelectOption(selectedIndex: 0 | 1 | 2 | 3) {
-    if (!currentQuestion || currentQuestion.answered || submitting) return;
-    setSubmittingIndex(selectedIndex);
-    setSubmitError(null);
+    if (!currentQuestion || currentQuestion.answered) return;
     const submittedQuestionId = currentQuestion.id;
+    if (inFlightRef.current.has(submittedQuestionId)) return;
+
+    const controller = new AbortController();
+    const requestId = ++requestCounterRef.current;
+    const entry = {
+      requestId,
+      controller,
+      timerId: null as number | null,
+      timedOut: false,
+    };
+    entry.timerId = window.setTimeout(() => {
+      entry.timedOut = true;
+      try {
+        controller.abort();
+      } catch {
+        // Ignore abort errors
+      }
+    }, 12_000);
+    inFlightRef.current.set(submittedQuestionId, entry);
+
+    setPendingOptionById((prev) => ({
+      ...prev,
+      [submittedQuestionId]: selectedIndex,
+    }));
+    setErrorById((prev) => {
+      if (!(submittedQuestionId in prev)) return prev;
+      const next = { ...prev };
+      delete next[submittedQuestionId];
+      return next;
+    });
+
+    const isStillCurrent = () =>
+      mountedRef.current &&
+      inFlightRef.current.get(submittedQuestionId)?.requestId === requestId &&
+      activeQuestionIdRef.current === submittedQuestionId;
+
     try {
       if (typeof navigator !== 'undefined' && !navigator.onLine) {
-        const handled = await tryOfflineAnswer(submittedQuestionId, selectedIndex);
-        if (!handled) {
+        const handled = await tryOfflineAnswer(
+          submittedQuestionId,
+          selectedIndex,
+          requestId
+        );
+        if (!handled && isStillCurrent()) {
           const msg =
             'أنت بدون اتصال ولم تُحفظ حزمة التصحيح المحلية لهذا السؤال بعد.';
-          setSubmitError(msg);
+          setErrorById((prev) => ({
+            ...prev,
+            [submittedQuestionId]: { message: msg, selectedIndex },
+          }));
           onNotifyToast(msg);
         }
         return;
       }
 
       const headers = await getAuthHeaders();
+      if (!isStillCurrent()) return;
+
       const res = await fetch('/api/quiz/answer', {
         method: 'POST',
         credentials: 'same-origin',
+        signal: controller.signal,
         headers: {
           'Content-Type': 'application/json',
           ...headers,
@@ -401,24 +517,34 @@ export const QuizSection: React.FC<QuizSectionProps> = ({
           selectedIndex,
         }),
       });
+      if (!isStillCurrent()) return;
+
       if (res.status >= 500) {
-        const handled = await tryOfflineAnswer(submittedQuestionId, selectedIndex);
+        const handled = await tryOfflineAnswer(
+          submittedQuestionId,
+          selectedIndex,
+          requestId
+        );
         if (handled) return;
       }
       const data = (await res.json().catch(() => ({}))) as
         | QuizAnswerResponse
         | { error?: string };
 
+      if (!isStillCurrent()) return;
+
       if (!res.ok || !('ok' in data) || !data.ok) {
-        const msg = ('error' in data && data.error) || 'تعذر تسجيل الإجابة.';
-        setSubmitError(msg);
+        const msg = ('error' in data && data.error) || 'تعذر تصحيح الإجابة، حاول مرة أخرى.';
+        setErrorById((prev) => ({
+          ...prev,
+          [submittedQuestionId]: { message: msg, selectedIndex },
+        }));
         onNotifyToast(msg);
         return;
       }
 
-      // Keep user on the exact answered question so they read grading, explanation, and reference
+      // Apply grading strictly for the active question without ever hijacking other questions
       pendingScrollToFeedbackRef.current = submittedQuestionId;
-      setActiveQuestionId(submittedQuestionId);
       if (data.dailyCompleted && !reviewMode) {
         setAwaitingCompletionSummary(true);
       }
@@ -430,20 +556,64 @@ export const QuizSection: React.FC<QuizSectionProps> = ({
         onNotifyToast(`إجابة صحيحة! +${toAr(data.pointsAwarded)} نقاط`);
       }
     } catch {
-      const handled = await tryOfflineAnswer(submittedQuestionId, selectedIndex);
-      if (!handled) {
-        const msg = 'تعذر الاتصال بالخادم، يرجى المحاولة مرة أخرى.';
-        setSubmitError(msg);
+      const currentEntry = inFlightRef.current.get(submittedQuestionId);
+      const userLeftQuestion =
+        !mountedRef.current ||
+        !currentEntry ||
+        currentEntry.requestId !== requestId ||
+        activeQuestionIdRef.current !== submittedQuestionId ||
+        (controller.signal.aborted && !currentEntry.timedOut);
+
+      if (userLeftQuestion) return;
+
+      const handled = await tryOfflineAnswer(
+        submittedQuestionId,
+        selectedIndex,
+        requestId
+      );
+      if (!handled && isStillCurrent()) {
+        const msg = currentEntry.timedOut
+          ? 'استغرق تصحيح السؤال وقتاً أطول من المعتاد. اضغط «إعادة المحاولة».'
+          : 'تعذر الاتصال بالخادم، يرجى الضغط على «إعادة المحاولة».';
+        setErrorById((prev) => ({
+          ...prev,
+          [submittedQuestionId]: { message: msg, selectedIndex },
+        }));
         onNotifyToast(msg);
       }
     } finally {
-      setSubmittingIndex(null);
+      if (entry.timerId !== null) {
+        window.clearTimeout(entry.timerId);
+      }
+      const latest = inFlightRef.current.get(submittedQuestionId);
+      if (latest && latest.requestId === requestId) {
+        inFlightRef.current.delete(submittedQuestionId);
+      }
+      if (mountedRef.current) {
+        setPendingOptionById((prev) => {
+          if (prev[submittedQuestionId] === undefined) return prev;
+          if (latest && latest.requestId !== requestId) return prev;
+          const next = { ...prev };
+          delete next[submittedQuestionId];
+          return next;
+        });
+      }
     }
+  }
+
+  function navigateToQuestion(nextQuestionId: string | null) {
+    if (currentQuestion?.id && currentQuestion.id !== nextQuestionId) {
+      abortPendingForQuestion(currentQuestion.id);
+    }
+    activeQuestionIdRef.current = nextQuestionId;
+    setActiveQuestionId(nextQuestionId);
   }
 
   function handleNextQuestion() {
     if (!daily) return;
-    setSubmitError(null);
+    if (currentQuestion?.id) {
+      abortPendingForQuestion(currentQuestion.id);
+    }
 
     if (daily.status === 'completed' && awaitingCompletionSummary) {
       setAwaitingCompletionSummary(false);
@@ -456,14 +626,14 @@ export const QuizSection: React.FC<QuizSectionProps> = ({
 
     if (activeIndex + 1 < daily.questions.length) {
       const nextQ = daily.questions[activeIndex + 1];
-      if (nextQ) setActiveQuestionId(nextQ.id);
+      if (nextQ) navigateToQuestion(nextQ.id);
       window.scrollTo({ top: 0, behavior: 'smooth' });
       return;
     }
 
     const nextUnanswered = daily.questions.find((q) => !q.answered);
     if (nextUnanswered) {
-      setActiveQuestionId(nextUnanswered.id);
+      navigateToQuestion(nextUnanswered.id);
       window.scrollTo({ top: 0, behavior: 'smooth' });
     } else {
       setReviewMode(false);
@@ -601,7 +771,7 @@ export const QuizSection: React.FC<QuizSectionProps> = ({
               type="button"
               onClick={() => {
                 setAwaitingCompletionSummary(false);
-                setActiveQuestionId(daily.questions[0]?.id ?? null);
+                navigateToQuestion(daily.questions[0]?.id ?? null);
                 setReviewMode(true);
               }}
               className="w-full min-h-[46px] rounded-[13px] border border-[#32664b] bg-[#162f23] text-[#a5e1bd] text-[12px] font-bold flex items-center justify-center gap-2"
@@ -632,8 +802,7 @@ export const QuizSection: React.FC<QuizSectionProps> = ({
                 disabled={activeIndex <= 0}
                 onClick={() => {
                   const prevQ = daily.questions[Math.max(0, activeIndex - 1)];
-                  if (prevQ) setActiveQuestionId(prevQ.id);
-                  setSubmitError(null);
+                  if (prevQ) navigateToQuestion(prevQ.id);
                 }}
                 className="min-h-[36px] px-2.5 rounded-[10px] border border-[#24322b] bg-[#121915] text-[#c7d3cb] text-[11px] font-semibold flex items-center gap-1 disabled:opacity-40"
               >
@@ -649,6 +818,7 @@ export const QuizSection: React.FC<QuizSectionProps> = ({
                   <button
                     type="button"
                     onClick={() => {
+                      abortPendingForQuestion(currentQuestion.id);
                       setAwaitingCompletionSummary(false);
                       setReviewMode(false);
                     }}
@@ -667,8 +837,7 @@ export const QuizSection: React.FC<QuizSectionProps> = ({
                     daily.questions[
                       Math.min(daily.questions.length - 1, activeIndex + 1)
                     ];
-                  if (nextQ) setActiveQuestionId(nextQ.id);
-                  setSubmitError(null);
+                  if (nextQ) navigateToQuestion(nextQ.id);
                 }}
                 className="min-h-[36px] px-2.5 rounded-[10px] border border-[#24322b] bg-[#121915] text-[#c7d3cb] text-[11px] font-semibold flex items-center gap-1 disabled:opacity-40"
               >
@@ -694,10 +863,7 @@ export const QuizSection: React.FC<QuizSectionProps> = ({
                   <button
                     key={qItem.id}
                     type="button"
-                    onClick={() => {
-                      setActiveQuestionId(qItem.id);
-                      setSubmitError(null);
-                    }}
+                    onClick={() => navigateToQuestion(qItem.id)}
                     className={`min-w-[28px] h-7 px-1.5 rounded-[8px] border text-[10px] font-bold tabular-nums shrink-0 transition-colors ${pillStyle}`}
                   >
                     {toAr(idx + 1)}
@@ -722,75 +888,93 @@ export const QuizSection: React.FC<QuizSectionProps> = ({
               {currentQuestion.question}
             </h2>
 
-            <div className="space-y-2.5">
-              {currentQuestion.options.map((optText, idx) => {
-                const optionIdx = idx as 0 | 1 | 2 | 3;
-                const isAnswered = currentQuestion.answered;
-                const isCorrectOption =
-                  isAnswered && currentQuestion.correctIndex === optionIdx;
-                const isSelectedWrong =
-                  isAnswered &&
-                  currentQuestion.selectedIndex === optionIdx &&
-                  !isCorrectOption;
+            {(() => {
+              const currentPendingOpt = pendingOptionById[currentQuestion.id];
+              const isCurrentSubmitting = currentPendingOpt !== undefined;
+              const currentError = errorById[currentQuestion.id];
+              return (
+                <>
+                  <div className="space-y-2.5">
+                    {currentQuestion.options.map((optText, idx) => {
+                      const optionIdx = idx as 0 | 1 | 2 | 3;
+                      const isAnswered = currentQuestion.answered;
+                      const isCorrectOption =
+                        isAnswered && currentQuestion.correctIndex === optionIdx;
+                      const isSelectedWrong =
+                        isAnswered &&
+                        currentQuestion.selectedIndex === optionIdx &&
+                        !isCorrectOption;
 
-                let btnStyle =
-                  'border-[#23322a] bg-[#0b100e] text-[#e7ede8] hover:border-[#3c6f56] hover:bg-[#111c16]';
-                if (isCorrectOption) {
-                  btnStyle =
-                    'border-[#48a87b] bg-[#153124] text-[#dff6e9] shadow-[0_0_0_1px_rgba(85,198,154,0.28)]';
-                } else if (isSelectedWrong) {
-                  btnStyle = 'border-[#a5454b] bg-[#251315] text-[#f4c6c8]';
-                } else if (isAnswered) {
-                  btnStyle = 'border-[#1b241f] bg-[#090d0b] text-[#7c8a81] opacity-80';
-                }
+                      let btnStyle =
+                        'border-[#23322a] bg-[#0b100e] text-[#e7ede8] hover:border-[#3c6f56] hover:bg-[#111c16]';
+                      if (isCorrectOption) {
+                        btnStyle =
+                          'border-[#48a87b] bg-[#153124] text-[#dff6e9] shadow-[0_0_0_1px_rgba(85,198,154,0.28)]';
+                      } else if (isSelectedWrong) {
+                        btnStyle = 'border-[#a5454b] bg-[#251315] text-[#f4c6c8]';
+                      } else if (isAnswered) {
+                        btnStyle = 'border-[#1b241f] bg-[#090d0b] text-[#7c8a81] opacity-80';
+                      }
 
-                return (
-                  <button
-                    key={optionIdx}
-                    type="button"
-                    disabled={isAnswered || submitting}
-                    onClick={() => void handleSelectOption(optionIdx)}
-                    className={`w-full min-h-[52px] rounded-[14px] border px-3.5 py-3 text-right flex items-center justify-between gap-3 transition-all ${btnStyle}`}
-                  >
-                    <div className="flex items-center gap-3 min-w-0">
-                      <span
-                        className={`w-7 h-7 rounded-[9px] text-[12px] font-bold grid place-items-center shrink-0 border ${
-                          isCorrectOption
-                            ? 'bg-[#247656] border-[#55c69a] text-white'
-                            : isSelectedWrong
-                            ? 'bg-[#7d2e33] border-[#c45b61] text-white'
-                            : 'bg-[#141c18] border-[#26352d] text-[#c9ad72]'
-                        }`}
+                      return (
+                        <button
+                          key={optionIdx}
+                          type="button"
+                          disabled={isAnswered || isCurrentSubmitting}
+                          onClick={() => void handleSelectOption(optionIdx)}
+                          className={`w-full min-h-[52px] rounded-[14px] border px-3.5 py-3 text-right flex items-center justify-between gap-3 transition-all ${btnStyle}`}
+                        >
+                          <div className="flex items-center gap-3 min-w-0">
+                            <span
+                              className={`w-7 h-7 rounded-[9px] text-[12px] font-bold grid place-items-center shrink-0 border ${
+                                isCorrectOption
+                                  ? 'bg-[#247656] border-[#55c69a] text-white'
+                                  : isSelectedWrong
+                                  ? 'bg-[#7d2e33] border-[#c45b61] text-white'
+                                  : 'bg-[#141c18] border-[#26352d] text-[#c9ad72]'
+                              }`}
+                            >
+                              {OPTION_LETTERS[optionIdx]}
+                            </span>
+                            <span className="text-[13px] font-medium leading-[1.6]">
+                              {optText}
+                            </span>
+                          </div>
+
+                          {currentPendingOpt === optionIdx && !isAnswered && (
+                            <LoaderCircle
+                              size={16}
+                              className="animate-spin text-[#55c69a] shrink-0"
+                            />
+                          )}
+                          {isCorrectOption && (
+                            <CheckCircle2 size={18} className="text-[#55c69a] shrink-0" />
+                          )}
+                          {isSelectedWrong && (
+                            <XCircle size={18} className="text-[#e07a7a] shrink-0" />
+                          )}
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  {currentError && !currentQuestion.answered && (
+                    <div className="rounded-[12px] border border-[#633034] bg-[#221214] px-3 py-2.5 flex items-center justify-between gap-3 text-[11px] text-[#f3c6c8]">
+                      <span className="leading-[1.6]">{currentError.message}</span>
+                      <button
+                        type="button"
+                        disabled={isCurrentSubmitting}
+                        onClick={() => void handleSelectOption(currentError.selectedIndex)}
+                        className="shrink-0 min-h-[34px] px-3 rounded-[9px] bg-[#3b1c20] border border-[#7d3b42] text-[#fde2e3] font-bold inline-flex items-center gap-1.5 hover:bg-[#4a2227] disabled:opacity-50"
                       >
-                        {OPTION_LETTERS[optionIdx]}
-                      </span>
-                      <span className="text-[13px] font-medium leading-[1.6]">
-                        {optText}
-                      </span>
+                        <RotateCcw size={13} />
+                        <span>إعادة المحاولة</span>
+                      </button>
                     </div>
-
-                    {submittingIndex === optionIdx && !isAnswered && (
-                      <LoaderCircle
-                        size={16}
-                        className="animate-spin text-[#55c69a] shrink-0"
-                      />
-                    )}
-                    {isCorrectOption && (
-                      <CheckCircle2 size={18} className="text-[#55c69a] shrink-0" />
-                    )}
-                    {isSelectedWrong && (
-                      <XCircle size={18} className="text-[#e07a7a] shrink-0" />
-                    )}
-                  </button>
-                );
-              })}
-            </div>
-
-            {submitError && !currentQuestion.answered && (
-              <div className="rounded-[12px] border border-[#633034] bg-[#221214] px-3 py-2 text-[11px] text-[#f3c6c8]">
-                {submitError}
-              </div>
-            )}
+                  )}
+                </>
+              );
+            })()}
 
             {/* التقييم الفوري + التفسير + سبب خطأ باقي الاختيارات + المرجع */}
             {currentQuestion.answered && (

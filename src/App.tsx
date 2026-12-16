@@ -21,7 +21,10 @@ import {
   LoaderCircle,
   LogOut,
   Moon,
+  Pause,
+  Play,
   RotateCcw,
+  RotateCw,
   ScrollText,
   Search,
   Settings,
@@ -51,12 +54,16 @@ import { HomeBrandFooter } from './components/HomeBrandFooter';
 import { OnboardingTourModal } from './components/OnboardingTourModal';
 import { WelcomeModal } from './components/WelcomeModal';
 import { RareRecitationsView } from './components/RareRecitationsView';
-import { QuranSection } from './components/quran/QuranSection';
+import {
+  QuranSection,
+  type QuranSectionView,
+} from './components/quran/QuranSection';
 import { QuizSection } from './components/quiz/QuizSection';
 import { RARE_RECITATIONS } from './data/rareRecitations';
 import { useOnboarding } from './hooks/useOnboarding';
 import { useWebPush } from './hooks/useWebPush';
 import { isSupabaseConfigured, supabase } from './lib/supabase';
+import { useSurahAudioPlayer } from './utils/quranSurahPlayer';
 import {
   initNotificationSoundUnlock,
   playCalmNotificationSound,
@@ -127,6 +134,23 @@ const RARE_RECITATIONS_CATEGORY = 'تلاوات نادرة';
 const ARABIC_DIGITS = ['٠', '١', '٢', '٣', '٤', '٥', '٦', '٧', '٨', '٩'];
 function toArDigits(n: number): string {
   return String(n).replace(/\d/g, (d) => ARABIC_DIGITS[Number(d)] ?? d);
+}
+
+function dedupeSortNotices(list: Notice[]): Notice[] {
+  const map = new Map<string, Notice>();
+  for (const item of list) {
+    if (!item || typeof item.id !== 'string' || !item.id.trim()) continue;
+    const existing = map.get(item.id);
+    if (!existing || (!item.isSample && existing.isSample)) {
+      map.set(item.id, item);
+    }
+  }
+  return Array.from(map.values()).sort((a, b) => {
+    const ta = new Date(a.created_at || 0).getTime();
+    const tb = new Date(b.created_at || 0).getTime();
+    if (tb !== ta) return tb - ta;
+    return b.id.localeCompare(a.id);
+  });
 }
 
 function getLibraryCategoryMeta(cat: ContentCategory): {
@@ -230,12 +254,19 @@ export default function App() {
     surah: number;
     ayah?: number;
   } | null>(null);
+  const [quranOpenAudioNonce, setQuranOpenAudioNonce] = useState(0);
+  const [quranActiveView, setQuranActiveView] = useState<QuranSectionView>('home');
+  const surahPlayer = useSurahAudioPlayer();
 
   const authSourceRef = useRef<'none' | 'supabase' | 'member-cookie' | 'admin-cookie'>('none');
   const explicitSignOutRef = useRef(false);
   const avatarInputRef = useRef<HTMLInputElement>(null);
   const knownNoticeIdsRef = useRef<Set<string>>(new Set());
   const noticesInitializedRef = useRef(false);
+  const deletedNoticeIdsRef = useRef<Set<string>>(new Set());
+  const contentReqSeqRef = useRef(0);
+  const realtimeContentTimerRef = useRef<number | null>(null);
+  const lastTrackedUserIdRef = useRef<string | null>(null);
   const knownPostIdsRef = useRef<Set<string>>(new Set());
   const postsInitializedRef = useRef(false);
   const quizReqSeqRef = useRef(0);
@@ -254,6 +285,8 @@ export default function App() {
   dailyQuizRef.current = dailyQuiz;
   const postsLengthRef = useRef<number>(posts.length);
   postsLengthRef.current = posts.length;
+  const noticesRef = useRef<Notice[]>(notices);
+  noticesRef.current = notices;
 
   const getUserAuthHeaders = useCallback(async (): Promise<
     Record<string, string>
@@ -332,6 +365,15 @@ export default function App() {
 
   useEffect(() => {
     const userKey = sessionUser?.id ?? 'guest';
+    if (lastTrackedUserIdRef.current !== userKey) {
+      lastTrackedUserIdRef.current = userKey;
+      noticesInitializedRef.current = false;
+      knownNoticeIdsRef.current = new Set();
+      deletedNoticeIdsRef.current = new Set();
+      postsInitializedRef.current = false;
+      knownPostIdsRef.current = new Set();
+    }
+
     let active = true;
     try {
       const savedFavs = localStorage.getItem(`zad_favorites_${userKey}`);
@@ -367,10 +409,10 @@ export default function App() {
       ]);
       if (!active) return;
       if (Array.isArray(idbFavs) && idbFavs.length > 0) {
-        setFavorites((prev) => (prev.length > 0 ? prev : idbFavs));
+        setFavorites((prev) => Array.from(new Set([...prev, ...idbFavs])));
       }
       if (Array.isArray(idbRead) && idbRead.length > 0) {
-        setReadNoticeIds((prev) => (prev.length > 0 ? prev : idbRead));
+        setReadNoticeIds((prev) => Array.from(new Set([...prev, ...idbRead])));
       }
       if (idbTasbih && typeof idbTasbih.count === 'number') {
         setTasbihCount((prev) => (prev > 0 ? prev : idbTasbih.count));
@@ -550,10 +592,44 @@ export default function App() {
   );
 
   const applyFetchedNotices = useCallback(
-    (incomingNotices: Notice[]): boolean => {
+    (
+      incomingNotices: Notice[],
+      options?: { authoritative?: boolean; isCache?: boolean; merge?: boolean }
+    ): { alerted: boolean; resolved: Notice[] } => {
+      const deletedSet = deletedNoticeIdsRef.current;
+      const cleanedIncoming = dedupeSortNotices(
+        incomingNotices.filter((n) => n && n.id && !deletedSet.has(n.id))
+      );
+      const isSampleNotice = (n: Notice) =>
+        Boolean(n.isSample) || n.id === 'notice-starter-1';
+
+      const prevReal = noticesRef.current.filter(
+        (n) => !isSampleNotice(n) && !deletedSet.has(n.id)
+      );
+      const incomingReal = cleanedIncoming.filter((n) => !isSampleNotice(n));
+
+      let nextNotices: Notice[];
+      if (options?.merge) {
+        const merged = dedupeSortNotices([...incomingReal, ...prevReal]);
+        nextNotices = merged.length > 0 ? merged : cleanedIncoming;
+      } else if (!options?.authoritative) {
+        // Non-authoritative or cache/fallback response must never wipe existing real notices
+        if (incomingReal.length === 0 && prevReal.length > 0) {
+          nextNotices = prevReal;
+        } else if (prevReal.length > 0 && incomingReal.length > 0) {
+          nextNotices = dedupeSortNotices([...incomingReal, ...prevReal]);
+        } else {
+          nextNotices = cleanedIncoming;
+        }
+      } else {
+        // Authoritative backend read: keep clean DB/store notices (or starter if DB truly empty)
+        nextNotices = incomingReal.length > 0 ? incomingReal : cleanedIncoming;
+      }
+
       let alerted = false;
-      if (noticesInitializedRef.current) {
-        const fresh = incomingNotices.filter(
+      const nextReal = nextNotices.filter((n) => !isSampleNotice(n));
+      if (noticesInitializedRef.current && !options?.isCache) {
+        const fresh = nextReal.filter(
           (n) => !knownNoticeIdsRef.current.has(n.id)
         );
         if (fresh.length > 0) {
@@ -561,12 +637,25 @@ export default function App() {
           playCalmNotificationSound();
           alerted = true;
         }
-      } else {
+      }
+
+      if (nextNotices.length > 0 || options?.authoritative) {
         noticesInitializedRef.current = true;
       }
-      knownNoticeIdsRef.current = new Set(incomingNotices.map((n) => n.id));
-      setNotices(incomingNotices);
-      return alerted;
+
+      if (options?.authoritative) {
+        knownNoticeIdsRef.current = new Set(nextReal.map((n) => n.id));
+      } else {
+        const unionSet = new Set(knownNoticeIdsRef.current);
+        for (const n of nextReal) {
+          if (!deletedSet.has(n.id)) unionSet.add(n.id);
+        }
+        knownNoticeIdsRef.current = unionSet;
+      }
+
+      noticesRef.current = nextNotices;
+      setNotices(nextNotices);
+      return { alerted, resolved: nextNotices };
     },
     [showToast]
   );
@@ -608,25 +697,39 @@ export default function App() {
       error?: string;
     }> => {
       const silent = Boolean(options?.silent);
+      const reqSeq = ++contentReqSeqRef.current;
 
-      // Hydrate from IndexedDB first if state is currently empty
-      if (postsLengthRef.current === 0) {
+      // Hydrate from IndexedDB first if posts or notices are currently empty
+      if (postsLengthRef.current === 0 || noticesRef.current.length === 0) {
         const cached = await loadOfflineContent();
+        if (reqSeq !== contentReqSeqRef.current) {
+          return { ok: false, posts: [], notices: [] };
+        }
         if (cached && cached.posts.length > 0) {
-          applyFetchedPosts(cached.posts, cached.hasDatabasePosts, false);
-          applyFetchedNotices(cached.notices || []);
+          if (postsLengthRef.current === 0) {
+            applyFetchedPosts(cached.posts, cached.hasDatabasePosts, false);
+          }
+          if (Array.isArray(cached.notices) && cached.notices.length > 0) {
+            applyFetchedNotices(cached.notices, { isCache: true, authoritative: false });
+          }
         }
       }
 
       if (typeof navigator !== 'undefined' && !navigator.onLine) {
         const cached = await loadOfflineContent();
+        if (reqSeq !== contentReqSeqRef.current) {
+          return { ok: false, posts: [], notices: [] };
+        }
         if (cached && cached.posts.length > 0) {
           applyFetchedPosts(cached.posts, cached.hasDatabasePosts, false);
-          applyFetchedNotices(cached.notices || []);
+          const { resolved } = applyFetchedNotices(cached.notices || [], {
+            isCache: true,
+            authoritative: false,
+          });
           return {
             ok: true,
             posts: cached.posts,
-            notices: cached.notices || [],
+            notices: resolved,
             source: 'offline-idb',
           };
         }
@@ -643,6 +746,9 @@ export default function App() {
         };
       } else if (profileRoleRef.current === 'admin' && supabase) {
         const { data } = await supabase.auth.getSession();
+        if (reqSeq !== contentReqSeqRef.current) {
+          return { ok: false, posts: [], notices: [] };
+        }
         if (data.session?.access_token) {
           adminHeadersToUse = {
             Authorization: `Bearer ${data.session.access_token}`,
@@ -658,12 +764,18 @@ export default function App() {
             cache: 'no-store',
             headers: adminHeadersToUse,
           });
+          if (reqSeq !== contentReqSeqRef.current) {
+            return { ok: false, posts: [], notices: [] };
+          }
           if (res.status === 401 && tokenToUse) {
             const sessionRes = await fetch('/api/auth/session', {
               credentials: 'same-origin',
               cache: 'no-store',
               headers: { 'X-Requested-With': 'XMLHttpRequest' },
             }).catch(() => null);
+            if (reqSeq !== contentReqSeqRef.current) {
+              return { ok: false, posts: [], notices: [] };
+            }
             const sessionData = sessionRes?.ok
               ? ((await sessionRes.json().catch(() => ({}))) as {
                   authenticated?: boolean;
@@ -686,6 +798,9 @@ export default function App() {
                   'X-Requested-With': 'XMLHttpRequest',
                 },
               });
+              if (reqSeq !== contentReqSeqRef.current) {
+                return { ok: false, posts: [], notices: [] };
+              }
             } else {
               setAdminToken(null);
               setSessionUser(null);
@@ -699,18 +814,25 @@ export default function App() {
             const payload = (await res.json()) as {
               posts?: Post[];
               notices?: Notice[];
+              noticesAuthoritative?: boolean;
               source?: string;
             };
+            if (reqSeq !== contentReqSeqRef.current) {
+              return { ok: false, posts: [], notices: [] };
+            }
             const list = payload.posts ?? [];
             const noticeList = payload.notices ?? [];
-            const alertedNotice = applyFetchedNotices(noticeList);
+            const { alerted: alertedNotice, resolved: resolvedNotices } =
+              applyFetchedNotices(noticeList, {
+                authoritative: payload.noticesAuthoritative !== false,
+              });
             if (list.length > 0 || postsLengthRef.current === 0) {
               applyFetchedPosts(list, list.length > 0, !alertedNotice && silent);
             }
             if (list.length > 0) {
               void saveOfflineContent({
                 posts: list,
-                notices: noticeList,
+                notices: resolvedNotices,
                 hasDatabasePosts: list.length > 0,
                 savedAt: new Date().toISOString(),
               });
@@ -718,7 +840,7 @@ export default function App() {
             return {
               ok: true,
               posts: list,
-              notices: noticeList,
+              notices: resolvedNotices,
               source: payload.source,
             };
           }
@@ -728,15 +850,24 @@ export default function App() {
         }
       }
 
+      if (reqSeq !== contentReqSeqRef.current) {
+        return { ok: false, posts: [], notices: [] };
+      }
+
       // Unified public/member server feed (passes Supabase JWT if available so notifications RLS succeeds)
       let publicHeaders: Record<string, string> = {
         'X-Requested-With': 'XMLHttpRequest',
       };
+      let hasSupabaseJwt = false;
       if (supabase) {
         const { data } = await supabase.auth
           .getSession()
           .catch(() => ({ data: { session: null } }));
+        if (reqSeq !== contentReqSeqRef.current) {
+          return { ok: false, posts: [], notices: [] };
+        }
         if (data.session?.access_token) {
+          hasSupabaseJwt = true;
           publicHeaders = {
             ...publicHeaders,
             Authorization: `Bearer ${data.session.access_token}`,
@@ -750,11 +881,15 @@ export default function App() {
           cache: 'no-store',
           headers: publicHeaders,
         });
+        if (reqSeq !== contentReqSeqRef.current) {
+          return { ok: false, posts: [], notices: [] };
+        }
         if (res.ok) {
           const payload = (await res.json()) as {
             posts?: Post[];
             notices?: Notice[];
             hasDatabasePosts?: boolean;
+            noticesAuthoritative?: boolean;
             source?: string;
           };
           const list = payload.posts ?? [];
@@ -763,12 +898,15 @@ export default function App() {
             typeof payload.hasDatabasePosts === 'boolean'
               ? payload.hasDatabasePosts
               : list.some((p) => !p.isSample);
-          const alertedNotice = applyFetchedNotices(noticeList);
+          const { alerted: alertedNotice, resolved: resolvedNotices } =
+            applyFetchedNotices(noticeList, {
+              authoritative: Boolean(payload.noticesAuthoritative),
+            });
           applyFetchedPosts(list, hasDb, !alertedNotice);
           if (list.length > 0) {
             void saveOfflineContent({
               posts: list,
-              notices: noticeList,
+              notices: resolvedNotices,
               hasDatabasePosts: hasDb,
               savedAt: new Date().toISOString(),
             });
@@ -776,7 +914,7 @@ export default function App() {
           return {
             ok: true,
             posts: list,
-            notices: noticeList,
+            notices: resolvedNotices,
             source: payload.source,
           };
         }
@@ -784,33 +922,61 @@ export default function App() {
         // Fall through to direct Supabase client or IndexedDB offline cache
       }
 
+      if (reqSeq !== contentReqSeqRef.current) {
+        return { ok: false, posts: [], notices: [] };
+      }
+
       if (isSupabaseConfigured && supabase) {
         try {
-          const [{ data: postsData, error: pErr }, { data: noticesData, error: nErr }] =
+          if (!hasSupabaseJwt) {
+            const { data: sessCheck } = await supabase.auth
+              .getSession()
+              .catch(() => ({ data: { session: null } }));
+            hasSupabaseJwt = Boolean(sessCheck.session?.access_token);
+          }
+          const [{ data: postsData, error: pErr }, noticesRes] =
             await Promise.all([
               supabase
                 .from('posts')
                 .select('*')
                 .eq('is_published', true)
                 .order('created_at', { ascending: false }),
-              supabase
-                .from('notifications')
-                .select('*')
-                .order('created_at', { ascending: false })
-                .limit(50),
+              hasSupabaseJwt
+                ? supabase
+                    .from('notifications')
+                    .select('*')
+                    .order('created_at', { ascending: false })
+                    .limit(50)
+                : Promise.resolve({ data: null, error: { message: 'anon_skip_rls' } }),
             ]);
+
+          if (reqSeq !== contentReqSeqRef.current) {
+            return { ok: false, posts: [], notices: [] };
+          }
 
           if (!pErr) {
             const list = (postsData ?? []) as Post[];
-            const noticeList =
-              !nErr && noticesData ? (noticesData as Notice[]) : [];
-            const alertedNotice =
-              !nErr && noticesData ? applyFetchedNotices(noticeList) : false;
-            applyFetchedPosts(list, list.length > 0, !alertedNotice);
+            const canApplyNotices =
+              hasSupabaseJwt && !noticesRes.error && Array.isArray(noticesRes.data);
+            const rawNotices = canApplyNotices
+              ? (noticesRes.data as Notice[])
+              : [];
+            const noticeOutcome = canApplyNotices
+              ? applyFetchedNotices(rawNotices, { authoritative: true })
+              : { alerted: false, resolved: noticesRef.current };
+            applyFetchedPosts(list, list.length > 0, !noticeOutcome.alerted);
             if (list.length > 0) {
+              const cachedExisting = canApplyNotices
+                ? null
+                : await loadOfflineContent().catch(() => null);
+              const noticesToSave = canApplyNotices
+                ? noticeOutcome.resolved
+                : noticesRef.current.length > 0
+                ? noticesRef.current
+                : cachedExisting?.notices ?? [];
               void saveOfflineContent({
                 posts: list,
-                notices: noticeList,
+                notices: noticesToSave,
                 hasDatabasePosts: list.length > 0,
                 savedAt: new Date().toISOString(),
               });
@@ -818,7 +984,7 @@ export default function App() {
             return {
               ok: true,
               posts: list,
-              notices: noticeList,
+              notices: noticeOutcome.resolved,
               source: 'supabase-client',
             };
           }
@@ -827,14 +993,24 @@ export default function App() {
         }
       }
 
+      if (reqSeq !== contentReqSeqRef.current) {
+        return { ok: false, posts: [], notices: [] };
+      }
+
       const offlineFallback = await loadOfflineContent();
+      if (reqSeq !== contentReqSeqRef.current) {
+        return { ok: false, posts: [], notices: [] };
+      }
       if (offlineFallback && offlineFallback.posts.length > 0) {
         applyFetchedPosts(offlineFallback.posts, offlineFallback.hasDatabasePosts, false);
-        applyFetchedNotices(offlineFallback.notices || []);
+        const { resolved } = applyFetchedNotices(offlineFallback.notices || [], {
+          isCache: true,
+          authoritative: false,
+        });
         return {
           ok: true,
           posts: offlineFallback.posts,
-          notices: offlineFallback.notices || [],
+          notices: resolved,
           source: 'offline-idb',
         };
       }
@@ -1104,6 +1280,7 @@ export default function App() {
             ayah: Number.isInteger(aParam) && aParam >= 1 ? aParam : undefined,
           });
         }
+        setQuranOpenAudioNonce(0);
         setTab('القرآن');
       } else if (tabParam === 'quiz') {
         setShowNotificationSettings(false);
@@ -1327,16 +1504,23 @@ export default function App() {
     memberTokenRef.current = null;
     profileRoleRef.current = undefined;
     dailyQuizRef.current = null;
+    surahPlayer.stop();
+    contentReqSeqRef.current += 1;
+    gamificationReqSeqRef.current += 1;
+    quizReqSeqRef.current += 1;
     setAdminToken(null);
     setMemberToken(null);
     setSessionUser(null);
     setProfile(null);
     setGamification(null);
     setDailyQuiz(null);
+    noticesRef.current = [];
+    setNotices([]);
     dailyQuizLoadedKeyRef.current = null;
     dailyQuizInFlightRef.current = null;
     noticesInitializedRef.current = false;
     knownNoticeIdsRef.current = new Set();
+    deletedNoticeIdsRef.current = new Set();
     postsInitializedRef.current = false;
     knownPostIdsRef.current = new Set();
     setTab('الرئيسية');
@@ -1452,10 +1636,22 @@ export default function App() {
 
   const sessionUserId = sessionUser?.id ?? null;
 
+  const commitGamificationSummary = useCallback(
+    (userId: string, rawSummary: GamificationSummary) => {
+      const reconciled = reconcileGamificationSummary(rawSummary);
+      setGamification(reconciled);
+      saveGamificationSnapshot(userId, reconciled);
+      void saveOfflineGamification(userId, reconciled);
+      return reconciled;
+    },
+    []
+  );
+
   const mergeGamificationSummarySafe = useCallback(
     (
       prev: GamificationSummary | null,
-      incoming: GamificationSummary
+      incoming: GamificationSummary,
+      hasPendingOfflineSync = false
     ): GamificationSummary => {
       const quizEarnedFloor = Math.max(
         0,
@@ -1463,26 +1659,17 @@ export default function App() {
       );
       const prevPoints = Math.max(0, Number(prev?.points) || 0);
       const incomingPoints = Math.max(0, Number(incoming.points) || 0);
+      const floor = hasPendingOfflineSync
+        ? Math.max(prevPoints, quizEarnedFloor)
+        : incoming.source === 'server-store'
+        ? Math.max(prevPoints, quizEarnedFloor)
+        : 0;
 
-      // Never allow an ephemeral server-store 0-point response (e.g. cold start) to wipe
-      // previously verified points or earned today's quiz points on the Account screen.
-      if (
-        incoming.source === 'server-store' &&
-        incomingPoints < Math.max(prevPoints, quizEarnedFloor)
-      ) {
-        const preservedPoints = Math.max(prevPoints, quizEarnedFloor);
-        const goalTarget = incoming.goal_target || prev?.goal_target || 5000;
-        return {
+      if (floor > incomingPoints) {
+        return reconcileGamificationSummary({
           ...(prev || incoming),
           ...incoming,
-          points: preservedPoints,
-          goal_target: goalTarget,
-          goal_progress_percent: Math.min(
-            100,
-            Math.round((preservedPoints / goalTarget) * 100)
-          ),
-          points_to_goal: Math.max(0, goalTarget - preservedPoints),
-          goal_reached: preservedPoints >= goalTarget,
+          points: floor,
           transactions:
             incoming.transactions.length > 0
               ? incoming.transactions
@@ -1491,10 +1678,10 @@ export default function App() {
             incoming.leaderboard.length > 0
               ? incoming.leaderboard
               : prev?.leaderboard || [],
-        };
+        });
       }
 
-      return incoming;
+      return reconcileGamificationSummary(incoming);
     },
     []
   );
@@ -1504,15 +1691,31 @@ export default function App() {
     const reqSeq = ++gamificationReqSeqRef.current;
     const epochAtStart = quizMutationEpochRef.current;
 
-    const cachedSummary = await loadOfflineGamification(sessionUserId);
+    const lsSnapshot = loadSavedGamificationSnapshot(sessionUserId);
+    if (lsSnapshot) {
+      setGamification((prev) => {
+        if (!prev) return reconcileGamificationSummary(lsSnapshot);
+        if (lsSnapshot.points > prev.points) {
+          return reconcileGamificationSummary(lsSnapshot);
+        }
+        return prev;
+      });
+    }
+
+    const [cachedSummary, pendingSyncCount] = await Promise.all([
+      loadOfflineGamification(sessionUserId),
+      idbCountSyncItems().catch(() => 0),
+    ]);
     if (
       cachedSummary &&
       gamificationReqSeqRef.current === reqSeq &&
       quizMutationEpochRef.current === epochAtStart
     ) {
       setGamification((prev) => {
-        if (!prev) return cachedSummary;
-        if (prev.points === 0 && cachedSummary.points > 0) return cachedSummary;
+        if (!prev) return reconcileGamificationSummary(cachedSummary);
+        if (cachedSummary.points > prev.points) {
+          return reconcileGamificationSummary(cachedSummary);
+        }
         return prev;
       });
     }
@@ -1536,21 +1739,32 @@ export default function App() {
           gamificationReqSeqRef.current === reqSeq &&
           quizMutationEpochRef.current === epochAtStart
         ) {
-          let resolvedToSave: GamificationSummary = data;
+          let resolvedToSave: GamificationSummary = reconcileGamificationSummary(data);
           setGamification((prev) => {
+            const bestLocal =
+              cachedSummary && lsSnapshot
+                ? cachedSummary.points >= lsSnapshot.points
+                  ? cachedSummary
+                  : lsSnapshot
+                : cachedSummary || lsSnapshot;
             const base =
-              prev && prev.points >= (cachedSummary?.points ?? 0)
+              prev && prev.points >= (bestLocal?.points ?? 0)
                 ? prev
-                : cachedSummary ?? prev;
-            const merged = mergeGamificationSummarySafe(base, data);
+                : bestLocal ?? prev;
+            const merged = mergeGamificationSummarySafe(
+              base,
+              data,
+              pendingSyncCount > 0
+            );
             resolvedToSave = merged;
             return merged;
           });
+          saveGamificationSnapshot(sessionUserId, resolvedToSave);
           void saveOfflineGamification(sessionUserId, resolvedToSave);
         }
       }
     } catch {
-      // Non-fatal: keep IndexedDB cached summary
+      // Non-fatal: keep cached summary
     } finally {
       if (gamificationReqSeqRef.current === reqSeq) {
         setGamificationLoading(false);
@@ -1647,7 +1861,7 @@ export default function App() {
               saveQuizSnapshot(sessionUserId, merged);
               void saveOfflineDailyQuiz(sessionUserId, merged);
               if (data.summary) {
-                let resolvedSummary = data.summary;
+                let resolvedSummary = reconcileGamificationSummary(data.summary);
                 setGamification((prev) => {
                   const mergedSummary = mergeGamificationSummarySafe(
                     prev,
@@ -1656,6 +1870,7 @@ export default function App() {
                   resolvedSummary = mergedSummary;
                   return mergedSummary;
                 });
+                saveGamificationSnapshot(sessionUserId, resolvedSummary);
                 void saveOfflineGamification(sessionUserId, resolvedSummary);
               }
 
@@ -1733,7 +1948,7 @@ export default function App() {
           info.label,
           action
         );
-        setGamification(nextSummary);
+        commitGamificationSummary(userId, nextSummary);
         if (!opts?.silentIfNoAward && action === 'tasbih_round') {
           showToast(`+${toArDigits(info.pts)} نقاط للتسبيح (محفوظة محلياً)`);
         }
@@ -1767,8 +1982,7 @@ export default function App() {
           summary?: GamificationSummary;
         };
         if (data.summary) {
-          setGamification(data.summary);
-          void saveOfflineGamification(userId, data.summary);
+          commitGamificationSummary(userId, data.summary);
         }
         if (data.awarded && data.message) {
           showToast(data.message);
@@ -1779,7 +1993,7 @@ export default function App() {
         await enqueueOfflineAction();
       }
     },
-    [sessionUser, getUserAuthHeaders, showToast]
+    [sessionUser, getUserAuthHeaders, showToast, commitGamificationSummary]
   );
 
   const handleClaimReferralCode = useCallback(
@@ -1807,7 +2021,7 @@ export default function App() {
           return false;
         }
         if (data.summary) {
-          setGamification(data.summary);
+          commitGamificationSummary(sessionUser.id, data.summary);
         }
         showToast(data.message || 'تم تفعيل كود الدعوة وإضافة النقاط بنجاح!');
         return true;
@@ -1816,7 +2030,7 @@ export default function App() {
         return false;
       }
     },
-    [sessionUser, getUserAuthHeaders, showToast]
+    [sessionUser, getUserAuthHeaders, showToast, commitGamificationSummary]
   );
 
   const handleEnablePushWithPoints = useCallback(async () => {
@@ -1978,12 +2192,10 @@ export default function App() {
           setDailyQuiz(merged);
           saveQuizSnapshot(sessionUserId, merged);
           void saveOfflineDailyQuiz(sessionUserId, merged);
-          setGamification(syncedSummary);
-          void saveOfflineGamification(sessionUserId, syncedSummary);
+          commitGamificationSummary(sessionUserId, syncedSummary);
         },
         onGamificationSynced: (syncedSummary) => {
-          setGamification(syncedSummary);
-          void saveOfflineGamification(sessionUserId, syncedSummary);
+          commitGamificationSummary(sessionUserId, syncedSummary);
         },
         onSyncCompleted: (count) => {
           if (count > 0) {
@@ -1999,6 +2211,19 @@ export default function App() {
     runSync();
     window.addEventListener('online', runSync);
 
+    const handleStorageSync = (e: StorageEvent) => {
+      if (e.key !== getGamificationStorageKey(sessionUserId) || !e.newValue) return;
+      const snap = loadSavedGamificationSnapshot(sessionUserId);
+      if (snap) {
+        setGamification((prev) => {
+          const reconciled = reconcileGamificationSummary(snap);
+          if (!prev || reconciled.points >= prev.points) return reconciled;
+          return prev;
+        });
+      }
+    };
+    window.addEventListener('storage', handleStorageSync);
+
     const handleSwSyncMsg = (event: MessageEvent) => {
       const data = event.data as { type?: string } | undefined;
       if (data?.type === 'ZAD_TRIGGER_OFFLINE_SYNC') {
@@ -2013,6 +2238,7 @@ export default function App() {
 
     return () => {
       window.removeEventListener('online', runSync);
+      window.removeEventListener('storage', handleStorageSync);
       if ('serviceWorker' in navigator) {
         navigator.serviceWorker.removeEventListener('message', handleSwSyncMsg);
       }
@@ -2021,6 +2247,7 @@ export default function App() {
     sessionUserId,
     loading,
     getUserAuthHeaders,
+    commitGamificationSummary,
     loadGamification,
     loadDailyQuiz,
     loadContent,
@@ -2030,9 +2257,21 @@ export default function App() {
   // Keep posts & admin updates/duas/notices live across all users automatically
   useEffect(() => {
     if (!sessionUserId) return;
+
+    const scheduleRealtimeRefresh = () => {
+      if (realtimeContentTimerRef.current !== null) {
+        window.clearTimeout(realtimeContentTimerRef.current);
+      }
+      realtimeContentTimerRef.current = window.setTimeout(() => {
+        realtimeContentTimerRef.current = null;
+        void loadContent(undefined, { silent: true });
+      }, 350);
+    };
+
     const onFocusOrVisible = () => {
       if (document.visibilityState === 'visible') {
         void loadContent(undefined, { silent: true });
+        void loadGamification();
       }
     };
     window.addEventListener('focus', onFocusOrVisible);
@@ -2047,25 +2286,49 @@ export default function App() {
       null;
     if (isSupabaseConfigured && supabase) {
       realtimeChannel = supabase
-        .channel('zad-live-updates')
+        .channel(`zad-live-updates-${sessionUserId}`)
         .on(
           'postgres_changes',
           { event: '*', schema: 'public', table: 'posts' },
           () => {
-            void loadContent(undefined, { silent: true });
+            scheduleRealtimeRefresh();
           }
         )
         .on(
           'postgres_changes',
           { event: '*', schema: 'public', table: 'notifications' },
-          () => {
-            void loadContent(undefined, { silent: true });
+          (payload) => {
+            if (payload.eventType === 'DELETE') {
+              const oldRow = payload.old as { id?: string } | null;
+              const delId = oldRow?.id;
+              if (delId) {
+                deletedNoticeIdsRef.current.add(delId);
+                knownNoticeIdsRef.current.delete(delId);
+                const filtered = noticesRef.current.filter((n) => n.id !== delId);
+                noticesRef.current = filtered;
+                setNotices(filtered);
+              }
+            } else if (
+              (payload.eventType === 'INSERT' || payload.eventType === 'UPDATE') &&
+              payload.new &&
+              typeof (payload.new as { id?: unknown }).id === 'string'
+            ) {
+              const row = payload.new as Notice;
+              if (!deletedNoticeIdsRef.current.has(row.id)) {
+                applyFetchedNotices([row], { merge: true });
+              }
+            }
+            scheduleRealtimeRefresh();
           }
         )
         .subscribe();
     }
 
     return () => {
+      if (realtimeContentTimerRef.current !== null) {
+        window.clearTimeout(realtimeContentTimerRef.current);
+        realtimeContentTimerRef.current = null;
+      }
       window.removeEventListener('focus', onFocusOrVisible);
       document.removeEventListener('visibilitychange', onFocusOrVisible);
       window.clearInterval(intervalId);
@@ -2073,7 +2336,7 @@ export default function App() {
         void supabase.removeChannel(realtimeChannel);
       }
     };
-  }, [sessionUserId, loadContent]);
+  }, [sessionUserId, loadContent, loadGamification, applyFetchedNotices]);
 
   useEffect(() => {
     if (!sessionUserId || loading) return;
@@ -2298,6 +2561,8 @@ export default function App() {
       return false;
     }
 
+    deletedNoticeIdsRef.current.delete(data.notification.id);
+    applyFetchedNotices([data.notification], { merge: true, isCache: true });
     const refreshed = await loadContent();
     const persisted = refreshed.notices.some(
       (n) => n.id === data.notification!.id
@@ -2336,6 +2601,18 @@ export default function App() {
     if (!res.ok) {
       showToast(data.error || 'تعذر حذف الإشعار.');
       return;
+    }
+    deletedNoticeIdsRef.current.add(id);
+    knownNoticeIdsRef.current.delete(id);
+    const nextNotices = noticesRef.current.filter((n) => n.id !== id);
+    noticesRef.current = nextNotices;
+    setNotices(nextNotices);
+    const cached = await loadOfflineContent().catch(() => null);
+    if (cached) {
+      void saveOfflineContent({
+        ...cached,
+        notices: (cached.notices || []).filter((n) => n.id !== id),
+      });
     }
     await loadContent();
     showToast('تم حذف الإشعار.');
@@ -2451,9 +2728,17 @@ export default function App() {
     { name: 'حسابي', icon: <UserRound size={18} /> },
   ];
 
+  const showSurahMiniBar =
+    surahPlayer.state.surahNumber !== null &&
+    !(tab === 'القرآن' && (quranActiveView === 'audio' || quranActiveView === 'reader'));
+
   return (
     <div className="min-h-[100dvh] bg-[#060809] text-[#f1f2ec]">
-      <main className="relative w-full max-w-[480px] min-h-[100dvh] mx-auto pb-24 bg-[radial-gradient(ellipse_at_85%_0%,rgba(33,105,77,0.14),transparent_36%)] bg-[#080a0c] sm:border-x sm:border-[#1a241e]">
+      <main
+        className={`relative w-full max-w-[480px] min-h-[100dvh] mx-auto bg-[radial-gradient(ellipse_at_85%_0%,rgba(33,105,77,0.14),transparent_36%)] bg-[#080a0c] sm:border-x sm:border-[#1a241e] ${
+          showSurahMiniBar ? 'pb-40' : 'pb-24'
+        }`}
+      >
         <header className="sticky top-0 z-30 h-14 px-2 sm:px-3 flex items-center justify-between gap-1.5 bg-[#080a0c]/88 backdrop-blur-md border-b border-[#18221d]">
           <button
             type="button"
@@ -2613,6 +2898,7 @@ export default function App() {
                       )} · الجزء ${toArDigits(lastQuranRead.juz_number)}`,
                       order: quranTime,
                       onClick: () => {
+                        setQuranOpenAudioNonce(0);
                         setQuranInitialJump({
                           surah: lastQuranRead.surah_number,
                           ayah: lastQuranRead.ayah_number,
@@ -2649,7 +2935,11 @@ export default function App() {
                       title: 'ابدأ وردك من المصحف الشريف',
                       subtitle: 'سورة الفاتحة · صفحة ١ من ٦٠٤',
                       order: 2,
-                      onClick: () => setTab('القرآن'),
+                      onClick: () => {
+                        setQuranOpenAudioNonce(0);
+                        setQuranInitialJump(null);
+                        setTab('القرآن');
+                      },
                     });
                     if (firstProphetPost) {
                       items.push({
@@ -2761,26 +3051,35 @@ export default function App() {
                 </div>
 
                 {/* نقاط المستخدم + هدف 5000 نقطة */}
-                {gamification && (
-                  <div className="rounded-[14px] border border-[#2a382e] bg-[#0a100d] p-3 space-y-1.5">
-                    <div className="flex items-center justify-between text-[11px]">
-                      <span className="flex items-center gap-1.5 text-[#f0d89d] font-semibold">
-                        <Target size={13} className="text-[#c9ad72]" />
-                        <span>هدف ٥٠٠٠ نقطة</span>
-                      </span>
-                      <span className="text-[#c9ad72] font-bold tabular-nums">
-                        {toArDigits(gamification.points)} / {toArDigits(gamification.goal_target ?? 5000)} (
-                        {toArDigits(gamification.goal_progress_percent ?? 0)}%)
-                      </span>
-                    </div>
-                    <div className="w-full h-1.5 rounded-full bg-[#060908] overflow-hidden">
-                      <div
-                        className="h-full rounded-full bg-gradient-to-l from-[#e0bc66] to-[#55c69a] transition-all duration-500"
-                        style={{ width: `${gamification.goal_progress_percent ?? 0}%` }}
-                      />
-                    </div>
-                  </div>
-                )}
+                {gamification &&
+                  (() => {
+                    const homeGam = reconcileGamificationSummary(gamification);
+                    const homeBarWidth = getVisualProgressPercent(
+                      homeGam.points,
+                      homeGam.goal_target
+                    );
+                    return (
+                      <div className="rounded-[14px] border border-[#2a382e] bg-[#0a100d] p-3 space-y-1.5">
+                        <div className="flex items-center justify-between text-[11px]">
+                          <span className="flex items-center gap-1.5 text-[#f0d89d] font-semibold">
+                            <Target size={13} className="text-[#c9ad72]" />
+                            <span>هدف ٥٠٠٠ نقطة</span>
+                          </span>
+                          <span className="text-[#c9ad72] font-bold tabular-nums">
+                            {toArDigits(homeGam.points)} /{' '}
+                            {toArDigits(homeGam.goal_target)} (
+                            {toArDigits(homeGam.goal_progress_percent)}%)
+                          </span>
+                        </div>
+                        <div className="w-full h-1.5 rounded-full bg-[#060908] overflow-hidden">
+                          <div
+                            className="h-full rounded-full bg-gradient-to-l from-[#e0bc66] to-[#55c69a] transition-all duration-500"
+                            style={{ width: `${homeBarWidth}%` }}
+                          />
+                        </div>
+                      </div>
+                    );
+                  })()}
 
                 {/* آخر إنجاز للمستخدم */}
                 <div className="rounded-[12px] border border-[#223128] bg-[#0b120f] px-3 py-2 flex items-center gap-2 text-[11px] text-[#bfd2c6]">
@@ -2814,37 +3113,41 @@ export default function App() {
                 </div>
               </section>
 
-              {gamification && (
-                <button
-                  type="button"
-                  onClick={() => setTab('حسابي')}
-                  className="w-full rounded-[18px] border border-[#2a3830] bg-[#0f1612] px-3.5 py-2.5 flex items-center justify-between gap-3 text-right hover:border-[#4b5f52] transition-colors"
-                >
-                  <div className="flex items-center gap-2.5 min-w-0">
-                    <span className="w-9 h-9 rounded-[11px] bg-[#272011] border border-[#564726] text-[#c9ad72] grid place-items-center shrink-0">
-                      <Award size={17} />
-                    </span>
-                    <div className="min-w-0">
-                      <div className="flex items-center gap-1.5 text-[12px] font-bold text-[#f1f2ec]">
-                        <span className="tabular-nums text-[#f0d89d]">
-                          {gamification.points.toLocaleString('ar-EG')} نقطة
+              {gamification &&
+                (() => {
+                  const cardGam = reconcileGamificationSummary(gamification);
+                  return (
+                    <button
+                      type="button"
+                      onClick={() => setTab('حسابي')}
+                      className="w-full rounded-[18px] border border-[#2a3830] bg-[#0f1612] px-3.5 py-2.5 flex items-center justify-between gap-3 text-right hover:border-[#4b5f52] transition-colors"
+                    >
+                      <div className="flex items-center gap-2.5 min-w-0">
+                        <span className="w-9 h-9 rounded-[11px] bg-[#272011] border border-[#564726] text-[#c9ad72] grid place-items-center shrink-0">
+                          <Award size={17} />
                         </span>
-                        <span className="text-[#56645c]">·</span>
-                        <span className="text-[11px] font-medium text-[#83d2a7] truncate">
-                          {gamification.badge_title}
-                        </span>
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-1.5 text-[12px] font-bold text-[#f1f2ec]">
+                            <span className="tabular-nums text-[#f0d89d]">
+                              {cardGam.points.toLocaleString('ar-EG')} نقطة
+                            </span>
+                            <span className="text-[#56645c]">·</span>
+                            <span className="text-[11px] font-medium text-[#83d2a7] truncate">
+                              {cardGam.badge_title}
+                            </span>
+                          </div>
+                          <small className="flex items-center gap-1 text-[10px] text-[#9eb0a5] mt-0.5">
+                            <Flame size={11} className="text-[#e09d55] shrink-0" />
+                            <span>سلسلة {cardGam.streak_days} يوم</span>
+                            <span>·</span>
+                            <span className="text-[#c9ad72]">دعوة الأصدقاء</span>
+                          </small>
+                        </div>
                       </div>
-                      <small className="flex items-center gap-1 text-[10px] text-[#9eb0a5] mt-0.5">
-                        <Flame size={11} className="text-[#e09d55] shrink-0" />
-                        <span>سلسلة {gamification.streak_days} يوم</span>
-                        <span>·</span>
-                        <span className="text-[#c9ad72]">دعوة الأصدقاء</span>
-                      </small>
-                    </div>
-                  </div>
-                  <ChevronLeft size={16} className="text-[#c9ad72] shrink-0" />
-                </button>
-              )}
+                      <ChevronLeft size={16} className="text-[#c9ad72] shrink-0" />
+                    </button>
+                  );
+                })()}
 
               <section className="relative overflow-hidden rounded-[24px] border border-[#28543f] p-5 bg-[radial-gradient(circle_at_12%_20%,rgba(45,110,76,0.34),transparent_48%),linear-gradient(135deg,#12251c,#0c1411_72%)]">
                 <h1 className="text-[24px] font-bold leading-[1.48] text-[#f1f2ec] mb-2">
@@ -2866,6 +3169,7 @@ export default function App() {
                     type="button"
                     onClick={() => {
                       if (item.targetTab === 'القرآن') {
+                        setQuranOpenAudioNonce(0);
                         setQuranInitialJump(null);
                         setTab('القرآن');
                       } else {
@@ -3027,7 +3331,13 @@ export default function App() {
                       </h1>
                     </div>
                     <span className="text-[12px] text-[#8fa397] tabular-nums">
-                      ({toArDigits(visiblePosts.length)})
+                      (
+                      {toArDigits(
+                        category === RARE_RECITATIONS_CATEGORY
+                          ? RARE_RECITATIONS.length
+                          : visiblePosts.length
+                      )}
+                      )
                     </span>
                   </div>
                 </div>
@@ -3038,7 +3348,7 @@ export default function App() {
                 <input
                   value={query}
                   onChange={(e) => setQuery(e.target.value)}
-                  placeholder="ابحث عن قصة نبي، دعاء، ذكر، أو حديث..."
+                  placeholder="ابحث عن قصة نبي، دعاء، ذكر، حديث، أو قارئ..."
                   className="flex-1 min-w-0 bg-transparent text-[12px] text-[#f1f2ec] placeholder:text-[#65756c] focus:outline-none"
                 />
                 {query && (
@@ -3053,7 +3363,12 @@ export default function App() {
                 )}
               </div>
 
-              {category === 'الكل' && query.trim() === '' ? (
+              {category === RARE_RECITATIONS_CATEGORY ? (
+                <RareRecitationsView
+                  searchQuery={query}
+                  onNotifyToast={showToast}
+                />
+              ) : category === 'الكل' && query.trim() === '' ? (
                 <div className="space-y-2.5">
                   {CONTENT_CATEGORIES.map((c) => {
                     const count = categoryCounts[c] ?? 0;
@@ -3091,9 +3406,68 @@ export default function App() {
                       </button>
                     );
                   })}
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setCategory(RARE_RECITATIONS_CATEGORY);
+                      setLibraryPage(1);
+                      window.scrollTo({ top: 0, behavior: 'smooth' });
+                    }}
+                    className="w-full flex items-center justify-between gap-3.5 text-right rounded-[18px] border border-[#4a3e23] bg-gradient-to-l from-[#1d180e] via-[#131713] to-[#0c110f] hover:border-[#c9ad72]/70 active:scale-[0.99] px-4 py-3.5 transition-all"
+                  >
+                    <div className="flex items-center gap-3.5 min-w-0">
+                      <span className="w-12 h-12 rounded-[14px] border border-[#615029] bg-[#261f10] text-[#e7ca88] grid place-items-center shrink-0">
+                        <Headphones size={21} />
+                      </span>
+                      <div className="min-w-0">
+                        <b className="block text-[15px] font-bold text-[#f4ead5] leading-snug">
+                          {RARE_RECITATIONS_CATEGORY}
+                        </b>
+                        <span className="block text-[11.5px] text-[#c9ad72] mt-0.5 tabular-nums">
+                          حفلات نادرة وقرآن المغرب ({toArDigits(RARE_RECITATIONS.length)})
+                        </span>
+                      </div>
+                    </div>
+                    <ChevronLeft size={19} className="text-[#c9ad72] shrink-0" />
+                  </button>
                 </div>
               ) : (
                 <>
+                  {category === 'الكل' &&
+                    query.trim() !== '' &&
+                    (() => {
+                      const qLower = query.trim().toLowerCase();
+                      const matchedRecitations = RARE_RECITATIONS.filter((r) =>
+                        `${r.title} ${r.reciter} ${r.surahs} ${r.occasion} ${r.type}`
+                          .toLowerCase()
+                          .includes(qLower)
+                      );
+                      if (matchedRecitations.length === 0) return null;
+                      return (
+                        <button
+                          type="button"
+                          onClick={() => setCategory(RARE_RECITATIONS_CATEGORY)}
+                          className="w-full flex items-center justify-between gap-3 text-right rounded-[16px] border border-[#4a3e23] bg-gradient-to-l from-[#1c170d] to-[#0d1210] hover:border-[#c9ad72]/70 px-4 py-3 transition-colors"
+                        >
+                          <div className="flex items-center gap-3 min-w-0">
+                            <span className="w-10 h-10 rounded-[12px] border border-[#615029] bg-[#261f10] text-[#e7ca88] grid place-items-center shrink-0">
+                              <Headphones size={18} />
+                            </span>
+                            <div className="min-w-0">
+                              <b className="block text-[13px] font-bold text-[#f4ead5]">
+                                نتائج في قسم «{RARE_RECITATIONS_CATEGORY}»
+                              </b>
+                              <small className="block text-[11px] text-[#c9ad72] mt-0.5 tabular-nums">
+                                وُجدت {toArDigits(matchedRecitations.length)} تلاوة صوتية مطابقة — اضغط للاستماع
+                              </small>
+                            </div>
+                          </div>
+                          <ChevronLeft size={17} className="text-[#c9ad72] shrink-0" />
+                        </button>
+                      );
+                    })()}
+
                   <div className="space-y-3">
                     {pagedLibraryPosts.map((post) => (
                       <PostCard
@@ -3311,12 +3685,14 @@ export default function App() {
                             {notice.body}
                           </p>
                           <small className="block text-[10px] text-[#7f8e84] mt-2 tabular-nums">
-                            {new Date(notice.created_at).toLocaleDateString(
+                            {new Date(notice.created_at).toLocaleString(
                               'ar-EG',
                               {
                                 day: 'numeric',
                                 month: 'long',
                                 year: 'numeric',
+                                hour: '2-digit',
+                                minute: '2-digit',
                               }
                             )}
                           </small>
@@ -3601,8 +3977,7 @@ export default function App() {
                 setDailyQuiz(merged);
                 saveQuizSnapshot(sessionUser.id, merged);
                 void saveOfflineDailyQuiz(sessionUser.id, merged);
-                setGamification(nextSummary);
-                void saveOfflineGamification(sessionUser.id, nextSummary);
+                commitGamificationSummary(sessionUser.id, nextSummary);
               }}
               onNotifyToast={showToast}
             />
@@ -3613,6 +3988,8 @@ export default function App() {
               userKey={sessionUser.id}
               getAuthHeaders={getUserAuthHeaders}
               initialJump={quranInitialJump}
+              openAudioNonce={quranOpenAudioNonce}
+              onViewChange={setQuranActiveView}
               onNotifyToast={showToast}
               onProgressSaved={() => {
                 refreshContinueReading(sessionUser.id);
@@ -3662,12 +4039,100 @@ export default function App() {
           <button
             type="button"
             onClick={() => setToast(null)}
-            className="fixed z-40 bottom-20 left-1/2 -translate-x-1/2 max-w-[90%] rounded-[13px] bg-[#1d3629] border border-[#3f6f54] px-4 py-2.5 text-[#dbf3e3] text-[12px] flex items-center gap-2 shadow-[0_12px_32px_rgba(0,0,0,0.65)]"
+            className={`fixed z-40 left-1/2 -translate-x-1/2 max-w-[90%] rounded-[13px] bg-[#1d3629] border border-[#3f6f54] px-4 py-2.5 text-[#dbf3e3] text-[12px] flex items-center gap-2 shadow-[0_12px_32px_rgba(0,0,0,0.65)] ${
+              showSurahMiniBar ? 'bottom-36' : 'bottom-20'
+            }`}
           >
             <Check size={15} className="text-[#55c69a] shrink-0" />
             <span>{toast}</span>
           </button>
         )}
+
+        {showSurahMiniBar &&
+          (() => {
+            const st = surahPlayer.state;
+            const pct =
+              st.duration > 0
+                ? Math.min(100, (st.currentTime / st.duration) * 100)
+                : 0;
+            return (
+              <div className="fixed bottom-[66px] left-1/2 -translate-x-1/2 z-30 w-[calc(100%-16px)] max-w-[464px] rounded-[16px] border border-[#365644] bg-[#0e1813]/96 backdrop-blur-md shadow-[0_10px_28px_rgba(0,0,0,0.65)] overflow-hidden">
+                <div className="w-full h-1 bg-[#080d0b]" dir="ltr">
+                  <div
+                    className="h-full bg-gradient-to-r from-[#3ca77a] to-[#c9ad72] transition-[width] duration-150"
+                    style={{ width: `${pct}%` }}
+                  />
+                </div>
+                <div className="px-3 py-2 flex items-center justify-between gap-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setQuranInitialJump(null);
+                      setQuranOpenAudioNonce((n) => n + 1);
+                      setTab('القرآن');
+                    }}
+                    className="flex items-center gap-2.5 min-w-0 flex-1 text-right"
+                  >
+                    <span className="w-9 h-9 rounded-[10px] bg-[#193b2c] border border-[#32674c] text-[#55c69a] grid place-items-center shrink-0">
+                      <Headphones size={16} />
+                    </span>
+                    <div className="min-w-0">
+                      <b className="block text-[12.5px] font-bold text-[#f4ead5] truncate">
+                        {st.surahName}
+                      </b>
+                      <small className="block text-[10.5px] text-[#9eb4a7] truncate">
+                        {st.reciterName}
+                      </small>
+                    </div>
+                  </button>
+
+                  <div className="flex items-center gap-1 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => surahPlayer.seekBy(-15)}
+                      aria-label="تأخير ١٥ ثانية"
+                      className="w-8 h-8 rounded-[9px] border border-[#24382d] bg-[#122019] text-[#d7e4dc] grid place-items-center"
+                    >
+                      <RotateCcw size={13} />
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => void surahPlayer.togglePlayPause()}
+                      aria-label={st.isPlaying ? 'إيقاف مؤقت' : 'تشغيل'}
+                      className="w-9 h-9 rounded-[10px] bg-[#247656] text-white grid place-items-center"
+                    >
+                      {st.isBuffering ? (
+                        <LoaderCircle size={15} className="animate-spin" />
+                      ) : st.isPlaying ? (
+                        <Pause size={15} />
+                      ) : (
+                        <Play size={15} />
+                      )}
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => surahPlayer.seekBy(15)}
+                      aria-label="تقديم ١٥ ثانية"
+                      className="w-8 h-8 rounded-[9px] border border-[#24382d] bg-[#122019] text-[#d7e4dc] grid place-items-center"
+                    >
+                      <RotateCw size={13} />
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={surahPlayer.stop}
+                      aria-label="إغلاق المشغل"
+                      className="w-8 h-8 rounded-[9px] border border-[#422a2d] bg-[#1b1214] text-[#e39b9b] grid place-items-center"
+                    >
+                      <X size={13} />
+                    </button>
+                  </div>
+                </div>
+              </div>
+            );
+          })()}
 
         <nav
           aria-label="التنقل الرئيسي"
@@ -3687,6 +4152,7 @@ export default function App() {
                     setLibraryPage(1);
                   }
                   if (item.name === 'القرآن') {
+                    setQuranOpenAudioNonce(0);
                     setQuranInitialJump(null);
                   }
                   setTab(item.name);

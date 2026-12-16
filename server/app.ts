@@ -59,6 +59,7 @@ import {
   normalizeReferralCode,
   type GamificationActionType,
   type GamificationStore,
+  type StoredUserGamification,
 } from './gamification.ts';
 import {
   adminBulkImportQuizQuestions,
@@ -118,6 +119,8 @@ export interface StoredNotice {
   id: string;
   title: string;
   body: string;
+  is_published?: boolean;
+  isSample?: boolean;
   created_at: string;
 }
 
@@ -1388,6 +1391,50 @@ function mergePostsWithStarterContent(dbPosts: StoredPost[]): StoredPost[] {
   return upgradedDbPosts;
 }
 
+function normalizeNoticesList(rawList: unknown[]): StoredNotice[] {
+  const byId = new Map<string, StoredNotice>();
+  for (const raw of rawList) {
+    if (!raw || typeof raw !== 'object') continue;
+    const item = raw as Record<string, unknown>;
+    if (item.is_published === false) continue;
+    const id = typeof item.id === 'string' ? item.id.trim() : '';
+    const title = typeof item.title === 'string' ? item.title.trim() : '';
+    const body = typeof item.body === 'string' ? item.body : '';
+    const created_at =
+      typeof item.created_at === 'string' && item.created_at.trim()
+        ? item.created_at
+        : new Date().toISOString();
+    if (!id || !title) continue;
+    if (!byId.has(id)) {
+      byId.set(id, {
+        id,
+        title,
+        body,
+        created_at,
+        ...(item.isSample === true ? { isSample: true } : {}),
+      });
+    }
+  }
+  return Array.from(byId.values()).sort((a, b) => {
+    const tDiff =
+      new Date(b.created_at).getTime() - new Date(a.created_at).getTime();
+    if (Number.isFinite(tDiff) && tDiff !== 0) return tDiff;
+    return b.id.localeCompare(a.id);
+  });
+}
+
+function syncStoreNoticesMirror(notices: StoredNotice[]): void {
+  const real = normalizeNoticesList(notices).filter(
+    (n) => !n.isSample && n.id !== 'notice-starter-1'
+  );
+  if (real.length === 0) return;
+  const store = getContentStore();
+  saveContentStore({
+    ...store,
+    notices: real.slice(0, 50),
+  });
+}
+
 function formatSupabaseDbError(
   err: { message?: string; code?: string } | null | undefined,
   fallback: string
@@ -1532,47 +1579,69 @@ export function createApiRouter(): express.Router {
 
   // Public content read (serves Supabase first, falls back cleanly to server-store or starter posts)
   router.get('/content', async (req: Request, res: Response) => {
-    const sb =
-      getSupabaseAdminClient() ||
-      getSupabaseClientFromRequestBearer(req) ||
-      getSupabaseAuthClient();
+    const sbAdmin = getSupabaseAdminClient();
+    const sbBearer = getSupabaseClientFromRequestBearer(req);
+    const sb = sbAdmin || sbBearer || getSupabaseAuthClient();
+    const canReadNotificationsFromSb = Boolean(sbAdmin || sbBearer);
 
     if (sb) {
       try {
-        const [{ data: posts, error: pErr }, { data: notices, error: nErr }] =
-          await Promise.all([
-            sb
-              .from('posts')
-              .select('*')
-              .eq('is_published', true)
-              .order('created_at', { ascending: false }),
-            sb
-              .from('notifications')
-              .select('*')
-              .order('created_at', { ascending: false })
-              .limit(50),
-          ]);
+        const [{ data: posts, error: pErr }, noticesQueryRes] = await Promise.all([
+          sb
+            .from('posts')
+            .select('*')
+            .eq('is_published', true)
+            .order('created_at', { ascending: false }),
+          canReadNotificationsFromSb
+            ? sb
+                .from('notifications')
+                .select('*')
+                .order('created_at', { ascending: false })
+                .limit(50)
+            : Promise.resolve({ data: null, error: { message: 'auth_required_for_notices' } }),
+        ]);
 
         if (!pErr) {
           const dbPosts = (posts ?? []) as StoredPost[];
           const resolvedPosts = mergePostsWithStarterContent(dbPosts);
+          const nErr = noticesQueryRes.error;
+          const noticesData = noticesQueryRes.data;
 
-          const rawNotices = !nErr && Array.isArray(notices)
-            ? notices.filter(
-                (n) => (n as { is_published?: boolean }).is_published !== false
-              )
-            : [];
+          if (canReadNotificationsFromSb && !nErr && Array.isArray(noticesData)) {
+            const dbNotices = normalizeNoticesList(noticesData);
+            if (dbNotices.length > 0) {
+              syncStoreNoticesMirror(dbNotices);
+            }
+            const resolvedNotices =
+              dbNotices.length > 0
+                ? dbNotices
+                : DEFAULT_NOTICES.map((n) => ({ ...n, isSample: true }));
+
+            res.json({
+              source: 'supabase',
+              hasDatabasePosts: dbPosts.length > 0,
+              noticesAuthoritative: true,
+              posts: resolvedPosts,
+              notices: resolvedNotices,
+            });
+            return;
+          }
+
           const store = getContentStore();
+          const storeRealNotices = normalizeNoticesList(store.notices).filter(
+            (n) => !n.isSample && n.id !== 'notice-starter-1'
+          );
           const fallbackNotices =
-            Array.isArray(store.notices) && store.notices.length > 0
-              ? store.notices
-              : DEFAULT_NOTICES;
+            storeRealNotices.length > 0
+              ? storeRealNotices
+              : DEFAULT_NOTICES.map((n) => ({ ...n, isSample: true }));
 
           res.json({
             source: 'supabase',
             hasDatabasePosts: dbPosts.length > 0,
+            noticesAuthoritative: false,
             posts: resolvedPosts,
-            notices: rawNotices.length > 0 ? rawNotices : fallbackNotices,
+            notices: fallbackNotices,
           });
           return;
         }
@@ -1583,11 +1652,18 @@ export function createApiRouter(): express.Router {
 
     const store = getContentStore();
     const published = store.posts.filter((p) => p.is_published !== false);
+    const storeRealNotices = normalizeNoticesList(store.notices).filter(
+      (n) => !n.isSample && n.id !== 'notice-starter-1'
+    );
+    const hasCustomLocalNotices = storeRealNotices.length > 0;
     res.json({
       source: 'server-store',
       hasDatabasePosts: published.length > 0,
+      noticesAuthoritative: hasCustomLocalNotices && !isSupabaseUrlConfigured(),
       posts: published,
-      notices: store.notices,
+      notices: hasCustomLocalNotices
+        ? storeRealNotices
+        : DEFAULT_NOTICES.map((n) => ({ ...n, isSample: true })),
     });
   });
 
@@ -2546,21 +2622,42 @@ export function createApiRouter(): express.Router {
 
   async function buildGamificationResponse(
     sb: SupabaseClient | null,
-    user: { userId: string; displayName: string; avatarUrl: string | null }
+    user: { userId: string; displayName: string; avatarUrl: string | null },
+    preloadedRecord?: StoredUserGamification
   ) {
-    const { record, source } = await ensureUserGamification({
-      sb,
-      getLocalStore: getGamificationStore,
-      saveLocalStore: saveGamificationStore,
-      userId: user.userId,
-      displayName: user.displayName,
-      avatarUrl: user.avatarUrl,
-    });
-    const leaderboard = await getLeaderboard({
+    let record: StoredUserGamification;
+    let source: 'supabase' | 'server-store';
+    if (preloadedRecord) {
+      record = preloadedRecord;
+      source = sb ? 'supabase' : 'server-store';
+    } else {
+      const ensured = await ensureUserGamification({
+        sb,
+        getLocalStore: getGamificationStore,
+        saveLocalStore: saveGamificationStore,
+        userId: user.userId,
+        displayName: user.displayName,
+        avatarUrl: user.avatarUrl,
+      });
+      record = ensured.record;
+      source = ensured.source;
+    }
+
+    const leaderboardPromise = getLeaderboard({
       sb,
       getLocalStore: getGamificationStore,
       currentUserId: user.userId,
-    });
+    }).catch(() => []);
+
+    const leaderboard = preloadedRecord
+      ? await Promise.race([
+          leaderboardPromise,
+          new Promise<
+            Awaited<ReturnType<typeof getLeaderboard>>
+          >((resolve) => setTimeout(() => resolve([]), 2000)),
+        ])
+      : await leaderboardPromise;
+
     const badge = computeBadgeProgress(record.points);
     const goal = computeGoalProgress(record.points);
 
@@ -2769,7 +2866,11 @@ export function createApiRouter(): express.Router {
         selectedIndex,
       });
 
-      const summary = await buildGamificationResponse(sb, authUser);
+      const summary = await buildGamificationResponse(
+        sb,
+        authUser,
+        outcome.gamificationRecord
+      );
       res.json({
         ok: true,
         alreadyAnswered: outcome.alreadyAnswered,
@@ -3086,6 +3187,14 @@ export function createApiRouter(): express.Router {
             noticeWarning = msg;
           } else {
             savedNotice = verifiedNotice as StoredNotice;
+            const contentStore = getContentStore();
+            const existingReal = normalizeNoticesList(contentStore.notices).filter(
+              (n) => !n.isSample && n.id !== 'notice-starter-1' && n.id !== savedNotice!.id
+            );
+            saveContentStore({
+              ...contentStore,
+              notices: [savedNotice, ...existingReal].slice(0, 50),
+            });
           }
         }
       } else {
@@ -3175,16 +3284,25 @@ export function createApiRouter(): express.Router {
           const dbPosts = (posts ?? []) as StoredPost[];
           const merged = mergePostsWithStarterContent(dbPosts);
           const store = getContentStore();
-          const dbNotices = !nErr && Array.isArray(notices) ? notices : [];
+          const dbNotices = !nErr && Array.isArray(notices) ? normalizeNoticesList(notices) : [];
+          if (dbNotices.length > 0) {
+            syncStoreNoticesMirror(dbNotices);
+          }
+          const storeRealNotices = normalizeNoticesList(store.notices).filter(
+            (n) => !n.isSample && n.id !== 'notice-starter-1'
+          );
           const resolvedNotices =
-            dbNotices.length > 0
-              ? dbNotices
-              : store.notices.length > 0
-              ? store.notices
-              : DEFAULT_NOTICES;
+            !nErr && Array.isArray(notices)
+              ? dbNotices.length > 0
+                ? dbNotices
+                : DEFAULT_NOTICES.map((n) => ({ ...n, isSample: true }))
+              : storeRealNotices.length > 0
+              ? storeRealNotices
+              : DEFAULT_NOTICES.map((n) => ({ ...n, isSample: true }));
 
           res.json({
             source: 'supabase',
+            noticesAuthoritative: !nErr,
             posts: merged,
             notices: resolvedNotices,
           });
@@ -3194,8 +3312,9 @@ export function createApiRouter(): express.Router {
           const store = getContentStore();
           res.json({
             source: 'server-store',
+            noticesAuthoritative: false,
             posts: store.posts,
-            notices: store.notices,
+            notices: normalizeNoticesList(store.notices),
             schemaMissing: true,
           });
           return;
@@ -3208,8 +3327,9 @@ export function createApiRouter(): express.Router {
         const store = getContentStore();
         res.json({
           source: 'server-store',
+          noticesAuthoritative: false,
           posts: store.posts,
-          notices: store.notices,
+          notices: normalizeNoticesList(store.notices),
           warning: formatted.message,
         });
         return;
@@ -3217,8 +3337,9 @@ export function createApiRouter(): express.Router {
         const store = getContentStore();
         res.json({
           source: 'server-store',
+          noticesAuthoritative: false,
           posts: store.posts,
-          notices: store.notices,
+          notices: normalizeNoticesList(store.notices),
         });
         return;
       }
@@ -3227,8 +3348,9 @@ export function createApiRouter(): express.Router {
     const store = getContentStore();
     res.json({
       source: 'server-store',
+      noticesAuthoritative: !isSupabaseUrlConfigured(),
       posts: store.posts,
-      notices: store.notices,
+      notices: normalizeNoticesList(store.notices),
     });
   });
 
@@ -3687,6 +3809,13 @@ export function createApiRouter(): express.Router {
       if (sb) {
         const { error } = await sb.from('notifications').delete().eq('id', id);
         if (!error) {
+          const store = getContentStore();
+          if (store.notices.some((n) => n.id === id)) {
+            saveContentStore({
+              ...store,
+              notices: store.notices.filter((n) => n.id !== id),
+            });
+          }
           res.json({ ok: true });
           return;
         }

@@ -152,7 +152,27 @@ function isMissingQuizRelationError(err: unknown): boolean {
 const userQuizLocks = new Map<string, Promise<unknown>>();
 function withUserQuizLock<T>(userId: string, task: () => Promise<T>): Promise<T> {
   const previous = userQuizLocks.get(userId) || Promise.resolve();
-  const next = previous.catch(() => undefined).then(task);
+  const runGuarded = async () => {
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    try {
+      return await Promise.race([
+        task(),
+        new Promise<never>((_resolve, reject) => {
+          timer = setTimeout(() => {
+            reject(
+              Object.assign(
+                new Error('انتهت مهلة معالجة السؤال في الخادم، يرجى إعادة المحاولة.'),
+                { httpStatus: 504 }
+              )
+            );
+          }, 15_000);
+        }),
+      ]);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  };
+  const next = previous.catch(() => undefined).then(runGuarded);
   const cleanup = next
     .catch(() => undefined)
     .finally(() => {
@@ -1089,49 +1109,91 @@ async function submitQuizAnswerInternal(params: {
       });
     }
 
-    const updatedDaily = await getDailyQuizStateInternal({
-      sb,
-      getQuizStore,
-      saveQuizStore,
-      userId,
-      dayDateOverride: today,
-    });
-
-    const dailyCompleted = updatedDaily.status === 'completed';
     const now = new Date().toISOString();
-    await sb
-      .from('quiz_daily_progress')
-      .update({
-        answered_count: updatedDaily.answeredCount,
-        correct_count: updatedDaily.correctCount,
-        points_earned: updatedDaily.todayPointsEarned,
-        status: updatedDaily.status,
-        completed_at: dailyCompleted ? now : null,
-      })
-      .eq('user_id', userId)
-      .eq('day_date', today);
+    const updatedQuestions = initialDaily.questions.map((q) =>
+      q.id === cleanQuestionId
+        ? {
+            ...q,
+            answered: true,
+            selectedIndex: cleanIdx,
+            isCorrect,
+            pointsAwarded: candidatePoints,
+            answeredAt: now,
+            correctIndex: question.correct_index,
+            explanation: question.explanation,
+            wrongOptionsNote: question.wrong_options_note,
+            reference: question.reference,
+          }
+        : q
+    );
+    const answeredCount = updatedQuestions.filter((q) => q.answered).length;
+    const correctCount = updatedQuestions.filter(
+      (q) => q.answered && q.isCorrect
+    ).length;
+    const wrongCount = answeredCount - correctCount;
+    const dailyTarget = updatedQuestions.length || initialDaily.dailyTarget;
+    const dailyCompleted = dailyTarget > 0 && answeredCount >= dailyTarget;
+    const nextStatus: 'not_started' | 'in_progress' | 'completed' = dailyCompleted
+      ? 'completed'
+      : answeredCount > 0
+      ? 'in_progress'
+      : 'not_started';
+    const firstUnansweredIdx = updatedQuestions.findIndex((q) => !q.answered);
 
-    // Ensure started_at is set on first answer
-    await sb
-      .from('quiz_daily_progress')
-      .update({ started_at: now })
-      .eq('user_id', userId)
-      .eq('day_date', today)
-      .is('started_at', null);
+    const updatedDaily: ClientDailyQuizState = {
+      ...initialDaily,
+      status: nextStatus,
+      statusArabic: buildStatusArabic(nextStatus),
+      answeredCount,
+      correctCount,
+      wrongCount,
+      todayPointsEarned: correctCount * QUIZ_CORRECT_POINTS,
+      currentQuestionIndex:
+        firstUnansweredIdx >= 0
+          ? firstUnansweredIdx
+          : Math.max(0, updatedQuestions.length - 1),
+      completedAt: dailyCompleted ? initialDaily.completedAt || now : null,
+      completionMessage: dailyCompleted ? QUIZ_DAILY_COMPLETION_MESSAGE : null,
+      questions: updatedQuestions,
+      stats: {
+        ...initialDaily.stats,
+        totalAnsweredEver: (initialDaily.stats?.totalAnsweredEver ?? 0) + 1,
+        totalCorrectEver:
+          (initialDaily.stats?.totalCorrectEver ?? 0) + (isCorrect ? 1 : 0),
+      },
+    };
 
-    const pointsOutcome = await awardQuizPoints({
-      sb,
-      getLocalStore: getGamificationStore,
-      saveLocalStore: saveGamificationStore,
-      userId,
-      displayName,
-      avatarUrl,
-      questionId: cleanQuestionId,
-      category: question.category,
-      isCorrect,
-      dailyCompleted,
-      dailyCorrectCount: updatedDaily.correctCount,
-    });
+    const progressUpdatePayload: Record<string, unknown> = {
+      answered_count: updatedDaily.answeredCount,
+      correct_count: updatedDaily.correctCount,
+      points_earned: updatedDaily.todayPointsEarned,
+      status: updatedDaily.status,
+      completed_at: dailyCompleted ? now : null,
+    };
+    if (initialDaily.answeredCount === 0) {
+      progressUpdatePayload.started_at = now;
+    }
+
+    const [, pointsOutcome] = await Promise.all([
+      sb
+        .from('quiz_daily_progress')
+        .update(progressUpdatePayload)
+        .eq('user_id', userId)
+        .eq('day_date', today),
+      awardQuizPoints({
+        sb,
+        getLocalStore: getGamificationStore,
+        saveLocalStore: saveGamificationStore,
+        userId,
+        displayName,
+        avatarUrl,
+        questionId: cleanQuestionId,
+        category: question.category,
+        isCorrect,
+        dailyCompleted,
+        dailyCorrectCount: updatedDaily.correctCount,
+      }),
+    ]);
 
     return {
       ok: true,

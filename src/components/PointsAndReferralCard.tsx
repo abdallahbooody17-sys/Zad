@@ -10,7 +10,6 @@ import {
   Target,
   Trophy,
   UserPlus,
-  UserRound,
 } from 'lucide-react';
 import type { GamificationSummary } from '../types';
 import {
@@ -379,66 +378,6 @@ export const PointsAndReferralCard: React.FC<PointsAndReferralCardProps> = ({
         </div>
       )}
 
-      {/* لوحة الشرف الإيمانية */}
-      {summary.leaderboard.length > 0 && (
-        <div className="rounded-[20px] border border-[#202c26] bg-[#101513] overflow-hidden">
-          <div className="px-4 py-3 border-b border-[#1c2621] flex items-center gap-2">
-            <Trophy size={15} className="text-[#c9ad72]" />
-            <h3 className="text-[13px] font-bold text-[#f1f2ec]">
-              لوحة الشرف — المتنافسون في الخير
-            </h3>
-          </div>
-          <div className="divide-y divide-[#1a231e]">
-            {summary.leaderboard.map((entry) => (
-              <div
-                key={`${entry.rank}-${entry.display_name}`}
-                className={`px-4 py-2.5 flex items-center justify-between gap-2.5 ${
-                  entry.is_me ? 'bg-[#14251d]/70' : ''
-                }`}
-              >
-                <div className="flex items-center gap-2.5 min-w-0">
-                  <span
-                    className={`w-6 h-6 rounded-full text-[11px] font-bold grid place-items-center shrink-0 tabular-nums ${
-                      entry.rank === 1
-                        ? 'bg-[#3b2f13] text-[#f0d89d] border border-[#7c642b]'
-                        : entry.rank === 2
-                        ? 'bg-[#212b26] text-[#d5ded8]'
-                        : entry.rank === 3
-                        ? 'bg-[#2a2019] text-[#d8b48c]'
-                        : 'bg-[#131a17] text-[#8d9b92]'
-                    }`}
-                  >
-                    {entry.rank}
-                  </span>
-                  {entry.avatar_url ? (
-                    <img
-                      src={entry.avatar_url}
-                      alt={entry.display_name}
-                      className="w-8 h-8 rounded-[10px] object-cover border border-[#2d4539] shrink-0"
-                    />
-                  ) : (
-                    <span className="w-8 h-8 rounded-[10px] bg-[#172820] border border-[#294437] text-[#55c69a] grid place-items-center shrink-0">
-                      <UserRound size={14} />
-                    </span>
-                  )}
-                  <div className="min-w-0">
-                    <b className="block text-[12px] text-[#f1f2ec] truncate">
-                      {entry.display_name}
-                      {entry.is_me ? ' (أنت)' : ''}
-                    </b>
-                    <small className="text-[10px] text-[#8d9b92]">
-                      {entry.badge_title}
-                    </small>
-                  </div>
-                </div>
-                <span className="shrink-0 text-[12px] font-bold text-[#c9ad72] tabular-nums">
-                  {entry.points} نقطة
-                </span>
-              </div>
-            ))}
-          </div>
-        </div>
-      )}
     </div>
   );
 };
