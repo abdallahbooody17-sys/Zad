@@ -459,10 +459,23 @@ export function sanitizeTargetUrl(raw: unknown): string {
   if (trimmed.startsWith('/') && !trimmed.startsWith('//')) {
     return trimmed.slice(0, 400);
   }
+  const appOrigin = (() => {
+    const rawAppUrl = (process.env.APP_URL || '').trim();
+    if (!rawAppUrl) return null;
+    try {
+      return new URL(rawAppUrl).origin;
+    } catch {
+      return null;
+    }
+  })();
   try {
     const parsed = new URL(trimmed);
-    if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
-      return parsed.href.slice(0, 400);
+    if (
+      (parsed.protocol === 'https:' || parsed.protocol === 'http:') &&
+      appOrigin &&
+      parsed.origin === appOrigin
+    ) {
+      return `${parsed.pathname}${parsed.search}${parsed.hash}`.slice(0, 400) || '/';
     }
   } catch {
     return '/';
@@ -554,7 +567,12 @@ export function isValidPushEndpoint(raw: unknown): raw is string {
   if (!trimmed || trimmed.length > 1500) return false;
   try {
     const parsed = new URL(trimmed);
-    return parsed.protocol === 'https:';
+    return (
+      parsed.protocol === 'https:' &&
+      !parsed.username &&
+      !parsed.password &&
+      !isDisallowedPrivateHost(parsed.hostname)
+    );
   } catch {
     return false;
   }

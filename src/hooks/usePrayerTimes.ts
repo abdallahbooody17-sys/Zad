@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import type {
   EgyptCityItem,
   PrayerNameKey,
@@ -195,6 +195,8 @@ export function usePrayerTimes() {
   const [nextPrayer, setNextPrayer] = useState<NextPrayerCountdown | null>(() =>
     computeNextPrayer(data)
   );
+  const dataRef = useRef<PrayerTimesPayload | null>(data);
+  dataRef.current = data;
 
   const loadCities = useCallback(async () => {
     const cachedCities = await idbGetKV<EgyptCityItem[]>('prayer_cities');
@@ -216,22 +218,21 @@ export function usePrayerTimes() {
     }
   }, []);
 
-  const fetchTimings = useCallback(
-    async (loc: SavedPrayerLocation) => {
-      const locKey =
-        loc.mode === 'city' && loc.cityKey
-          ? `city:${loc.cityKey}`
-          : `gps:${loc.lat.toFixed(2)}:${loc.lon.toFixed(2)}`;
+  const fetchTimings = useCallback(async (loc: SavedPrayerLocation) => {
+    const locKey =
+      loc.mode === 'city' && loc.cityKey
+        ? `city:${loc.cityKey}`
+        : `gps:${loc.lat.toFixed(2)}:${loc.lon.toFixed(2)}`;
 
-      if (!data) {
-        const idbCached =
-          (await loadOfflinePrayerTimes(locKey)) ||
-          (await loadOfflinePrayerTimes('latest'));
-        if (idbCached?.timings) {
-          setData(idbCached);
-          setNextPrayer(computeNextPrayer(idbCached));
-        }
+    if (!dataRef.current) {
+      const idbCached =
+        (await loadOfflinePrayerTimes(locKey)) ||
+        (await loadOfflinePrayerTimes('latest'));
+      if (idbCached?.timings) {
+        setData(idbCached);
+        setNextPrayer(computeNextPrayer(idbCached));
       }
+    }
 
       if (typeof navigator !== 'undefined' && !navigator.onLine) {
         setLoading(false);
@@ -279,28 +280,26 @@ export function usePrayerTimes() {
         } catch {
           // Ignore storage error
         }
-      } catch (err: unknown) {
-        if (!data) {
-          const idbCached =
-            (await loadOfflinePrayerTimes(locKey)) ||
-            (await loadOfflinePrayerTimes('latest'));
-          if (idbCached?.timings) {
-            setData(idbCached);
-            setNextPrayer(computeNextPrayer(idbCached));
-          } else {
-            setError(
-              err instanceof Error
-                ? err.message
-                : 'تعذر الاتصال لجلب مواقيت الصلاة الحقيقية.'
-            );
-          }
+    } catch (err: unknown) {
+      if (!dataRef.current) {
+        const idbCached =
+          (await loadOfflinePrayerTimes(locKey)) ||
+          (await loadOfflinePrayerTimes('latest'));
+        if (idbCached?.timings) {
+          setData(idbCached);
+          setNextPrayer(computeNextPrayer(idbCached));
+        } else {
+          setError(
+            err instanceof Error
+              ? err.message
+              : 'تعذر الاتصال لجلب مواقيت الصلاة الحقيقية.'
+          );
         }
-      } finally {
-        setLoading(false);
       }
-    },
-    [data]
-  );
+    } finally {
+      setLoading(false);
+    }
+  }, []);
 
   useEffect(() => {
     void loadCities();

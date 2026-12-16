@@ -59,7 +59,7 @@ import {
   type QuranSectionView,
 } from './components/quran/QuranSection';
 import { QuizSection } from './components/quiz/QuizSection';
-import { RARE_RECITATIONS } from './data/rareRecitations';
+import { RARE_RECITATIONS } from './utils/rareRecitations';
 import { useOnboarding } from './hooks/useOnboarding';
 import { useWebPush } from './hooks/useWebPush';
 import { isSupabaseConfigured, supabase } from './lib/supabase';
@@ -274,6 +274,7 @@ export default function App() {
   const gamificationReqSeqRef = useRef(0);
   const dailyQuizLoadedKeyRef = useRef<string | null>(null);
   const dailyQuizInFlightRef = useRef<{ key: string; promise: Promise<void> } | null>(null);
+  const lastFocusSyncAtRef = useRef<number>(0);
 
   const adminTokenRef = useRef<string | null>(adminToken);
   adminTokenRef.current = adminToken;
@@ -2268,19 +2269,30 @@ export default function App() {
       }, 350);
     };
 
-    const onFocusOrVisible = () => {
-      if (document.visibilityState === 'visible') {
-        void loadContent(undefined, { silent: true });
-        void loadGamification();
+    const syncOnActive = () => {
+      if (document.visibilityState !== 'visible') return;
+      const now = Date.now();
+      if (now - lastFocusSyncAtRef.current < 5000) return;
+      lastFocusSyncAtRef.current = now;
+      void loadContent(undefined, { silent: true });
+      void loadGamification();
+      const todayKey = `${sessionUserId}:${getClientCairoDateString()}`;
+      if (dailyQuizLoadedKeyRef.current !== todayKey) {
+        void loadDailyQuiz();
       }
     };
-    window.addEventListener('focus', onFocusOrVisible);
-    document.addEventListener('visibilitychange', onFocusOrVisible);
+    window.addEventListener('focus', syncOnActive);
+    document.addEventListener('visibilitychange', syncOnActive);
+    const pollIntervalMs = isSupabaseConfigured && supabase ? 60000 : 25000;
     const intervalId = window.setInterval(() => {
       if (document.visibilityState === 'visible') {
         void loadContent(undefined, { silent: true });
+        const todayKey = `${sessionUserId}:${getClientCairoDateString()}`;
+        if (dailyQuizLoadedKeyRef.current !== todayKey) {
+          void loadDailyQuiz();
+        }
       }
-    }, 20000);
+    }, pollIntervalMs);
 
     let realtimeChannel: ReturnType<NonNullable<typeof supabase>['channel']> | null =
       null;
@@ -2329,14 +2341,14 @@ export default function App() {
         window.clearTimeout(realtimeContentTimerRef.current);
         realtimeContentTimerRef.current = null;
       }
-      window.removeEventListener('focus', onFocusOrVisible);
-      document.removeEventListener('visibilitychange', onFocusOrVisible);
+      window.removeEventListener('focus', syncOnActive);
+      document.removeEventListener('visibilitychange', syncOnActive);
       window.clearInterval(intervalId);
       if (realtimeChannel && supabase) {
         void supabase.removeChannel(realtimeChannel);
       }
     };
-  }, [sessionUserId, loadContent, loadGamification, applyFetchedNotices]);
+  }, [sessionUserId, loadContent, loadGamification, loadDailyQuiz, applyFetchedNotices]);
 
   useEffect(() => {
     if (!sessionUserId || loading) return;
@@ -3775,16 +3787,6 @@ export default function App() {
                       pName !== 'مستخدم زاد المسلم'
                     ) {
                       return pName;
-                    }
-                    const lbMeName = gamification?.leaderboard
-                      .find((entry) => entry.is_me)
-                      ?.display_name?.trim();
-                    if (
-                      lbMeName &&
-                      lbMeName !== 'عضو زاد المسلم' &&
-                      lbMeName !== 'مستخدم زاد المسلم'
-                    ) {
-                      return lbMeName;
                     }
                     return (
                       pName ||

@@ -1889,8 +1889,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                       }`}
                     >
                       <span
-                        className={`absolute top-0.5 w-5 h-5 rounded-full bg-white transition-transform ${
-                          rem.is_enabled ? 'right-1' : 'right-6 bg-[#8d9b92]'
+                        className={`absolute top-0.5 w-5 h-5 rounded-full transition-all ${
+                          rem.is_enabled ? 'right-1 bg-white' : 'right-6 bg-[#8d9b92]'
                         }`}
                       />
                     </button>

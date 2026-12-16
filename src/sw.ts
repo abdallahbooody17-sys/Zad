@@ -310,11 +310,14 @@ function sanitizeNotificationUrl(rawUrl?: string): string {
   if (!rawUrl || typeof rawUrl !== 'string') return '/';
   const trimmed = rawUrl.trim();
   if (!trimmed) return '/';
-  if (trimmed.startsWith('/')) return trimmed;
+  if (trimmed.startsWith('/') && !trimmed.startsWith('//')) return trimmed;
   try {
     const parsed = new URL(trimmed, sw.location.origin);
-    if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
-      return parsed.href;
+    if (
+      (parsed.protocol === 'https:' || parsed.protocol === 'http:') &&
+      parsed.origin === sw.location.origin
+    ) {
+      return `${parsed.pathname}${parsed.search}${parsed.hash}` || '/';
     }
   } catch {
     return '/';

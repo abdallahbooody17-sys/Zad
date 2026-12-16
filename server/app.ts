@@ -687,6 +687,51 @@ function pickValidAvatar(...candidates: Array<string | null | undefined>): strin
   return null;
 }
 
+const MEMBER_DETAILS_CACHE_TTL_MS = 45_000;
+const MAX_MEMBER_DETAILS_CACHE_ENTRIES = 2000;
+
+interface CachedMemberDetails {
+  role: 'admin' | 'member';
+  fullName: string | null;
+  avatarUrl: string | null;
+  phone: string | null;
+  expiresAt: number;
+}
+
+const memberDetailsCache = new Map<string, CachedMemberDetails>();
+
+function invalidateMemberDetailsCache(userId: string): void {
+  memberDetailsCache.delete(userId);
+}
+
+const authRateLimitBuckets = new Map<string, number[]>();
+
+function checkAuthRateLimit(
+  req: Request,
+  scope: string,
+  maxRequests: number,
+  windowMs: number
+): boolean {
+  const clientIp = (req.ip || req.socket?.remoteAddress || 'unknown').trim();
+  const key = `${scope}:${clientIp}`;
+  const now = Date.now();
+  const cutoff = now - windowMs;
+  const existing = (authRateLimitBuckets.get(key) || []).filter((ts) => ts > cutoff);
+  if (existing.length >= maxRequests) {
+    authRateLimitBuckets.set(key, existing);
+    return false;
+  }
+  existing.push(now);
+  authRateLimitBuckets.set(key, existing);
+  if (authRateLimitBuckets.size > 5000) {
+    for (const [k, list] of authRateLimitBuckets.entries()) {
+      const fresh = list.filter((ts) => ts > cutoff);
+      if (fresh.length === 0) authRateLimitBuckets.delete(k);
+    }
+  }
+  return true;
+}
+
 async function resolveMemberDetailsFromSupabase(
   sb: SupabaseClient,
   userId: string,
@@ -701,6 +746,15 @@ async function resolveMemberDetailsFromSupabase(
   avatarUrl: string | null;
   phone: string | null;
 }> {
+  const cached = memberDetailsCache.get(userId);
+  if (cached && cached.expiresAt > Date.now()) {
+    return {
+      role: cached.role,
+      fullName: cached.fullName || fallback?.fullName || null,
+      avatarUrl: cached.avatarUrl || fallback?.avatarUrl || null,
+      phone: cached.phone || fallback?.phone || null,
+    };
+  }
   let role: 'admin' | 'member' = 'member';
   let profName: string | null = null;
   let profAvatar: string | null = null;
@@ -797,6 +851,18 @@ async function resolveMemberDetailsFromSupabase(
       // Non-fatal backfill
     }
   }
+
+  if (memberDetailsCache.size >= MAX_MEMBER_DETAILS_CACHE_ENTRIES) {
+    const firstKey = memberDetailsCache.keys().next().value;
+    if (firstKey) memberDetailsCache.delete(firstKey);
+  }
+  memberDetailsCache.set(userId, {
+    role,
+    fullName,
+    avatarUrl,
+    phone,
+    expiresAt: Date.now() + MEMBER_DETAILS_CACHE_TTL_MS,
+  });
 
   return { role, fullName, avatarUrl, phone };
 }
@@ -1684,6 +1750,10 @@ export function createApiRouter(): express.Router {
 
   // One-time first-run admin passcode setup (locks automatically once claimed or when env is set)
   router.post('/admin/setup', (req: Request, res: Response) => {
+    if (!checkAuthRateLimit(req, 'admin-setup', 12, 15 * 60 * 1000)) {
+      res.status(429).json({ error: 'تم تجاوز عدد المحاولات المسموح به. انتظر قليلاً وحاول مجدداً.' });
+      return;
+    }
     if (getEnvPasscode()) {
       res.status(409).json({
         error: 'تم تعيين رمز مرور الأدمن عبر متغير البيئة ADMIN_PASSCODE.',
@@ -1717,6 +1787,10 @@ export function createApiRouter(): express.Router {
 
   // Admin passcode login
   router.post('/admin/login', (req: Request, res: Response) => {
+    if (!checkAuthRateLimit(req, 'admin-login', 12, 15 * 60 * 1000)) {
+      res.status(429).json({ error: 'تم تجاوز عدد محاولات تسجيل الدخول. يرجى الانتظار ١٥ دقيقة.' });
+      return;
+    }
     const envPasscode = getEnvPasscode();
     const authStore = getAuthStore();
     if (!envPasscode && !authStore.passcodeHash) {
@@ -1853,6 +1927,10 @@ export function createApiRouter(): express.Router {
 
   // Member registration by name + 11-digit phone + password (always role = 'member')
   router.post('/member/register', async (req: Request, res: Response) => {
+    if (!checkAuthRateLimit(req, 'member-register', 30, 15 * 60 * 1000)) {
+      res.status(429).json({ error: 'تم تجاوز عدد محاولات التسجيل المسموح بها. يرجى الانتظار قليلاً.' });
+      return;
+    }
     try {
       const obj = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<
         string,
@@ -2078,6 +2156,10 @@ export function createApiRouter(): express.Router {
         return;
       }
 
+      if (!checkAuthRateLimit(req, 'member-login', 30, 15 * 60 * 1000)) {
+        res.status(429).json({ error: 'تم تجاوز عدد محاولات تسجيل الدخول. يرجى الانتظار قليلاً.' });
+        return;
+      }
       const store = getMembersStore();
       let member = store.members.find((m) => m.phone === phone);
 
@@ -2120,16 +2202,25 @@ export function createApiRouter(): express.Router {
               signInErr &&
               signInErr.message.toLowerCase().includes('invalid login')
             ) {
-              // Check if user exists in Supabase Auth so we distinguish wrong password vs unregistered
+              // Indexed profiles lookup instead of scanning 1000 auth users
               const sbAdmin = getSupabaseAdminClient();
               if (sbAdmin) {
-                const { data: listData } = await sbAdmin.auth.admin.listUsers({
-                  page: 1,
-                  perPage: 1000,
-                });
-                const existsInSb = listData?.users?.some(
-                  (u) => u.email === phoneToInternalEmail(phone)
-                );
+                const { data: byEmail } = await sbAdmin
+                  .from('profiles')
+                  .select('id')
+                  .eq('email', phoneToInternalEmail(phone))
+                  .maybeSingle();
+                const existsInSb = byEmail
+                  ? true
+                  : Boolean(
+                      (
+                        await sbAdmin
+                          .from('profiles')
+                          .select('id')
+                          .eq('phone', phone)
+                          .maybeSingle()
+                      ).data
+                    );
                 if (existsInSb) {
                   res.status(401).json({ error: 'كلمة المرور غير صحيحة.' });
                   return;
@@ -2300,6 +2391,7 @@ export function createApiRouter(): express.Router {
       }
     }
 
+    invalidateMemberDetailsCache(authUser.userId);
     await ensureUserGamification({
       sb,
       getLocalStore: getGamificationStore,
@@ -2382,6 +2474,7 @@ export function createApiRouter(): express.Router {
       }
     }
 
+    invalidateMemberDetailsCache(authUser.userId);
     await ensureUserGamification({
       sb,
       getLocalStore: getGamificationStore,
@@ -2432,6 +2525,7 @@ export function createApiRouter(): express.Router {
       }
     }
 
+    invalidateMemberDetailsCache(authUser.userId);
     await ensureUserGamification({
       sb,
       getLocalStore: getGamificationStore,
@@ -2623,7 +2717,8 @@ export function createApiRouter(): express.Router {
   async function buildGamificationResponse(
     sb: SupabaseClient | null,
     user: { userId: string; displayName: string; avatarUrl: string | null },
-    preloadedRecord?: StoredUserGamification
+    preloadedRecord?: StoredUserGamification,
+    includeLeaderboard = false
   ) {
     let record: StoredUserGamification;
     let source: 'supabase' | 'server-store';
@@ -2643,20 +2738,23 @@ export function createApiRouter(): express.Router {
       source = ensured.source;
     }
 
-    const leaderboardPromise = getLeaderboard({
-      sb,
-      getLocalStore: getGamificationStore,
-      currentUserId: user.userId,
-    }).catch(() => []);
+    let leaderboard: Awaited<ReturnType<typeof getLeaderboard>> = [];
+    if (includeLeaderboard) {
+      const leaderboardPromise = getLeaderboard({
+        sb,
+        getLocalStore: getGamificationStore,
+        currentUserId: user.userId,
+      }).catch(() => []);
 
-    const leaderboard = preloadedRecord
-      ? await Promise.race([
-          leaderboardPromise,
-          new Promise<
-            Awaited<ReturnType<typeof getLeaderboard>>
-          >((resolve) => setTimeout(() => resolve([]), 2000)),
-        ])
-      : await leaderboardPromise;
+      leaderboard = preloadedRecord
+        ? await Promise.race([
+            leaderboardPromise,
+            new Promise<Awaited<ReturnType<typeof getLeaderboard>>>((resolve) =>
+              setTimeout(() => resolve([]), 2000)
+            ),
+          ])
+        : await leaderboardPromise;
+    }
 
     const badge = computeBadgeProgress(record.points);
     const goal = computeGoalProgress(record.points);
@@ -3070,42 +3168,6 @@ export function createApiRouter(): express.Router {
     } catch {
       res.status(500).json({ error: 'تعذر تحميل إحصائيات اختبر دينك.' });
     }
-  });
-
-  // Optional Supabase instant-confirm signup helper when SUPABASE_SERVICE_ROLE_KEY is configured
-  router.post('/member/supabase-signup', async (req: Request, res: Response) => {
-    const sb = getSupabaseAdminClient();
-    if (!sb) {
-      res.status(501).json({ error: 'خدمة التسجيل المباشر لـ Supabase غير مفعلة على الخادم.' });
-      return;
-    }
-
-    const obj = (req.body || {}) as Record<string, unknown>;
-    const phone = normalizePhone(obj.phone);
-    const password = typeof obj.password === 'string' ? obj.password : '';
-    const fullName =
-      typeof obj.fullName === 'string' ? obj.fullName.trim().slice(0, 100) : '';
-
-    if (!isValidPhone(phone) || password.length < 6) {
-      res
-        .status(400)
-        .json({ error: 'يرجى إدخال رقم هاتف صحيح وكلمة مرور من 6 أحرف على الأقل.' });
-      return;
-    }
-
-    const { data, error } = await sb.auth.admin.createUser({
-      email: phoneToInternalEmail(phone),
-      password,
-      email_confirm: true,
-      user_metadata: { phone, full_name: fullName },
-    });
-
-    if (error || !data.user) {
-      res.status(400).json({ error: error?.message || 'تعذر إنشاء الحساب.' });
-      return;
-    }
-
-    res.status(201).json({ ok: true });
   });
 
   async function broadcastAdminNoticeAndPush(params: {
@@ -4454,6 +4516,49 @@ export function createApiRouter(): express.Router {
     }
 
     const sb = getSupabaseAdminClient();
+    const authUser = await resolveAuthenticatedUser(req, sb);
+    let existingOwnerId: string | null = null;
+
+    if (sb) {
+      try {
+        const { data: existingRow } = await sb
+          .from('push_subscriptions')
+          .select('user_id, user_identifier')
+          .eq('endpoint', obj.endpoint)
+          .maybeSingle();
+        if (existingRow) {
+          const rowObj = existingRow as Record<string, unknown>;
+          const uid =
+            typeof rowObj.user_id === 'string' && rowObj.user_id.trim()
+              ? rowObj.user_id.trim()
+              : typeof rowObj.user_identifier === 'string' && rowObj.user_identifier.trim()
+              ? rowObj.user_identifier.trim()
+              : null;
+          existingOwnerId = uid;
+        }
+      } catch {
+        // Ignore lookup error and check local store
+      }
+    }
+
+    const store = getPushStore();
+    if (!existingOwnerId) {
+      const localSub = store.subscriptions.find((s) => s.endpoint === obj.endpoint);
+      if (localSub?.user_id && localSub.user_id.trim()) {
+        existingOwnerId = localSub.user_id.trim();
+      }
+    }
+
+    if (
+      existingOwnerId &&
+      (!authUser || (authUser.userId !== existingOwnerId && authUser.role !== 'admin'))
+    ) {
+      res.status(403).json({
+        error: 'لا تملك صلاحية تعطيل اشتراك جهاز يخص مستخدماً آخر.',
+      });
+      return;
+    }
+
     if (sb) {
       try {
         const { error } = await sb
@@ -4469,7 +4574,6 @@ export function createApiRouter(): express.Router {
       }
     }
 
-    const store = getPushStore();
     savePushStore({
       ...store,
       subscriptions: store.subscriptions.map((s) =>
@@ -4496,6 +4600,47 @@ export function createApiRouter(): express.Router {
 
     const sb = getSupabaseAdminClient();
     const authUser = await resolveAuthenticatedUser(req, sb);
+    let existingOwnerId: string | null = null;
+
+    if (sb) {
+      try {
+        const { data: existingRow } = await sb
+          .from('push_subscriptions')
+          .select('user_id, user_identifier')
+          .eq('endpoint', obj.endpoint)
+          .maybeSingle();
+        if (existingRow) {
+          const rowObj = existingRow as Record<string, unknown>;
+          const uid =
+            typeof rowObj.user_id === 'string' && rowObj.user_id.trim()
+              ? rowObj.user_id.trim()
+              : typeof rowObj.user_identifier === 'string' && rowObj.user_identifier.trim()
+              ? rowObj.user_identifier.trim()
+              : null;
+          existingOwnerId = uid;
+        }
+      } catch {
+        // Ignore lookup error and check local store
+      }
+    }
+
+    const store = getPushStore();
+    if (!existingOwnerId) {
+      const localSub = store.subscriptions.find((s) => s.endpoint === obj.endpoint);
+      if (localSub?.user_id && localSub.user_id.trim()) {
+        existingOwnerId = localSub.user_id.trim();
+      }
+    }
+
+    if (
+      existingOwnerId &&
+      (!authUser || (authUser.userId !== existingOwnerId && authUser.role !== 'admin'))
+    ) {
+      res.status(403).json({
+        error: 'لا تملك صلاحية تعديل تفضيلات اشتراك جهاز يخص مستخدماً آخر.',
+      });
+      return;
+    }
 
     if (sb) {
       try {
@@ -4547,7 +4692,6 @@ export function createApiRouter(): express.Router {
       }
     }
 
-    const store = getPushStore();
     savePushStore({
       ...store,
       subscriptions: store.subscriptions.map((s) =>
@@ -5515,21 +5659,25 @@ export function createApiRouter(): express.Router {
     const bearerToken = authHeader.startsWith('Bearer ')
       ? authHeader.slice('Bearer '.length).trim()
       : '';
+    const cookieToken = getSessionCookieToken(req);
 
-    const isAdminCaller = bearerToken
-      ? await isAuthorizedAdminToken(bearerToken)
-      : false;
+    const isAdminCaller =
+      (bearerToken ? await isAuthorizedAdminToken(bearerToken) : false) ||
+      Boolean(
+        cookieToken &&
+          (req.method === 'GET' || verifyCookieOrigin(req)) &&
+          (await isAuthorizedAdminToken(cookieToken))
+      );
     const isCronSecretValid = Boolean(
       cronSecret && bearerToken && timingSafeTextMatch(bearerToken, cronSecret)
     );
-    const isVercelCronHeader = Boolean(req.headers['x-vercel-cron']);
 
     if (cronSecret) {
       if (!isCronSecretValid && !isAdminCaller) {
         res.status(401).json({ error: 'غير مصرح بتشغيل مهمة التذكير.' });
         return;
       }
-    } else if (!isVercelCronHeader && !isAdminCaller) {
+    } else if (!isAdminCaller) {
       res.status(401).json({
         error: 'يرجى ضبط CRON_SECRET في متغيرات البيئة أو التسجيل كأدمن.',
       });
@@ -6671,21 +6819,25 @@ export function createApiRouter(): express.Router {
     const bearerToken = authHeader.startsWith('Bearer ')
       ? authHeader.slice('Bearer '.length).trim()
       : '';
+    const cookieToken = getSessionCookieToken(req);
 
-    const isAdminCaller = bearerToken
-      ? await isAuthorizedAdminToken(bearerToken)
-      : false;
+    const isAdminCaller =
+      (bearerToken ? await isAuthorizedAdminToken(bearerToken) : false) ||
+      Boolean(
+        cookieToken &&
+          (req.method === 'GET' || verifyCookieOrigin(req)) &&
+          (await isAuthorizedAdminToken(cookieToken))
+      );
     const isCronSecretValid = Boolean(
       cronSecret && bearerToken && timingSafeTextMatch(bearerToken, cronSecret)
     );
-    const isVercelCronHeader = Boolean(req.headers['x-vercel-cron']);
 
     if (cronSecret) {
       if (!isCronSecretValid && !isAdminCaller) {
         res.status(401).json({ error: 'غير مصرح بتشغيل مجدول التذكيرات الإسلامية.' });
         return;
       }
-    } else if (!isVercelCronHeader && !isAdminCaller) {
+    } else if (!isAdminCaller) {
       res.status(401).json({
         error: 'يرجى ضبط CRON_SECRET في متغيرات البيئة أو التسجيل كأدمن.',
       });

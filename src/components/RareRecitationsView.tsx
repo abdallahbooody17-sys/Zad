@@ -15,7 +15,7 @@ import {
   RARE_RECITATIONS,
   type RareRecitationItem,
   type RareRecitationType,
-} from '../data/rareRecitations';
+} from '../utils/rareRecitations';
 import { pauseBackgroundSurahAudio } from '../utils/quranSurahPlayer';
 
 interface RareRecitationsViewProps {
