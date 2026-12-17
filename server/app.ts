@@ -3538,6 +3538,8 @@ export function createApiRouter(): express.Router {
 
           res.json({
             source: 'supabase',
+            hasDatabasePosts: dbPosts.length > 0,
+            databasePostsCount: dbPosts.length,
             noticesAuthoritative: !nErr,
             posts: merged,
             notices: resolvedNotices,
@@ -3548,6 +3550,8 @@ export function createApiRouter(): express.Router {
           const store = getContentStore();
           res.json({
             source: 'server-store',
+            hasDatabasePosts: false,
+            databasePostsCount: 0,
             noticesAuthoritative: false,
             posts: store.posts,
             notices: normalizeNoticesList(store.notices),
@@ -3563,6 +3567,8 @@ export function createApiRouter(): express.Router {
         const store = getContentStore();
         res.json({
           source: 'server-store',
+          hasDatabasePosts: false,
+          databasePostsCount: 0,
           noticesAuthoritative: false,
           posts: store.posts,
           notices: normalizeNoticesList(store.notices),
@@ -3573,6 +3579,8 @@ export function createApiRouter(): express.Router {
         const store = getContentStore();
         res.json({
           source: 'server-store',
+          hasDatabasePosts: false,
+          databasePostsCount: 0,
           noticesAuthoritative: false,
           posts: store.posts,
           notices: normalizeNoticesList(store.notices),
@@ -3584,6 +3592,8 @@ export function createApiRouter(): express.Router {
     const store = getContentStore();
     res.json({
       source: 'server-store',
+      hasDatabasePosts: false,
+      databasePostsCount: 0,
       noticesAuthoritative: !isSupabaseUrlConfigured(),
       posts: store.posts,
       notices: normalizeNoticesList(store.notices),
@@ -3764,9 +3774,10 @@ export function createApiRouter(): express.Router {
           if (pendingRows.length > 0) {
             for (let i = 0; i < pendingRows.length; i += 40) {
               const chunk = pendingRows.slice(i, i + 40);
-              const { error } = await sb
+              const { data: insertedRows, error } = await sb
                 .from('posts')
-                .upsert(chunk, { onConflict: 'id', ignoreDuplicates: true });
+                .upsert(chunk, { onConflict: 'id', ignoreDuplicates: true })
+                .select('id');
               if (error) {
                 const formatted = formatSupabaseDbError(
                   error,
@@ -3775,7 +3786,9 @@ export function createApiRouter(): express.Router {
                 res.status(formatted.status).json({ error: formatted.message });
                 return;
               }
-              insertedCount += chunk.length;
+              insertedCount += Array.isArray(insertedRows)
+                ? insertedRows.length
+                : chunk.length;
             }
           }
 
@@ -3787,14 +3800,14 @@ export function createApiRouter(): express.Router {
             ok: true,
             source: 'supabase',
             inserted: insertedCount,
-            skippedExisting: sourcePosts.length - pendingRows.length,
+            skippedExisting: Math.max(0, sourcePosts.length - insertedCount),
             totalInDatabase: totalInDatabase ?? (existingRows?.length || 0) + insertedCount,
           });
           return;
         }
       }
 
-      if (isEphemeralServerlessEnv() && isSupabaseUrlConfigured()) {
+      if (isSupabaseUrlConfigured()) {
         res.status(503).json({
           error:
             'يرجى إضافة SUPABASE_SERVICE_ROLE_KEY في متغيرات البيئة لحفظ المحتوى المبدئي في Supabase.',
@@ -3808,7 +3821,7 @@ export function createApiRouter(): express.Router {
         source: 'server-store',
         inserted: 0,
         skippedExisting: store.posts.length,
-        totalInDatabase: store.posts.length,
+        totalInDatabase: 0,
       });
     }
   );

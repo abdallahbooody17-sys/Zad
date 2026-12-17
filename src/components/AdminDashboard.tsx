@@ -45,6 +45,7 @@ import {
   type PushLogEntry,
   type PushOverviewResponse,
   type ScheduledPushNotification,
+  type SeedPostsResult,
 } from '../types';
 import { AdminQuizManager } from './AdminQuizManager';
 import { CustomSelectSheet } from './CustomSelectSheet';
@@ -71,7 +72,7 @@ interface AdminDashboardProps {
   ) => Promise<boolean>;
   onTogglePublish: (post: Post) => Promise<void>;
   onDeletePost: (id: string) => Promise<void>;
-  onSeedInitialPosts: () => Promise<void>;
+  onSeedInitialPosts: () => Promise<SeedPostsResult>;
   onPublishNotice: (
     title: string,
     body: string,
@@ -131,6 +132,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const [filterCategory, setFilterCategory] = useState<string>('الكل');
   const [savingPost, setSavingPost] = useState(false);
   const [seeding, setSeeding] = useState(false);
+  const [seedResult, setSeedResult] = useState<SeedPostsResult | null>(null);
 
   // In-app notices state
   const [noticeTitle, setNoticeTitle] = useState('');
@@ -198,6 +200,14 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
   const publishedCount = useMemo(
     () => posts.filter((p) => p.is_published !== false).length,
+    [posts]
+  );
+  const dbPostsCount = useMemo(
+    () => posts.filter((p) => !p.isSample).length,
+    [posts]
+  );
+  const samplePostsCount = useMemo(
+    () => posts.filter((p) => p.isSample).length,
     [posts]
   );
   const draftCount = posts.length - publishedCount;
@@ -1238,24 +1248,150 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               <span>إضافة دعاء أو ذكر أو محتوى جديد</span>
             </button>
 
-            {!hasDatabasePosts && !isDemoMode && (
-              <button
-                type="button"
-                disabled={seeding}
-                onClick={async () => {
-                  setSeeding(true);
-                  await onSeedInitialPosts();
-                  setSeeding(false);
-                }}
-                className="w-full min-h-[44px] rounded-[12px] border border-[#325e49] bg-[#11231b] text-[#9be0bc] text-[12px] font-semibold flex items-center justify-center gap-2"
-              >
-                {seeding ? (
-                  <LoaderCircle size={15} className="animate-spin" />
-                ) : (
-                  <Database size={15} />
+            {!isDemoMode && (
+              <div className="rounded-[16px] border border-[#2a4a39] bg-[#0e1a14] p-3.5 space-y-3">
+                <div className="flex items-start justify-between gap-2">
+                  <div>
+                    <b className="block text-[13px] font-bold text-[#f1f2ec]">
+                      نقل المحتوى إلى قاعدة البيانات (Supabase)
+                    </b>
+                    <p className="text-[11px] text-[#9eb2a6] mt-0.5 leading-[1.6]">
+                      نقل آمن غير مكرّر لـ {posts.length} منشوراً عبر{' '}
+                      <span dir="ltr" className="font-mono text-[#a7e6c4]">
+                        POST /api/admin/posts/seed
+                      </span>{' '}
+                      دون المساس بـ server-store أو البيانات الأخرى.
+                    </p>
+                  </div>
+                  <span
+                    className={`shrink-0 px-2.5 py-1 rounded-full text-[10px] font-bold border ${
+                      hasDatabasePosts && samplePostsCount === 0
+                        ? 'border-[#336b4d] bg-[#13291e] text-[#83d2a7]'
+                        : 'border-[#5c4923] bg-[#211a0e] text-[#f0d89d]'
+                    }`}
+                  >
+                    {hasDatabasePosts && samplePostsCount === 0
+                      ? 'محفوظ في Supabase'
+                      : 'بانتظار النقل'}
+                  </span>
+                </div>
+
+                <div className="grid grid-cols-3 gap-2 text-center">
+                  <div className="rounded-[10px] border border-[#1d2b24] bg-[#090e0c] p-2">
+                    <span className="block text-[14px] font-bold text-[#f1f2ec] tabular-nums">
+                      {posts.length}
+                    </span>
+                    <small className="text-[10px] text-[#93a098]">المعروض حالياً</small>
+                  </div>
+                  <div className="rounded-[10px] border border-[#1d2b24] bg-[#090e0c] p-2">
+                    <span className="block text-[14px] font-bold text-[#55c69a] tabular-nums">
+                      {dbPostsCount}
+                    </span>
+                    <small className="text-[10px] text-[#88b99e]">في Supabase</small>
+                  </div>
+                  <div className="rounded-[10px] border border-[#1d2b24] bg-[#090e0c] p-2">
+                    <span className="block text-[14px] font-bold text-[#f0d89d] tabular-nums">
+                      {samplePostsCount}
+                    </span>
+                    <small className="text-[10px] text-[#c9ad72]">تجريبي (Sample)</small>
+                  </div>
+                </div>
+
+                <button
+                  type="button"
+                  disabled={seeding}
+                  onClick={async () => {
+                    setSeeding(true);
+                    try {
+                      const res = await onSeedInitialPosts();
+                      setSeedResult(res);
+                    } finally {
+                      setSeeding(false);
+                    }
+                  }}
+                  className={`w-full min-h-[46px] rounded-[12px] border text-[12px] font-bold flex items-center justify-center gap-2 transition-colors ${
+                    !hasDatabasePosts || samplePostsCount > 0
+                      ? 'border-[#4a8567] bg-gradient-to-l from-[#1c4b36] to-[#28684c] text-[#e6faef]'
+                      : 'border-[#325e49] bg-[#11231b] text-[#9be0bc]'
+                  } disabled:opacity-60`}
+                >
+                  {seeding ? (
+                    <LoaderCircle size={16} className="animate-spin" />
+                  ) : (
+                    <Database size={16} />
+                  )}
+                  <span>
+                    {seeding
+                      ? 'جاري نقل المحتوى إلى public.posts...'
+                      : !hasDatabasePosts || samplePostsCount > 0
+                      ? 'نقل المحتوى المبدئي إلى قاعدة البيانات الآن'
+                      : 'مزامنة / التحقق من المحتوى في public.posts'}
+                  </span>
+                </button>
+
+                {seedResult && (
+                  <div
+                    className={`rounded-[12px] border p-3 space-y-2.5 ${
+                      seedResult.ok && seedResult.source === 'supabase'
+                        ? 'border-[#2f6348] bg-[#0d1c15]'
+                        : 'border-[#6b3438] bg-[#1e1012]'
+                    }`}
+                  >
+                    {seedResult.ok && seedResult.source === 'supabase' ? (
+                      <>
+                        <div className="flex items-center justify-between text-[11px]">
+                          <span className="font-bold text-[#83d2a7] flex items-center gap-1.5">
+                            <CheckCircle2 size={14} />
+                            <span>نتيجة النقل الفعلية من قاعدة البيانات</span>
+                          </span>
+                          <span dir="ltr" className="font-mono text-[#9be0bc]">
+                            source: {seedResult.source}
+                          </span>
+                        </div>
+                        <div className="grid grid-cols-3 gap-2 text-center">
+                          <div className="rounded-[9px] border border-[#214231] bg-[#08120d] p-2">
+                            <span className="block text-[15px] font-bold text-[#55c69a] tabular-nums">
+                              {seedResult.inserted}
+                            </span>
+                            <small dir="ltr" className="block text-[10px] text-[#93a098] font-mono">
+                              inserted
+                            </small>
+                          </div>
+                          <div className="rounded-[9px] border border-[#214231] bg-[#08120d] p-2">
+                            <span className="block text-[15px] font-bold text-[#c9ad72] tabular-nums">
+                              {seedResult.skippedExisting}
+                            </span>
+                            <small dir="ltr" className="block text-[10px] text-[#93a098] font-mono">
+                              skippedExisting
+                            </small>
+                          </div>
+                          <div className="rounded-[9px] border border-[#214231] bg-[#08120d] p-2">
+                            <span className="block text-[15px] font-bold text-[#f1f2ec] tabular-nums">
+                              {seedResult.totalInDatabase}
+                            </span>
+                            <small dir="ltr" className="block text-[10px] text-[#93a098] font-mono">
+                              totalInDatabase
+                            </small>
+                          </div>
+                        </div>
+                        <p className="text-[11px] text-[#a7e6c4]">
+                          {seedResult.totalInDatabase >= 326
+                            ? `تم التأكد: جدول public.posts يحتوي الآن على ${seedResult.totalInDatabase} منشوراً (≥ 326).`
+                            : `الإجمالي الحالي في public.posts هو ${seedResult.totalInDatabase} منشوراً.`}
+                        </p>
+                      </>
+                    ) : (
+                      <div className="text-[11px] text-[#f0a5a5] flex items-start gap-2">
+                        <AlertTriangle size={15} className="shrink-0 mt-0.5" />
+                        <span>
+                          {seedResult.error ||
+                            'لم يتم الحفظ في Supabase لأن الخادم استخدم server-store مؤقتاً.'}
+                        </span>
+                      </div>
+                    )}
+                  </div>
                 )}
-                <span>حفظ المحتوى المبدئي في قاعدة البيانات</span>
-              </button>
+              </div>
             )}
           </div>
 

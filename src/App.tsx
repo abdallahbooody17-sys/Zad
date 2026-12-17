@@ -119,6 +119,7 @@ import {
   type Post,
   type Profile,
   type QuranReadingProgress,
+  type SeedPostsResult,
 } from './types';
 
 const TASBIH_PHRASES = [
@@ -815,6 +816,7 @@ export default function App() {
             const payload = (await res.json()) as {
               posts?: Post[];
               notices?: Notice[];
+              hasDatabasePosts?: boolean;
               noticesAuthoritative?: boolean;
               source?: string;
             };
@@ -823,18 +825,22 @@ export default function App() {
             }
             const list = payload.posts ?? [];
             const noticeList = payload.notices ?? [];
+            const hasDb =
+              typeof payload.hasDatabasePosts === 'boolean'
+                ? payload.hasDatabasePosts
+                : list.some((p) => !p.isSample);
             const { alerted: alertedNotice, resolved: resolvedNotices } =
               applyFetchedNotices(noticeList, {
                 authoritative: payload.noticesAuthoritative !== false,
               });
             if (list.length > 0 || postsLengthRef.current === 0) {
-              applyFetchedPosts(list, list.length > 0, !alertedNotice && silent);
+              applyFetchedPosts(list, hasDb, !alertedNotice && silent);
             }
             if (list.length > 0) {
               void saveOfflineContent({
                 posts: list,
                 notices: resolvedNotices,
-                hasDatabasePosts: list.length > 0,
+                hasDatabasePosts: hasDb,
                 savedAt: new Date().toISOString(),
               });
             }
@@ -2535,18 +2541,63 @@ export default function App() {
     showToast('تم حذف المنشور بنجاح.');
   }
 
-  async function handleSeedInitialPosts() {
-    if (!isAdmin) return;
-    const res = await adminFetch('/api/admin/posts/seed', {
-      method: 'POST',
-    });
-    const data = (await res.json().catch(() => ({}))) as { error?: string };
-    if (!res.ok) {
-      showToast(data.error || 'تعذر حفظ المحتوى المبدئي.');
-      return;
+  async function handleSeedInitialPosts(): Promise<SeedPostsResult> {
+    if (!isAdmin) {
+      return {
+        ok: false,
+        inserted: 0,
+        skippedExisting: 0,
+        totalInDatabase: 0,
+        error: 'يلزم تسجيل الدخول بصلاحية الإدارة لتنفيذ النقل.',
+      };
     }
-    await loadContent();
-    showToast('تم حفظ المحتوى المبدئي في قاعدة البيانات.');
+    try {
+      const res = await adminFetch('/api/admin/posts/seed', {
+        method: 'POST',
+      });
+      const data = (await res.json().catch(() => ({}))) as Partial<SeedPostsResult> & {
+        error?: string;
+      };
+      if (!res.ok) {
+        const errorMsg =
+          data.error || 'تعذر حفظ المحتوى المبدئي في قاعدة البيانات.';
+        showToast(errorMsg);
+        return {
+          ok: false,
+          source: data.source,
+          inserted: Number(data.inserted ?? 0),
+          skippedExisting: Number(data.skippedExisting ?? 0),
+          totalInDatabase: Number(data.totalInDatabase ?? 0),
+          error: errorMsg,
+        };
+      }
+      await loadContent();
+      const result: SeedPostsResult = {
+        ok: true,
+        source: data.source,
+        inserted: Number(data.inserted ?? 0),
+        skippedExisting: Number(data.skippedExisting ?? 0),
+        totalInDatabase: Number(data.totalInDatabase ?? 0),
+      };
+      if (result.source === 'supabase') {
+        showToast(
+          `تم النقل: أُضيف ${result.inserted} وتُخطّي ${result.skippedExisting} — الإجمالي في Supabase: ${result.totalInDatabase}`
+        );
+      } else {
+        showToast('تعذر التأكد من الحفظ في Supabase؛ الخادم يعمل دون مفتاح الخدمة.');
+      }
+      return result;
+    } catch {
+      const errorMsg = 'تعذر الاتصال بالخادم لتنفيذ نقل المحتوى.';
+      showToast(errorMsg);
+      return {
+        ok: false,
+        inserted: 0,
+        skippedExisting: 0,
+        totalInDatabase: 0,
+        error: errorMsg,
+      };
+    }
   }
 
   async function handlePublishNotice(

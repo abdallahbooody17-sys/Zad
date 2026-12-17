@@ -909,3 +909,13 @@ export interface UserOnboardingState {
   updatedAt: string | null;
 }
 
+export interface SeedPostsResult {
+  ok: boolean;
+  source?: 'supabase' | 'server-store';
+  inserted: number;
+  skippedExisting: number;
+  totalInDatabase: number;
+  error?: string;
+}
+
+
