@@ -168,10 +168,10 @@ function deriveSessionSecret(): string {
   // On serverless platforms (e.g. Vercel), derive a deterministic HMAC key from existing
   // server-only deployment secrets so cold starts do not invalidate active sessions.
   const seedMaterial = [
-    process.env.SUPABASE_SERVICE_ROLE_KEY?.trim(),
-    process.env.VAPID_PRIVATE_KEY?.trim(),
-    process.env.ADMIN_PASSCODE?.trim(),
-    process.env.CRON_SECRET?.trim(),
+    cleanServerEnvValue(process.env.SUPABASE_SERVICE_ROLE_KEY),
+    cleanServerEnvValue(process.env.VAPID_PRIVATE_KEY),
+    cleanServerEnvValue(process.env.ADMIN_PASSCODE),
+    cleanServerEnvValue(process.env.CRON_SECRET),
   ]
     .filter(Boolean)
     .join('|');
@@ -1441,74 +1441,87 @@ function isMissingRelationError(
   );
 }
 
-function mergePostsWithStarterContent(dbPosts: StoredPost[]): StoredPost[] {
+function toDeterministicPostUuid(rawId: string): string {
+  const cleaned = String(rawId || '').trim();
+  if (
+    /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(
+      cleaned
+    )
+  ) {
+    return cleaned.toLowerCase();
+  }
+  const hash = crypto
+    .createHash('sha256')
+    .update(`zad-almuslim:post:${cleaned}`)
+    .digest();
+  const bytes = Buffer.from(hash.subarray(0, 16));
+  bytes[6] = (bytes[6] & 0x0f) | 0x50;
+  bytes[8] = (bytes[8] & 0x3f) | 0x80;
+  const hex = bytes.toString('hex');
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(
+    12,
+    16
+  )}-${hex.slice(16, 20)}-${hex.slice(20, 32)}`;
+}
+
+function postContentSignature(title: string, category: string, body: string): string {
+  const bodyHash = crypto
+    .createHash('sha256')
+    .update(String(body || '').trim())
+    .digest('hex');
+  return `${String(title || '').trim()}::${String(category || '').trim()}::${bodyHash}`;
+}
+
+function collectSeedablePostsForSupabase(): StoredPost[] {
+  const store = getContentStore();
+  const byId = new Map<string, StoredPost>();
+  const seenSignatures = new Set<string>();
+
+  for (const p of DEFAULT_POSTS) {
+    const title = String(p.title || '').trim();
+    const category = String(p.category || '').trim() as ContentCategory;
+    if (!title || !p.body) continue;
+    const id = toDeterministicPostUuid(p.id);
+    byId.set(id, {
+      ...p,
+      id,
+      title,
+      category,
+      reference: p.reference ?? null,
+      is_published: p.is_published !== false,
+    });
+    seenSignatures.add(postContentSignature(title, category, p.body));
+  }
+
+  for (const p of store.posts) {
+    const title = String(p.title || '').trim();
+    const category = String(p.category || '').trim() as ContentCategory;
+    if (!title || !p.body) continue;
+    const id = toDeterministicPostUuid(p.id || `${title}:${category}`);
+    const sig = postContentSignature(title, category, p.body);
+    if (!byId.has(id) && !seenSignatures.has(sig)) {
+      byId.set(id, {
+        ...p,
+        id,
+        title,
+        category,
+        reference: p.reference ?? null,
+        is_published: p.is_published !== false,
+      });
+      seenSignatures.add(sig);
+    }
+  }
+
+  return Array.from(byId.values());
+}
+
+function resolveSupabasePostsList(
+  dbPosts: StoredPost[]
+): Array<StoredPost & { isSample: boolean }> {
   if (dbPosts.length === 0) {
     return DEFAULT_POSTS.map((p) => ({ ...p, isSample: true }));
   }
-
-  const defaultById = new Map(DEFAULT_POSTS.map((p) => [p.id, p]));
-  const defaultByTitle = new Map(DEFAULT_POSTS.map((p) => [p.title, p]));
-  const upgradedDbPosts = dbPosts.map((p) => {
-    const starter =
-      defaultById.get(String(p.id || '')) ||
-      defaultByTitle.get(String(p.title || ''));
-    if (
-      starter &&
-      starter.category === 'قصص الأنبياء' &&
-      !String(p.body || '').includes('=== الصفحة ٥٠') &&
-      starter.body.length > String(p.body || '').length
-    ) {
-      return {
-        ...p,
-        title: starter.title,
-        body: starter.body,
-        reference: starter.reference,
-        isSample: true,
-      };
-    }
-    return p;
-  });
-
-  const fiftyPageProphets = upgradedDbPosts.filter(
-    (p) =>
-      p.category === 'قصص الأنبياء' &&
-      String(p.body || '').includes('=== الصفحة ٥٠')
-  ).length;
-  const duaCount = upgradedDbPosts.filter((p) => p.category === 'أدعية').length;
-  const adhkarCount = upgradedDbPosts.filter((p) => p.category === 'أذكار').length;
-  const istighfarCount = upgradedDbPosts.filter((p) => p.category === 'استغفار').length;
-  const quranVerseCount = upgradedDbPosts.filter(
-    (p) => p.category === 'آيات قرآنية'
-  ).length;
-  const hadithCount = upgradedDbPosts.filter((p) => p.category === 'أحاديث').length;
-  const quranStoriesCount = upgradedDbPosts.filter(
-    (p) => p.category === 'قصص القرآن والعبر'
-  ).length;
-  const thoughtsCount = upgradedDbPosts.filter(
-    (p) => p.category === 'خواطر إيمانية'
-  ).length;
-
-  if (
-    fiftyPageProphets < 25 ||
-    duaCount < 62 ||
-    adhkarCount < 6 ||
-    istighfarCount < 50 ||
-    quranVerseCount < 5 ||
-    hadithCount < 105 ||
-    quranStoriesCount < 50 ||
-    thoughtsCount < 23
-  ) {
-    const existingIds = new Set(upgradedDbPosts.map((p) => String(p.id || '')));
-    const existingTitles = new Set(
-      upgradedDbPosts.map((p) => String(p.title || ''))
-    );
-    const curatedExtras = DEFAULT_POSTS.filter(
-      (p) => !existingIds.has(p.id) && !existingTitles.has(p.title)
-    ).map((p) => ({ ...p, isSample: true }));
-    return [...upgradedDbPosts, ...curatedExtras];
-  }
-
-  return upgradedDbPosts;
+  return dbPosts.map((p) => ({ ...p, isSample: false }));
 }
 
 function normalizeNoticesList(rawList: unknown[]): StoredNotice[] {
@@ -1783,7 +1796,7 @@ export function createApiRouter(): express.Router {
 
         if (!postsRes.error) {
           const dbPosts = (postsRes.data ?? []) as StoredPost[];
-          const resolvedPosts = mergePostsWithStarterContent(dbPosts);
+          const resolvedPosts = resolveSupabasePostsList(dbPosts);
           const nErr = noticesQueryRes.error;
           const noticesData = noticesQueryRes.data;
 
@@ -3505,7 +3518,7 @@ export function createApiRouter(): express.Router {
           ]);
         if (!pErr) {
           const dbPosts = (posts ?? []) as StoredPost[];
-          const merged = mergePostsWithStarterContent(dbPosts);
+          const merged = resolveSupabasePostsList(dbPosts);
           const store = getContentStore();
           const dbNotices = !nErr && Array.isArray(notices) ? normalizeNoticesList(notices) : [];
           if (dbNotices.length > 0) {
@@ -3690,22 +3703,20 @@ export function createApiRouter(): express.Router {
     });
   });
 
-  // Admin: seed starter posts into Supabase (inserts only missing curated items)
+  // Admin: seed starter + server-store posts into Supabase idempotently without altering server-store
   router.post(
     '/admin/posts/seed',
     requireAdmin,
     async (req: Request, res: Response) => {
       const sb = getSupabaseAdminWriteClient(req);
-      let useLocal = false;
+      const sourcePosts = collectSeedablePostsForSupabase();
 
       if (sb) {
         const { data: existingRows, error: readErr } = await sb
           .from('posts')
-          .select('title');
+          .select('id, title, category, body');
         if (readErr) {
-          if (isMissingRelationError(readErr)) {
-            useLocal = true;
-          } else {
+          if (!isMissingRelationError(readErr)) {
             const formatted = formatSupabaseDbError(
               readErr,
               'تعذر قراءة المنشورات الحالية من قاعدة البيانات'
@@ -3714,22 +3725,48 @@ export function createApiRouter(): express.Router {
             return;
           }
         } else {
-          const existingTitles = new Set(
-            (existingRows || []).map((r) => String((r as { title?: string }).title || ''))
+          const existingIds = new Set(
+            (existingRows || []).map((r) =>
+              String((r as { id?: string }).id || '').toLowerCase()
+            )
           );
-          const rows = DEFAULT_POSTS.filter((p) => !existingTitles.has(p.title)).map(
-            ({ title, body, category, reference, is_published }) => ({
-              title,
-              body,
-              category,
-              reference,
-              is_published,
+          const existingExactSignatures = new Set(
+            (existingRows || []).map((r) => {
+              const item = r as { title?: string; category?: string; body?: string };
+              return postContentSignature(
+                String(item.title || ''),
+                String(item.category || ''),
+                String(item.body || '')
+              );
             })
           );
-          if (rows.length > 0) {
-            for (let i = 0; i < rows.length; i += 80) {
-              const chunk = rows.slice(i, i + 80);
-              const { error } = await sb.from('posts').insert(chunk);
+
+          const pendingRows = sourcePosts
+            .filter((p) => {
+              const idMatch = existingIds.has(p.id.toLowerCase());
+              const exactDuplicate = existingExactSignatures.has(
+                postContentSignature(p.title, p.category, p.body)
+              );
+              return !idMatch && !exactDuplicate;
+            })
+            .map((p) => ({
+              id: p.id,
+              title: p.title,
+              body: p.body,
+              category: p.category,
+              reference: p.reference ?? null,
+              is_published: p.is_published !== false,
+              created_at: p.created_at,
+              updated_at: p.updated_at,
+            }));
+
+          let insertedCount = 0;
+          if (pendingRows.length > 0) {
+            for (let i = 0; i < pendingRows.length; i += 40) {
+              const chunk = pendingRows.slice(i, i + 40);
+              const { error } = await sb
+                .from('posts')
+                .upsert(chunk, { onConflict: 'id', ignoreDuplicates: true });
               if (error) {
                 const formatted = formatSupabaseDbError(
                   error,
@@ -3738,30 +3775,41 @@ export function createApiRouter(): express.Router {
                 res.status(formatted.status).json({ error: formatted.message });
                 return;
               }
+              insertedCount += chunk.length;
             }
           }
-          res.status(201).json({ ok: true, inserted: rows.length });
+
+          const { count: totalInDatabase } = await sb
+            .from('posts')
+            .select('*', { count: 'exact', head: true });
+
+          res.status(201).json({
+            ok: true,
+            source: 'supabase',
+            inserted: insertedCount,
+            skippedExisting: sourcePosts.length - pendingRows.length,
+            totalInDatabase: totalInDatabase ?? (existingRows?.length || 0) + insertedCount,
+          });
           return;
         }
-      } else if (isEphemeralServerlessEnv() && isSupabaseUrlConfigured()) {
+      }
+
+      if (isEphemeralServerlessEnv() && isSupabaseUrlConfigured()) {
         res.status(503).json({
           error:
             'يرجى إضافة SUPABASE_SERVICE_ROLE_KEY في متغيرات البيئة لحفظ المحتوى المبدئي في Supabase.',
         });
         return;
-      } else {
-        useLocal = true;
       }
 
-      if (useLocal) {
-        const store = getContentStore();
-        const existingTitles = new Set(store.posts.map((p) => p.title));
-        const missing = DEFAULT_POSTS.filter((p) => !existingTitles.has(p.title));
-        if (missing.length > 0) {
-          saveContentStore({ ...store, posts: [...store.posts, ...missing] });
-        }
-        res.status(201).json({ ok: true, inserted: missing.length });
-      }
+      const store = getContentStore();
+      res.status(201).json({
+        ok: true,
+        source: 'server-store',
+        inserted: 0,
+        skippedExisting: store.posts.length,
+        totalInDatabase: store.posts.length,
+      });
     }
   );
 
