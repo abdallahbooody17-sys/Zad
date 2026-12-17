@@ -1582,10 +1582,8 @@ export default function App() {
       if (!memberToken && supabase) {
         const { error } = await supabase
           .from('profiles')
-          .upsert(
-            { id: sessionUser.id, full_name: trimmed },
-            { onConflict: 'id' }
-          );
+          .update({ full_name: trimmed })
+          .eq('id', sessionUser.id);
         if (error) {
           showToast('تعذر تحديث الاسم: ' + error.message);
         } else {

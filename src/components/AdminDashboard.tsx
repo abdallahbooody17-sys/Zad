@@ -185,6 +185,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const [usersDiagnostics, setUsersDiagnostics] =
     useState<AdminSupabaseDiagnostics | null>(null);
   const [usersLoading, setUsersLoading] = useState(false);
+  const [backfillingUsers, setBackfillingUsers] = useState(false);
   const [usersError, setUsersError] = useState<string | null>(null);
   const [usersSearch, setUsersSearch] = useState('');
 
@@ -312,6 +313,43 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       setUsersLoading(false);
     }
   }, [getAdminHeaders]);
+
+  const handleRunSupabaseBackfill = useCallback(async () => {
+    setBackfillingUsers(true);
+    try {
+      const headers = await getAdminHeaders();
+      const res = await fetch('/api/admin/supabase/backfill', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'XMLHttpRequest',
+          ...headers,
+        },
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        error?: string;
+        authUsersCount?: number;
+        profilesBackfilled?: number;
+        gamificationBackfilled?: number;
+        readyTables?: number;
+        totalTables?: number;
+      };
+      if (!res.ok || !data.ok) {
+        onNotifyToast(data.error || 'تعذر تنفيذ المزامنة الآمنة مع Supabase.');
+        return;
+      }
+      onNotifyToast(
+        `تم التحقق من ${data.readyTables ?? 0}/${data.totalTables ?? 21} جدول ومزامنة ${data.authUsersCount ?? 0} مستخدم (ملفات مضافة: ${data.profilesBackfilled ?? 0}، نقاط: ${data.gamificationBackfilled ?? 0}).`
+      );
+      await loadRegisteredUsers();
+    } catch {
+      onNotifyToast('تعذر الاتصال بالخادم أثناء المزامنة.');
+    } finally {
+      setBackfillingUsers(false);
+    }
+  }, [getAdminHeaders, loadRegisteredUsers, onNotifyToast]);
 
   const filteredRegisteredUsers = useMemo(() => {
     const q = usersSearch.trim().toLowerCase();
@@ -848,18 +886,35 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 بيانات حقيقية متزامنة مباشرة مع قاعدة البيانات بدون أي بيانات وهمية.
               </p>
             </div>
-            <button
-              type="button"
-              disabled={usersLoading}
-              onClick={() => void loadRegisteredUsers()}
-              className="min-h-[38px] px-3 rounded-[11px] border border-[#2d5843] bg-[#14281f] text-[#a5e1bd] text-[11px] font-semibold flex items-center gap-1.5 shrink-0"
-            >
-              <RefreshCw
-                size={13}
-                className={usersLoading ? 'animate-spin' : ''}
-              />
-              <span>تحديث</span>
-            </button>
+            <div className="flex items-center gap-1.5 shrink-0">
+              {usersSource === 'supabase' && (
+                <button
+                  type="button"
+                  disabled={backfillingUsers || usersLoading}
+                  onClick={() => void handleRunSupabaseBackfill()}
+                  className="min-h-[38px] px-3 rounded-[11px] border border-[#3d6a53] bg-[#183327] text-[#b4ebd0] text-[11px] font-semibold flex items-center gap-1.5"
+                >
+                  {backfillingUsers ? (
+                    <LoaderCircle size={13} className="animate-spin" />
+                  ) : (
+                    <Database size={13} />
+                  )}
+                  <span>مزامنة 21 جدول</span>
+                </button>
+              )}
+              <button
+                type="button"
+                disabled={usersLoading}
+                onClick={() => void loadRegisteredUsers()}
+                className="min-h-[38px] px-3 rounded-[11px] border border-[#2d5843] bg-[#14281f] text-[#a5e1bd] text-[11px] font-semibold flex items-center gap-1.5 shrink-0"
+              >
+                <RefreshCw
+                  size={13}
+                  className={usersLoading ? 'animate-spin' : ''}
+                />
+                <span>تحديث</span>
+              </button>
+            </div>
           </div>
 
           {usersError && (

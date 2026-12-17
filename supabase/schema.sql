@@ -598,17 +598,7 @@ before update on public.app_settings
 for each row execute procedure public.set_post_updated_at();
 
 alter table public.app_settings enable row level security;
-
-drop policy if exists "anyone can read app_settings" on public.app_settings;
-create policy "anyone can read app_settings" on public.app_settings
-for select to anon, authenticated
-using (true);
-
-drop policy if exists "admins manage app_settings" on public.app_settings;
-create policy "admins manage app_settings" on public.app_settings
-for all to authenticated
-using (public.is_admin())
-with check (public.is_admin());
+-- الوصول عبر الخادم باستخدام service_role فقط (لا سياسات أو صلاحيات لـ anon أو authenticated)
 
 -- ============================================================================
 -- 12) نظام النقاط ودعوة الأصدقاء (Gamification & Referrals)
@@ -787,4 +777,46 @@ drop policy if exists "users read own quiz progress" on public.quiz_daily_progre
 create policy "users read own quiz progress" on public.quiz_daily_progress
 for select to authenticated
 using (user_id = auth.uid()::text or public.is_admin());
+
+-- ============================================================================
+-- 14) صلاحيات الأدوار (GRANT / REVOKE) بالحد الأدنى اللازم دون تعطيل RLS
+-- ============================================================================
+grant usage on schema public to anon, authenticated, service_role;
+grant usage, select on all sequences in schema public to authenticated, service_role;
+grant execute on function public.is_admin() to anon, authenticated, service_role;
+grant execute on function public.set_post_updated_at() to authenticated, service_role;
+
+revoke all on table public.profiles from public, anon, authenticated;
+grant select on table public.profiles to authenticated;
+grant update (full_name) on table public.profiles to authenticated;
+grant all privileges on table public.profiles to service_role;
+
+revoke all on table public.posts from public, anon, authenticated;
+grant select on table public.posts to anon;
+grant select, insert, update, delete on table public.posts to authenticated;
+grant all privileges on table public.posts to service_role;
+
+revoke all on table public.notifications from public, anon, authenticated;
+grant select, insert, update, delete on table public.notifications to authenticated;
+grant all privileges on table public.notifications to service_role;
+
+revoke all on table public.push_subscriptions from public, anon, authenticated;
+grant select, insert, update, delete on table public.push_subscriptions to authenticated;
+grant all privileges on table public.push_subscriptions to service_role;
+
+revoke all on table public.push_logs, public.push_scheduled_notifications, public.daily_reminders, public.quiz_questions from public, anon, authenticated;
+grant select, insert, update, delete on table public.push_logs, public.push_scheduled_notifications, public.daily_reminders, public.quiz_questions to authenticated;
+grant all privileges on table public.push_logs, public.push_scheduled_notifications, public.daily_reminders, public.quiz_questions to service_role;
+
+revoke all on table public.quran_reading_progress, public.quran_bookmarks, public.quran_favorites, public.quran_user_settings from public, anon, authenticated;
+grant select, insert, update, delete on table public.quran_reading_progress, public.quran_bookmarks, public.quran_favorites, public.quran_user_settings to authenticated;
+grant all privileges on table public.quran_reading_progress, public.quran_bookmarks, public.quran_favorites, public.quran_user_settings to service_role;
+
+revoke all on table public.user_gamification, public.point_transactions, public.quiz_user_answers, public.quiz_daily_progress from public, anon, authenticated;
+grant select on table public.user_gamification, public.point_transactions, public.quiz_user_answers, public.quiz_daily_progress to authenticated;
+grant all privileges on table public.user_gamification, public.point_transactions, public.quiz_user_answers, public.quiz_daily_progress to service_role;
+
+revoke all on table public.app_settings from public, anon, authenticated;
+grant all privileges on table public.app_settings to service_role;
+
 

@@ -1,8 +1,19 @@
 import { createClient, type SupabaseClient } from '@supabase/supabase-js';
 
-export function normalizeSupabaseUrl(raw?: string): string | null {
-  if (!raw) return null;
+function cleanClientEnv(raw?: string): string {
+  if (!raw) return '';
   let trimmed = raw.trim();
+  if (
+    (trimmed.startsWith('"') && trimmed.endsWith('"')) ||
+    (trimmed.startsWith("'") && trimmed.endsWith("'"))
+  ) {
+    trimmed = trimmed.slice(1, -1).trim();
+  }
+  return trimmed;
+}
+
+export function normalizeSupabaseUrl(raw?: string): string | null {
+  let trimmed = cleanClientEnv(raw);
   if (
     !trimmed ||
     trimmed.includes('YOUR_PROJECT') ||
@@ -36,8 +47,7 @@ export function normalizeSupabaseUrl(raw?: string): string | null {
 }
 
 function isValidAnonKey(value?: string): boolean {
-  if (!value) return false;
-  const trimmed = value.trim();
+  const trimmed = cleanClientEnv(value);
   return (
     trimmed.length > 10 &&
     !trimmed.includes('YOUR_SUPABASE_ANON_KEY') &&
@@ -47,13 +57,14 @@ function isValidAnonKey(value?: string): boolean {
 
 const rawUrl = import.meta.env.VITE_SUPABASE_URL as string | undefined;
 const rawKey = import.meta.env.VITE_SUPABASE_ANON_KEY as string | undefined;
+const cleanedAnonKey = cleanClientEnv(rawKey);
 
 export const supabaseUrl = normalizeSupabaseUrl(rawUrl);
 export const isSupabaseConfigured =
   Boolean(supabaseUrl) && isValidAnonKey(rawKey);
 
 export const supabase: SupabaseClient | null = isSupabaseConfigured
-  ? createClient(supabaseUrl!, rawKey!.trim(), {
+  ? createClient(supabaseUrl!, cleanedAnonKey, {
       auth: {
         persistSession: true,
         autoRefreshToken: true,

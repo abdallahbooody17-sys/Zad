@@ -1264,10 +1264,81 @@ function requireMember(req: Request, res: Response, next: NextFunction): void {
   res.status(401).json({ error: 'انتهت صلاحية الجلسة، يرجى تسجيل الدخول مجدداً.' });
 }
 
-function normalizeSupabaseUrl(raw?: string): string | null {
-  if (!raw) return null;
+function cleanServerEnvValue(raw?: string): string {
+  if (!raw) return '';
   let trimmed = raw.trim();
-  if (!trimmed || trimmed.includes('YOUR_PROJECT')) return null;
+  if (
+    (trimmed.startsWith('"') && trimmed.endsWith('"')) ||
+    (trimmed.startsWith("'") && trimmed.endsWith("'"))
+  ) {
+    trimmed = trimmed.slice(1, -1).trim();
+  }
+  return trimmed;
+}
+
+function getConfiguredSupabaseUrl(): string | null {
+  return normalizeSupabaseUrl(
+    process.env.SUPABASE_URL ||
+      process.env.VITE_SUPABASE_URL ||
+      process.env.NEXT_PUBLIC_SUPABASE_URL
+  );
+}
+
+function isPlaceholderSupabaseKey(value: string): boolean {
+  if (!value || value.length < 12) return true;
+  const upper = value.toUpperCase();
+  return (
+    upper.includes('YOUR_SUPABASE') ||
+    upper.includes('YOUR_PROJECT') ||
+    upper.includes('MY_SUPABASE') ||
+    upper.includes('REPLACE_ME') ||
+    upper.includes('EXAMPLE')
+  );
+}
+
+function inspectSupabaseJwtRole(key: string): string | null {
+  if (!key.startsWith('eyJ')) return null;
+  const parts = key.split('.');
+  if (parts.length !== 3) return null;
+  try {
+    const payloadRaw = Buffer.from(parts[1], 'base64url').toString('utf8');
+    const parsed = JSON.parse(payloadRaw) as { role?: unknown };
+    return typeof parsed.role === 'string' ? parsed.role : null;
+  } catch {
+    return null;
+  }
+}
+
+function getSupabaseServiceKeyInfo(): {
+  key: string | null;
+  reason: 'ok' | 'missing' | 'placeholder' | 'wrong_key_type_anon';
+} {
+  const raw =
+    cleanServerEnvValue(process.env.SUPABASE_SERVICE_ROLE_KEY) ||
+    cleanServerEnvValue(process.env.SUPABASE_SERVICE_KEY) ||
+    cleanServerEnvValue(process.env.SUPABASE_SECRET_KEY);
+  if (!raw) return { key: null, reason: 'missing' };
+  if (isPlaceholderSupabaseKey(raw)) return { key: null, reason: 'placeholder' };
+  const jwtRole = inspectSupabaseJwtRole(raw);
+  if (raw.startsWith('sb_publishable_') || jwtRole === 'anon') {
+    return { key: null, reason: 'wrong_key_type_anon' };
+  }
+  return { key: raw, reason: 'ok' };
+}
+
+function getConfiguredSupabaseAnonKey(): string | null {
+  const raw =
+    cleanServerEnvValue(process.env.SUPABASE_ANON_KEY) ||
+    cleanServerEnvValue(process.env.VITE_SUPABASE_ANON_KEY) ||
+    cleanServerEnvValue(process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY);
+  if (!raw || isPlaceholderSupabaseKey(raw)) return null;
+  return raw;
+}
+
+function normalizeSupabaseUrl(raw?: string): string | null {
+  const cleaned = cleanServerEnvValue(raw);
+  if (!cleaned || cleaned.includes('YOUR_PROJECT')) return null;
+  let trimmed = cleaned;
   if (!/^https?:\/\//i.test(trimmed)) {
     trimmed = `https://${trimmed}`;
   }
@@ -1292,11 +1363,7 @@ function normalizeSupabaseUrl(raw?: string): string | null {
 }
 
 function isSupabaseUrlConfigured(): boolean {
-  return Boolean(
-    normalizeSupabaseUrl(
-      process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL
-    )
-  );
+  return Boolean(getConfiguredSupabaseUrl());
 }
 
 function isEphemeralServerlessEnv(): boolean {
@@ -1308,38 +1375,31 @@ function isEphemeralServerlessEnv(): boolean {
 }
 
 function getSupabaseAdminClient(): SupabaseClient | null {
-  const url = normalizeSupabaseUrl(
-    process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL
-  );
-  const serviceKey = (process.env.SUPABASE_SERVICE_ROLE_KEY || '').trim();
-  if (
-    !url ||
-    !serviceKey ||
-    serviceKey.includes('YOUR_SUPABASE')
-  ) {
+  const url = getConfiguredSupabaseUrl();
+  const serviceInfo = getSupabaseServiceKeyInfo();
+  if (!url || !serviceInfo.key) {
     return null;
   }
-  return createClient(url, serviceKey, {
+  return createClient(url, serviceInfo.key, {
+    auth: { persistSession: false, autoRefreshToken: false },
+  });
+}
+
+function getSupabaseAnonOnlyClient(): SupabaseClient | null {
+  const url = getConfiguredSupabaseUrl();
+  const anonKey = getConfiguredSupabaseAnonKey();
+  if (!url || !anonKey) return null;
+  return createClient(url, anonKey, {
     auth: { persistSession: false, autoRefreshToken: false },
   });
 }
 
 function getSupabaseAuthClient(): SupabaseClient | null {
-  const url = normalizeSupabaseUrl(
-    process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL
-  );
-  const key = (
-    process.env.SUPABASE_ANON_KEY ||
-    process.env.VITE_SUPABASE_ANON_KEY ||
-    process.env.SUPABASE_SERVICE_ROLE_KEY ||
-    ''
-  ).trim();
-  if (
-    !url ||
-    !key ||
-    key.includes('YOUR_SUPABASE') ||
-    key.includes('MY_')
-  ) {
+  const url = getConfiguredSupabaseUrl();
+  const anonKey = getConfiguredSupabaseAnonKey();
+  const serviceInfo = getSupabaseServiceKeyInfo();
+  const key = anonKey || serviceInfo.key;
+  if (!url || !key) {
     return null;
   }
   return createClient(url, key, {
@@ -1348,15 +1408,9 @@ function getSupabaseAuthClient(): SupabaseClient | null {
 }
 
 function getSupabaseClientFromRequestBearer(req: Request): SupabaseClient | null {
-  const url = normalizeSupabaseUrl(
-    process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL
-  );
-  const anonKey = (
-    process.env.SUPABASE_ANON_KEY ||
-    process.env.VITE_SUPABASE_ANON_KEY ||
-    ''
-  ).trim();
-  if (!url || !anonKey || anonKey.includes('YOUR_SUPABASE') || anonKey.includes('MY_')) {
+  const url = getConfiguredSupabaseUrl();
+  const anonKey = getConfiguredSupabaseAnonKey();
+  if (!url || !anonKey) {
     return null;
   }
   const header = req.headers.authorization || '';
@@ -1647,33 +1701,93 @@ export function createApiRouter(): express.Router {
   router.get('/content', async (req: Request, res: Response) => {
     const sbAdmin = getSupabaseAdminClient();
     const sbBearer = getSupabaseClientFromRequestBearer(req);
-    const sb = sbAdmin || sbBearer || getSupabaseAuthClient();
-    const canReadNotificationsFromSb = Boolean(sbAdmin || sbBearer);
+    const sbAnon = getSupabaseAnonOnlyClient();
+    const serviceInfo = getSupabaseServiceKeyInfo();
+    const urlConfigured = Boolean(getConfiguredSupabaseUrl());
 
-    if (sb) {
+    const candidates: Array<{
+      kind: 'admin' | 'bearer' | 'anon';
+      client: SupabaseClient;
+      canReadNotifications: boolean;
+    }> = [];
+    if (sbAdmin) {
+      candidates.push({ kind: 'admin', client: sbAdmin, canReadNotifications: true });
+    }
+    if (sbBearer) {
+      candidates.push({ kind: 'bearer', client: sbBearer, canReadNotifications: true });
+    }
+    if (sbAnon) {
+      candidates.push({ kind: 'anon', client: sbAnon, canReadNotifications: false });
+    }
+
+    let lastFailureReason = !urlConfigured
+      ? 'missing_supabase_url'
+      : candidates.length === 0
+      ? `service_key_${serviceInfo.reason}_and_missing_anon_key`
+      : 'unknown';
+
+    for (const candidate of candidates) {
       try {
-        const [{ data: posts, error: pErr }, noticesQueryRes] = await Promise.all([
-          sb
+        const readPostsFromCandidate = async () => {
+          const primary = await candidate.client
             .from('posts')
             .select('*')
             .eq('is_published', true)
-            .order('created_at', { ascending: false }),
-          canReadNotificationsFromSb
-            ? sb
-                .from('notifications')
-                .select('*')
-                .order('created_at', { ascending: false })
-                .limit(50)
-            : Promise.resolve({ data: null, error: { message: 'auth_required_for_notices' } }),
+            .order('created_at', { ascending: false });
+
+          if (!primary.error) {
+            return { data: primary.data, error: null };
+          }
+          const code = String(primary.error.code || '').toUpperCase();
+          const msg = String(primary.error.message || '').toLowerCase();
+          if (code === '42703' || (msg.includes('column') && msg.includes('does not exist'))) {
+            const compat = await candidate.client.from('posts').select('*');
+            if (!compat.error && Array.isArray(compat.data)) {
+              const filtered = (compat.data as StoredPost[])
+                .filter((p) => p && p.is_published !== false)
+                .sort((a, b) =>
+                  String(b.created_at || '').localeCompare(String(a.created_at || ''))
+                );
+              return { data: filtered, error: null };
+            }
+            return { data: null, error: compat.error || primary.error };
+          }
+          return { data: null, error: primary.error };
+        };
+
+        const readNoticesFromCandidate = async () => {
+          if (!candidate.canReadNotifications) {
+            return { data: null, error: { code: 'AUTH_REQUIRED', message: 'auth_required_for_notices' } };
+          }
+          const primary = await candidate.client
+            .from('notifications')
+            .select('*')
+            .order('created_at', { ascending: false })
+            .limit(50);
+          if (!primary.error) {
+            return { data: primary.data, error: null };
+          }
+          const code = String(primary.error.code || '').toUpperCase();
+          const msg = String(primary.error.message || '').toLowerCase();
+          if (code === '42703' || (msg.includes('column') && msg.includes('does not exist'))) {
+            const compat = await candidate.client.from('notifications').select('*').limit(50);
+            return { data: compat.data, error: compat.error };
+          }
+          return { data: null, error: primary.error };
+        };
+
+        const [postsRes, noticesQueryRes] = await Promise.all([
+          readPostsFromCandidate(),
+          readNoticesFromCandidate(),
         ]);
 
-        if (!pErr) {
-          const dbPosts = (posts ?? []) as StoredPost[];
+        if (!postsRes.error) {
+          const dbPosts = (postsRes.data ?? []) as StoredPost[];
           const resolvedPosts = mergePostsWithStarterContent(dbPosts);
           const nErr = noticesQueryRes.error;
           const noticesData = noticesQueryRes.data;
 
-          if (canReadNotificationsFromSb && !nErr && Array.isArray(noticesData)) {
+          if (candidate.canReadNotifications && !nErr && Array.isArray(noticesData)) {
             const dbNotices = normalizeNoticesList(noticesData);
             if (dbNotices.length > 0) {
               syncStoreNoticesMirror(dbNotices);
@@ -1691,6 +1805,13 @@ export function createApiRouter(): express.Router {
               notices: resolvedNotices,
             });
             return;
+          }
+
+          if (candidate.canReadNotifications && nErr) {
+            console.warn('[api/content] notifications read warning:', {
+              role: candidate.kind,
+              code: (nErr as { code?: string }).code || 'unknown',
+            });
           }
 
           const store = getContentStore();
@@ -1711,11 +1832,24 @@ export function createApiRouter(): express.Router {
           });
           return;
         }
-      } catch {
-        // Fall through to server-store on transient Supabase error
+
+        const errCode = String(postsRes.error.code || 'query_error');
+        lastFailureReason = `${candidate.kind}:${errCode}`;
+        console.warn('[api/content] Supabase posts read failed:', {
+          role: candidate.kind,
+          code: errCode,
+          serviceKeyState: serviceInfo.reason,
+        });
+      } catch (err) {
+        lastFailureReason = `${candidate.kind}:exception`;
+        console.warn('[api/content] Supabase exception:', {
+          role: candidate.kind,
+          message: err instanceof Error ? err.message.slice(0, 120) : 'unknown_error',
+        });
       }
     }
 
+    res.setHeader('X-Content-Fallback-Reason', lastFailureReason);
     const store = getContentStore();
     const published = store.posts.filter((p) => p.is_published !== false);
     const storeRealNotices = normalizeNoticesList(store.notices).filter(
@@ -2242,8 +2376,35 @@ export function createApiRouter(): express.Router {
       }
 
       if (!verifyScryptHash(password, member.passwordHash)) {
-        res.status(401).json({ error: 'كلمة المرور غير صحيحة.' });
-        return;
+        let verifiedViaSupabase = false;
+        const sbAuthFallback = getSupabaseAuthClient();
+        if (sbAuthFallback) {
+          try {
+            const { data: sbCheck, error: sbCheckErr } =
+              await sbAuthFallback.auth.signInWithPassword({
+                email: phoneToInternalEmail(phone),
+                password,
+              });
+            if (!sbCheckErr && sbCheck.user) {
+              verifiedViaSupabase = true;
+              const refreshed = getMembersStore();
+              const idx = refreshed.members.findIndex((m) => m.id === member!.id);
+              if (idx >= 0) {
+                refreshed.members[idx] = {
+                  ...refreshed.members[idx],
+                  passwordHash: hashSecret(password),
+                };
+                saveMembersStore(refreshed);
+              }
+            }
+          } catch {
+            // Fall through to 401
+          }
+        }
+        if (!verifiedViaSupabase) {
+          res.status(401).json({ error: 'كلمة المرور غير صحيحة.' });
+          return;
+        }
       }
 
       let effectiveRole: 'admin' | 'member' = 'member';
@@ -3913,15 +4074,10 @@ export function createApiRouter(): express.Router {
 
   // Admin: real registered users directory synced directly from Supabase + live project diagnostics
   router.get('/admin/users', requireAdmin, async (_req: Request, res: Response) => {
-    const rawUrl = normalizeSupabaseUrl(
-      process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL
-    );
-    const anonConfigured = Boolean(
-      (process.env.SUPABASE_ANON_KEY || process.env.VITE_SUPABASE_ANON_KEY || '').trim()
-    );
-    const serviceKeyConfigured = Boolean(
-      (process.env.SUPABASE_SERVICE_ROLE_KEY || '').trim()
-    );
+    const rawUrl = getConfiguredSupabaseUrl();
+    const anonConfigured = Boolean(getConfiguredSupabaseAnonKey());
+    const serviceInfo = getSupabaseServiceKeyInfo();
+    const serviceKeyConfigured = Boolean(serviceInfo.key);
 
     const sbAdmin = getSupabaseAdminClient();
     let supabaseHost: string | null = null;
@@ -3943,6 +4099,18 @@ export function createApiRouter(): express.Router {
       'quiz_daily_progress',
       'quiz_user_answers',
       'push_subscriptions',
+      'push_logs',
+      'push_scheduled_notifications',
+      'daily_reminders',
+      'quran_reading_progress',
+      'quran_bookmarks',
+      'quran_favorites',
+      'quran_user_settings',
+      'app_settings',
+      'islamic_reminder_preferences',
+      'islamic_prayer_times_cache',
+      'islamic_reminder_jobs',
+      'islamic_reminder_logs',
     ] as const;
 
     const tableDiagnostics: Record<
@@ -3957,6 +4125,8 @@ export function createApiRouter(): express.Router {
           count: 0,
           error: !rawUrl
             ? 'متغير SUPABASE_URL غير مضبوط في بيئة التشغيل.'
+            : serviceInfo.reason === 'wrong_key_type_anon'
+            ? 'تم وضع مفتاح Anon/Publishable بدلاً من SUPABASE_SERVICE_ROLE_KEY السري.'
             : 'متغير SUPABASE_SERVICE_ROLE_KEY غير مضبوط في بيئة التشغيل.',
         };
       }
@@ -4118,9 +4288,12 @@ export function createApiRouter(): express.Router {
         .then((r) => r, () => ({ data: null })),
       sbAdmin
         .from('push_subscriptions')
-        .select('user_identifier, is_active')
+        .select('id, user_id, user_identifier, is_active')
         .eq('is_active', true)
-        .then((r) => r, () => ({ data: null })),
+        .then(
+          (r) => (r.error ? sbAdmin.from('push_subscriptions').select('id, user_identifier, is_active').eq('is_active', true) : r),
+          () => ({ data: null })
+        ),
     ]);
 
     const profileById = new Map<string, Record<string, unknown>>();
@@ -4157,11 +4330,20 @@ export function createApiRouter(): express.Router {
       answerStatsById.set(row.user_id, cur);
     }
 
-    const pushCountByIdentifier = new Map<string, number>();
+    const pushSubIdsByKey = new Map<string, Set<string>>();
     for (const sub of pushRows || []) {
-      const ident = String((sub as { user_identifier?: string }).user_identifier || '').trim();
-      if (!ident) continue;
-      pushCountByIdentifier.set(ident, (pushCountByIdentifier.get(ident) || 0) + 1);
+      const row = sub as { id?: string; user_id?: string; user_identifier?: string };
+      const subId = String(row.id || `${row.user_id || ''}:${row.user_identifier || ''}`);
+      for (const rawKey of [row.user_id, row.user_identifier]) {
+        const ident = String(rawKey || '').trim();
+        if (!ident) continue;
+        let bucket = pushSubIdsByKey.get(ident);
+        if (!bucket) {
+          bucket = new Set<string>();
+          pushSubIdsByKey.set(ident, bucket);
+        }
+        bucket.add(subId);
+      }
     }
 
     const allUserIds = new Set<string>([
@@ -4227,10 +4409,15 @@ export function createApiRouter(): express.Router {
         const gamPoints = Math.max(0, Number(gam?.points) || 0);
         const points = Math.max(gamPoints, ansStats.quizPoints);
 
-        const pushCount =
-          (finalPhone ? pushCountByIdentifier.get(finalPhone) || 0 : 0) +
-          (pushCountByIdentifier.get(uid) || 0) +
-          (cleanDisplayEmail ? pushCountByIdentifier.get(cleanDisplayEmail) || 0 : 0);
+        const matchedSubIds = new Set<string>();
+        for (const lookupKey of [uid, finalPhone, cleanDisplayEmail]) {
+          if (!lookupKey) continue;
+          const bucket = pushSubIdsByKey.get(lookupKey);
+          if (bucket) {
+            for (const sid of bucket) matchedSubIds.add(sid);
+          }
+        }
+        const pushCount = matchedSubIds.size;
 
         return {
           id: uid,
@@ -4286,6 +4473,178 @@ export function createApiRouter(): express.Router {
         tables: tableDiagnostics,
         checkedAt: new Date().toISOString(),
       },
+    });
+  });
+
+  // Admin: non-destructive idempotent backfill for missing profiles, gamification rows, and quiz seed bank
+  router.post('/admin/supabase/backfill', requireAdmin, async (_req: Request, res: Response) => {
+    const sbAdmin = getSupabaseAdminClient();
+    if (!sbAdmin) {
+      res.status(503).json({
+        error: 'الخادم غير متصل بـ Supabase بعد (يلزم ضبط VITE_SUPABASE_URL و SUPABASE_SERVICE_ROLE_KEY).',
+      });
+      return;
+    }
+
+    const allTables = [
+      'profiles',
+      'posts',
+      'notifications',
+      'user_gamification',
+      'point_transactions',
+      'quiz_questions',
+      'quiz_daily_progress',
+      'quiz_user_answers',
+      'push_subscriptions',
+      'push_logs',
+      'push_scheduled_notifications',
+      'daily_reminders',
+      'quran_reading_progress',
+      'quran_bookmarks',
+      'quran_favorites',
+      'quran_user_settings',
+      'app_settings',
+      'islamic_reminder_preferences',
+      'islamic_prayer_times_cache',
+      'islamic_reminder_jobs',
+      'islamic_reminder_logs',
+    ] as const;
+
+    const tables: Record<string, { ok: boolean; count: number; error: string | null }> = {};
+    await Promise.all(
+      allTables.map(async (tbl) => {
+        try {
+          const { count, error } = await sbAdmin
+            .from(tbl)
+            .select('*', { count: 'exact', head: true });
+          tables[tbl] = {
+            ok: !error,
+            count: typeof count === 'number' ? count : 0,
+            error: error ? error.message : null,
+          };
+        } catch (err: unknown) {
+          tables[tbl] = {
+            ok: false,
+            count: 0,
+            error: err instanceof Error ? err.message : 'تعذر فحص الجدول.',
+          };
+        }
+      })
+    );
+
+    const authUsers: Array<{
+      id: string;
+      email: string | null;
+      phone: string | null;
+      user_metadata: Record<string, unknown>;
+    }> = [];
+
+    for (let page = 1; page <= 10; page += 1) {
+      const { data, error } = await sbAdmin.auth.admin.listUsers({
+        page,
+        perPage: 200,
+      });
+      if (error) {
+        res.status(500).json({ error: `تعذر قراءة قائمة المستخدمين من Auth: ${error.message}` });
+        return;
+      }
+      const batch = data?.users || [];
+      for (const u of batch) {
+        authUsers.push({
+          id: u.id,
+          email: u.email ?? null,
+          phone: u.phone ?? null,
+          user_metadata: (u.user_metadata || {}) as Record<string, unknown>,
+        });
+      }
+      if (batch.length < 200) break;
+    }
+
+    const [{ data: existingProfiles }, { data: existingGam }] = await Promise.all([
+      sbAdmin.from('profiles').select('id'),
+      sbAdmin.from('user_gamification').select('user_id'),
+    ]);
+
+    const existingProfileIds = new Set((existingProfiles || []).map((p) => String(p.id)));
+    const existingGamIds = new Set((existingGam || []).map((g) => String(g.user_id)));
+
+    let profilesBackfilled = 0;
+    let gamificationBackfilled = 0;
+
+    if (tables.profiles?.ok) {
+      for (const u of authUsers) {
+        if (existingProfileIds.has(u.id)) continue;
+        const meta = u.user_metadata || {};
+        const derivedPhone =
+          (typeof meta.phone === 'string' && meta.phone.trim()) ||
+          (u.phone && u.phone.trim()) ||
+          (u.email && /^p(01[0125]\d{8})@phone\.zadalmuslim\.app$/i.test(u.email)
+            ? u.email.slice(1, 12)
+            : '') ||
+          '';
+        const fullName = typeof meta.full_name === 'string' ? meta.full_name.trim() : '';
+        const avatarUrl = typeof meta.avatar_url === 'string' && meta.avatar_url.trim() ? meta.avatar_url.trim() : null;
+        const { error: upErr } = await sbAdmin.from('profiles').upsert(
+          {
+            id: u.id,
+            email: u.email || '',
+            phone: derivedPhone,
+            full_name: fullName,
+            ...(avatarUrl ? { avatar_url: avatarUrl } : {}),
+            role: 'member',
+          },
+          { onConflict: 'id', ignoreDuplicates: true }
+        );
+        if (!upErr) {
+          profilesBackfilled += 1;
+        }
+      }
+    }
+
+    if (tables.user_gamification?.ok) {
+      const chunkSize = 5;
+      for (let i = 0; i < authUsers.length; i += chunkSize) {
+        const chunk = authUsers.slice(i, i + chunkSize);
+        await Promise.all(
+          chunk.map(async (u) => {
+            const meta = u.user_metadata || {};
+            const fullName =
+              typeof meta.full_name === 'string' ? meta.full_name.trim() : null;
+            const avatarUrl =
+              typeof meta.avatar_url === 'string' && meta.avatar_url.trim()
+                ? meta.avatar_url.trim()
+                : null;
+            const hadRow = existingGamIds.has(u.id);
+            await ensureUserGamification({
+              sb: sbAdmin,
+              getLocalStore: getGamificationStore,
+              saveLocalStore: saveGamificationStore,
+              userId: u.id,
+              displayName: fullName,
+              avatarUrl,
+            });
+            if (!hadRow) gamificationBackfilled += 1;
+          })
+        );
+      }
+    }
+
+    const { ensureSupabaseQuizSeeded } = await import('./quiz.ts');
+    const quizSeeded = tables.quiz_questions?.ok
+      ? await ensureSupabaseQuizSeeded(sbAdmin, true)
+      : false;
+
+    const readyTables = Object.values(tables).filter((t) => t.ok).length;
+
+    res.json({
+      ok: true,
+      authUsersCount: authUsers.length,
+      profilesBackfilled,
+      gamificationBackfilled,
+      quizSeeded,
+      readyTables,
+      totalTables: allTables.length,
+      tables,
     });
   });
 
