@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Award,
   Bell,
@@ -36,11 +36,8 @@ import {
   UserRound,
   X,
 } from 'lucide-react';
-import { AdminDashboard } from './components/AdminDashboard';
 import { AuthScreen } from './components/AuthScreen';
 import { AvatarCropModal } from './components/AvatarCropModal';
-import { IslamicRemindersView } from './components/IslamicRemindersView';
-import { NotificationSettingsView } from './components/NotificationSettingsView';
 import {
   ConnectionStatusBadge,
   OfflineIndicator,
@@ -53,12 +50,38 @@ import { PWAInstallButton } from './components/PWAInstallButton';
 import { HomeBrandFooter } from './components/HomeBrandFooter';
 import { OnboardingTourModal } from './components/OnboardingTourModal';
 import { WelcomeModal } from './components/WelcomeModal';
-import { RareRecitationsView } from './components/RareRecitationsView';
-import {
-  QuranSection,
-  type QuranSectionView,
-} from './components/quran/QuranSection';
-import { QuizSection } from './components/quiz/QuizSection';
+import type { QuranSectionView } from './components/quran/QuranSection';
+
+const AdminDashboard = lazy(() =>
+  import('./components/AdminDashboard').then((m) => ({
+    default: m.AdminDashboard,
+  }))
+);
+const IslamicRemindersView = lazy(() =>
+  import('./components/IslamicRemindersView').then((m) => ({
+    default: m.IslamicRemindersView,
+  }))
+);
+const NotificationSettingsView = lazy(() =>
+  import('./components/NotificationSettingsView').then((m) => ({
+    default: m.NotificationSettingsView,
+  }))
+);
+const RareRecitationsView = lazy(() =>
+  import('./components/RareRecitationsView').then((m) => ({
+    default: m.RareRecitationsView,
+  }))
+);
+const QuranSection = lazy(() =>
+  import('./components/quran/QuranSection').then((m) => ({
+    default: m.QuranSection,
+  }))
+);
+const QuizSection = lazy(() =>
+  import('./components/quiz/QuizSection').then((m) => ({
+    default: m.QuizSection,
+  }))
+);
 import { RARE_RECITATIONS } from './utils/rareRecitations';
 import { useOnboarding } from './hooks/useOnboarding';
 import { useWebPush } from './hooks/useWebPush';
@@ -131,6 +154,13 @@ const TASBIH_PHRASES = [
 
 const LIBRARY_PAGE_SIZE = 6;
 const RARE_RECITATIONS_CATEGORY = 'تلاوات نادرة';
+
+const lazySectionFallback = (
+  <div className="min-h-[240px] rounded-[20px] border border-[#1d2722] bg-[#0d1210] flex flex-col items-center justify-center gap-2.5 p-6 text-center">
+    <LoaderCircle size={24} className="animate-spin text-[#55c69a]" />
+    <span className="text-[12px] text-[#9eb0a5]">جارٍ تحميل القسم...</span>
+  </div>
+);
 
 const ARABIC_DIGITS = ['٠', '١', '٢', '٣', '٤', '٥', '٦', '٧', '٨', '٩'];
 function toArDigits(n: number): string {
@@ -3425,10 +3455,12 @@ export default function App() {
               </div>
 
               {category === RARE_RECITATIONS_CATEGORY ? (
-                <RareRecitationsView
-                  searchQuery={query}
-                  onNotifyToast={showToast}
-                />
+                <Suspense fallback={lazySectionFallback}>
+                  <RareRecitationsView
+                    searchQuery={query}
+                    onNotifyToast={showToast}
+                  />
+                </Suspense>
               ) : category === 'الكل' && query.trim() === '' ? (
                 <div className="space-y-2.5">
                   {CONTENT_CATEGORIES.map((c) => {
@@ -3652,21 +3684,23 @@ export default function App() {
           {tab === 'الإشعارات' && (
             <section className="space-y-4">
               {showNotificationSettings ? (
-                <NotificationSettingsView
-                  supported={webPush.supported}
-                  isIOSNeedsInstall={webPush.isIOSNeedsInstall}
-                  permission={webPush.permission}
-                  vapidConfigured={webPush.vapidConfigured}
-                  isSubscribed={webPush.isSubscribed}
-                  preferences={webPush.preferences}
-                  busy={webPush.busy}
-                  error={webPush.error}
-                  onEnable={handleEnablePushWithPoints}
-                  onDisable={webPush.disablePush}
-                  onUpdatePreferences={webPush.updatePreferences}
-                  onNotifyToast={showToast}
-                  onBack={() => setShowNotificationSettings(false)}
-                />
+                <Suspense fallback={lazySectionFallback}>
+                  <NotificationSettingsView
+                    supported={webPush.supported}
+                    isIOSNeedsInstall={webPush.isIOSNeedsInstall}
+                    permission={webPush.permission}
+                    vapidConfigured={webPush.vapidConfigured}
+                    isSubscribed={webPush.isSubscribed}
+                    preferences={webPush.preferences}
+                    busy={webPush.busy}
+                    error={webPush.error}
+                    onEnable={handleEnablePushWithPoints}
+                    onDisable={webPush.disablePush}
+                    onUpdatePreferences={webPush.updatePreferences}
+                    onNotifyToast={showToast}
+                    onBack={() => setShowNotificationSettings(false)}
+                  />
+                </Suspense>
               ) : (
                 <>
                   <div className="flex items-end justify-between gap-2">
@@ -4013,76 +4047,84 @@ export default function App() {
           )}
 
           {tab === 'اختبر دينك' && (
-            <QuizSection
-              userId={sessionUser.id}
-              daily={dailyQuiz}
-              loading={dailyQuizLoading}
-              summary={gamification}
-              getAuthHeaders={getUserAuthHeaders}
-              onRefreshDaily={() => loadDailyQuiz({ force: true })}
-              onUpdateQuizState={(nextDaily, nextSummary) => {
-                quizMutationEpochRef.current += 1;
-                const merged = mergeDailyQuizStates(dailyQuizRef.current, nextDaily);
-                dailyQuizRef.current = merged;
-                dailyQuizLoadedKeyRef.current = `${sessionUser.id}:${merged.dayDate}`;
-                setDailyQuiz(merged);
-                saveQuizSnapshot(sessionUser.id, merged);
-                void saveOfflineDailyQuiz(sessionUser.id, merged);
-                commitGamificationSummary(sessionUser.id, nextSummary);
-              }}
-              onNotifyToast={showToast}
-            />
+            <Suspense fallback={lazySectionFallback}>
+              <QuizSection
+                userId={sessionUser.id}
+                daily={dailyQuiz}
+                loading={dailyQuizLoading}
+                summary={gamification}
+                getAuthHeaders={getUserAuthHeaders}
+                onRefreshDaily={() => loadDailyQuiz({ force: true })}
+                onUpdateQuizState={(nextDaily, nextSummary) => {
+                  quizMutationEpochRef.current += 1;
+                  const merged = mergeDailyQuizStates(dailyQuizRef.current, nextDaily);
+                  dailyQuizRef.current = merged;
+                  dailyQuizLoadedKeyRef.current = `${sessionUser.id}:${merged.dayDate}`;
+                  setDailyQuiz(merged);
+                  saveQuizSnapshot(sessionUser.id, merged);
+                  void saveOfflineDailyQuiz(sessionUser.id, merged);
+                  commitGamificationSummary(sessionUser.id, nextSummary);
+                }}
+                onNotifyToast={showToast}
+              />
+            </Suspense>
           )}
 
           {tab === 'القرآن' && (
-            <QuranSection
-              userKey={sessionUser.id}
-              getAuthHeaders={getUserAuthHeaders}
-              initialJump={quranInitialJump}
-              openAudioNonce={quranOpenAudioNonce}
-              onViewChange={setQuranActiveView}
-              onNotifyToast={showToast}
-              onProgressSaved={() => {
-                refreshContinueReading(sessionUser.id);
-                void triggerGamificationAction('quran_read', {
-                  silentIfNoAward: true,
-                });
-              }}
-            />
+            <Suspense fallback={lazySectionFallback}>
+              <QuranSection
+                userKey={sessionUser.id}
+                getAuthHeaders={getUserAuthHeaders}
+                initialJump={quranInitialJump}
+                openAudioNonce={quranOpenAudioNonce}
+                onViewChange={setQuranActiveView}
+                onNotifyToast={showToast}
+                onProgressSaved={() => {
+                  refreshContinueReading(sessionUser.id);
+                  void triggerGamificationAction('quran_read', {
+                    silentIfNoAward: true,
+                  });
+                }}
+              />
+            </Suspense>
           )}
 
           {tab === 'التذكيرات الإسلامية' && (
-            <IslamicRemindersView
-              supported={webPush.supported}
-              isIOSNeedsInstall={webPush.isIOSNeedsInstall}
-              permission={webPush.permission}
-              isSubscribed={webPush.isSubscribed}
-              currentEndpoint={webPush.currentEndpoint}
-              pushBusy={webPush.busy}
-              onEnablePush={handleEnablePushWithPoints}
-              getAuthHeaders={getUserAuthHeaders}
-              onNotifyToast={showToast}
-              onBack={() => setTab('الرئيسية')}
-            />
+            <Suspense fallback={lazySectionFallback}>
+              <IslamicRemindersView
+                supported={webPush.supported}
+                isIOSNeedsInstall={webPush.isIOSNeedsInstall}
+                permission={webPush.permission}
+                isSubscribed={webPush.isSubscribed}
+                currentEndpoint={webPush.currentEndpoint}
+                pushBusy={webPush.busy}
+                onEnablePush={handleEnablePushWithPoints}
+                getAuthHeaders={getUserAuthHeaders}
+                onNotifyToast={showToast}
+                onBack={() => setTab('الرئيسية')}
+              />
+            </Suspense>
           )}
 
           {tab === 'لوحة الإدارة' && isAdmin && (
-            <AdminDashboard
-              posts={posts}
-              notices={notices}
-              hasDatabasePosts={hasDatabasePosts}
-              isDemoMode={false}
-              currentPushEndpoint={webPush.currentEndpoint}
-              getAdminHeaders={getAdminHeaders}
-              onNotifyToast={showToast}
-              onRefreshContent={() => loadContent()}
-              onSavePost={handleSavePost}
-              onTogglePublish={handleTogglePublish}
-              onDeletePost={handleDeletePost}
-              onSeedInitialPosts={handleSeedInitialPosts}
-              onPublishNotice={handlePublishNotice}
-              onDeleteNotice={handleDeleteNotice}
-            />
+            <Suspense fallback={lazySectionFallback}>
+              <AdminDashboard
+                posts={posts}
+                notices={notices}
+                hasDatabasePosts={hasDatabasePosts}
+                isDemoMode={false}
+                currentPushEndpoint={webPush.currentEndpoint}
+                getAdminHeaders={getAdminHeaders}
+                onNotifyToast={showToast}
+                onRefreshContent={() => loadContent()}
+                onSavePost={handleSavePost}
+                onTogglePublish={handleTogglePublish}
+                onDeletePost={handleDeletePost}
+                onSeedInitialPosts={handleSeedInitialPosts}
+                onPublishNotice={handlePublishNotice}
+                onDeleteNotice={handleDeleteNotice}
+              />
+            </Suspense>
           )}
         </div>
 
@@ -4187,7 +4229,7 @@ export default function App() {
 
         <nav
           aria-label="التنقل الرئيسي"
-          className="fixed bottom-0 left-1/2 -translate-x-1/2 z-30 w-full max-w-[480px] h-16 pb-safe px-1 grid grid-cols-7 items-center bg-[#0b0f0d]/92 backdrop-blur-lg border-t border-[#1e2a23]"
+          className="fixed bottom-0 left-1/2 -translate-x-1/2 z-30 w-full max-w-[480px] h-16 pb-safe px-0.5 sm:px-1 grid grid-cols-7 items-center bg-[#0b0f0d]/92 backdrop-blur-lg border-t border-[#1e2a23]"
         >
           {bottomNavItems.map((item) => {
             const active = tab === item.name;
@@ -4208,7 +4250,7 @@ export default function App() {
                   }
                   setTab(item.name);
                 }}
-                className={`relative min-h-[48px] flex flex-col items-center justify-center gap-1 transition-colors ${
+                className={`relative min-h-[48px] min-w-0 px-0.5 flex flex-col items-center justify-center gap-0.5 sm:gap-1 transition-colors ${
                   active ? 'text-[#55c69a]' : 'text-[#7b8980] hover:text-[#c7d3cb]'
                 }`}
               >
@@ -4220,7 +4262,7 @@ export default function App() {
                     </span>
                   )}
                 </span>
-                <span className="text-[9.5px] font-medium whitespace-nowrap">
+                <span className="w-full text-center text-[8.5px] min-[390px]:text-[9.5px] leading-tight tracking-[-0.02em] min-[390px]:tracking-normal font-medium truncate">
                   {item.name}
                 </span>
               </button>

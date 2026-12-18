@@ -766,6 +766,7 @@ export async function dispatchWebPushNotifications(params: {
   reminderKey: DailyReminderType | 'instant' | 'test' | 'scheduled';
   reminderTypeLabel: string;
   targetSubscriptions?: StoredPushSubscription[];
+  excludeUserIds?: Set<string> | null;
   alsoSaveInAppNotice?: boolean;
   onSaveLocalNotice?: (title: string, body: string) => void;
 }): Promise<DispatchPushResult> {
@@ -780,6 +781,7 @@ export async function dispatchWebPushNotifications(params: {
     reminderKey,
     reminderTypeLabel,
     targetSubscriptions,
+    excludeUserIds = null,
     alsoSaveInAppNotice,
     onSaveLocalNotice,
   } = params;
@@ -832,9 +834,25 @@ export async function dispatchWebPushNotifications(params: {
     }
   }
 
-  const eligibleSubs = activeSubs.filter((sub) =>
-    subscriptionMatchesReminder(sub.preferences, reminderKey)
-  );
+  const isAutomatedReminder =
+    reminderKey !== 'instant' &&
+    reminderKey !== 'test' &&
+    reminderKey !== 'scheduled';
+
+  const eligibleSubs = activeSubs.filter((sub) => {
+    if (!subscriptionMatchesReminder(sub.preferences, reminderKey)) {
+      return false;
+    }
+    if (isAutomatedReminder && excludeUserIds && excludeUserIds.size > 0) {
+      const uid = typeof sub.user_id === 'string' ? sub.user_id.trim() : '';
+      const uidAlt =
+        typeof sub.user_identifier === 'string' ? sub.user_identifier.trim() : '';
+      if ((uid && excludeUserIds.has(uid)) || (uidAlt && excludeUserIds.has(uidAlt))) {
+        return false;
+      }
+    }
+    return true;
+  });
 
   const payloadObj: Record<string, unknown> = {
     title,

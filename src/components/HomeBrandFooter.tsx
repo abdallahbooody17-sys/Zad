@@ -37,7 +37,7 @@ export const HomeBrandFooter: React.FC = () => {
 
       <div className="pt-2 border-t border-white/[0.06]">
         <p className="text-[10.5px] text-[#7c8c83]">
-          جميع الحقوق محفوظة © 2027 – منصة زاد المسلم.
+          جميع الحقوق محفوظة © 2026 – منصة زاد المسلم.
         </p>
       </div>
     </footer>

@@ -5906,8 +5906,41 @@ export function createApiRouter(): express.Router {
     return { sent, errors };
   }
 
-  async function processPerUserPrayerWindowReminders(
+  const OVERLAPPING_ISLAMIC_REMINDER_KEYS = new Set<string>([
+    'adhkar_morning_evening',
+    'adhkar_evening',
+    'quran_verse',
+    'salawat',
+    'istighfar',
+    'prayers_fajr',
+  ]);
+
+  async function loadIslamicReminderEnabledUserIds(
     sb: SupabaseClient | null
+  ): Promise<Set<string>> {
+    const enabledIds = new Set<string>();
+    if (!sb) return enabledIds;
+    try {
+      const { data, error } = await sb
+        .from('islamic_reminder_preferences')
+        .select('user_id')
+        .eq('master_enabled', true);
+      if (!error && Array.isArray(data)) {
+        for (const row of data as Array<{ user_id?: unknown }>) {
+          if (typeof row.user_id === 'string' && row.user_id.trim()) {
+            enabledIds.add(row.user_id.trim());
+          }
+        }
+      }
+    } catch {
+      // Non-fatal: keep empty exclusion set on transient lookup error
+    }
+    return enabledIds;
+  }
+
+  async function processPerUserPrayerWindowReminders(
+    sb: SupabaseClient | null,
+    excludeUserIds?: Set<string> | null
   ): Promise<Array<{ prayer: string; sentCount: number }>> {
     const dispatchedPrayers: Array<{ prayer: string; sentCount: number }> = [];
     let activeSubs: StoredPushSubscription[] = [];
@@ -5931,7 +5964,16 @@ export function createApiRouter(): express.Router {
 
     const prayerSubscribers = activeSubs.filter((s) => {
       const prefs = normalizePreferences(s.preferences);
-      return prefs.dailyReminders && prefs.prayers;
+      if (!prefs.dailyReminders || !prefs.prayers) return false;
+      if (excludeUserIds && excludeUserIds.size > 0) {
+        const uid = typeof s.user_id === 'string' ? s.user_id.trim() : '';
+        const uidAlt =
+          typeof s.user_identifier === 'string' ? s.user_identifier.trim() : '';
+        if ((uid && excludeUserIds.has(uid)) || (uidAlt && excludeUserIds.has(uidAlt))) {
+          return false;
+        }
+      }
+      return true;
     });
     if (prayerSubscribers.length === 0) return dispatchedPrayers;
 
@@ -6118,6 +6160,9 @@ export function createApiRouter(): express.Router {
     // 1) Process any due scheduled admin notifications
     const scheduledResults = await processDueScheduledNotifications(sb);
 
+    // Load users enrolled in the dedicated Islamic Reminders system to avoid duplicate automatic pushes
+    const islamicEnabledUserIds = await loadIslamicReminderEnabledUserIds(sb);
+
     // 2) Process global daily automated reminders
     let reminders: StoredDailyReminder[] = [];
     if (sb) {
@@ -6168,6 +6213,11 @@ export function createApiRouter(): express.Router {
           url: sanitizeTargetUrl(reminder.target_url),
           reminderKey: reminder.reminder_key,
           reminderTypeLabel: reminder.reminder_type,
+          excludeUserIds: OVERLAPPING_ISLAMIC_REMINDER_KEYS.has(
+            reminder.reminder_key
+          )
+            ? islamicEnabledUserIds
+            : null,
         });
 
         if (sb) {
@@ -6201,8 +6251,11 @@ export function createApiRouter(): express.Router {
       }
     }
 
-    // 3) Process per-user timezone & prayer-location aware prayer reminders
-    const prayerRemindersDispatched = await processPerUserPrayerWindowReminders(sb);
+    // 3) Process per-user timezone & prayer-location aware prayer reminders (excluding users on dedicated Islamic Reminders)
+    const prayerRemindersDispatched = await processPerUserPrayerWindowReminders(
+      sb,
+      islamicEnabledUserIds
+    );
 
     res.json({
       ok: true,

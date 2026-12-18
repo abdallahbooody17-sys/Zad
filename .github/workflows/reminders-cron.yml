@@ -1,0 +1,46 @@
+name: Scheduled Islamic & Daily Reminders Cron
+
+on:
+  schedule:
+    - cron: '*/10 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  trigger-reminders:
+    name: Trigger Reminders Cron Endpoints
+    runs-on: ubuntu-latest
+    env:
+      CRON_SECRET: ${{ secrets.CRON_SECRET }}
+      TARGET_URL: ${{ secrets.APP_URL || 'https://zad-tau-ten.vercel.app' }}
+    steps:
+      - name: Verify CRON_SECRET is configured
+        run: |
+          if [ -z "$CRON_SECRET" ]; then
+            echo "CRON_SECRET secret is not configured in GitHub repository secrets." >&2
+            exit 1
+          fi
+
+      - name: Run Islamic Reminders Scheduler
+        run: |
+          status=$(curl -sS -o /tmp/islamic_cron.json -w "%{http_code}" \
+            -X POST "${TARGET_URL%/}/api/cron/islamic-reminders" \
+            -H "Authorization: Bearer ${CRON_SECRET}")
+          echo "Islamic reminders HTTP status: $status"
+          if [ "$status" -lt 200 ] || [ "$status" -ge 300 ]; then
+            cat /tmp/islamic_cron.json >&2
+            exit 1
+          fi
+
+      - name: Run Daily & Scheduled Reminders Dispatcher
+        run: |
+          status=$(curl -sS -o /tmp/daily_cron.json -w "%{http_code}" \
+            -X POST "${TARGET_URL%/}/api/cron/daily-reminders" \
+            -H "Authorization: Bearer ${CRON_SECRET}")
+          echo "Daily reminders HTTP status: $status"
+          if [ "$status" -lt 200 ] || [ "$status" -ge 300 ]; then
+            cat /tmp/daily_cron.json >&2
+            exit 1
+          fi
