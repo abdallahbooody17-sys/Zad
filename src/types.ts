@@ -1,4 +1,4 @@
-export type UserRole = 'admin' | 'member';
+export type UserRole = 'admin' | 'member' | 'guest';
 
 export type Profile = {
   id: string;
@@ -7,6 +7,8 @@ export type Profile = {
   full_name: string | null;
   avatar_url?: string | null;
   role: UserRole;
+  country_code?: string | null;
+  timezone?: string | null;
   created_at?: string;
 };
 
@@ -729,6 +731,28 @@ export interface AdminUsersResponse {
   users: AdminRegisteredUser[];
   totalCount: number;
   diagnostics: AdminSupabaseDiagnostics;
+}
+
+export interface AdminGuestEntry {
+  guestId: string;
+  displayName: string;
+  countryCode: string | null;
+  timezone: string | null;
+  points: number;
+  firstSeenAt: string;
+  lastSeenAt: string;
+  isActive: boolean;
+  convertedUserId: string | null;
+  convertedAt: string | null;
+}
+
+export interface AdminGuestsResponse {
+  source: 'supabase' | 'server-store' | 'table-missing';
+  guests: AdminGuestEntry[];
+  totalCount: number;
+  activeCount: number;
+  convertedCount: number;
+  error?: string | null;
 }
 
 // ============================================================================

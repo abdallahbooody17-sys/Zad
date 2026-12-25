@@ -9,14 +9,21 @@ import {
   KeyRound,
   LoaderCircle,
   Moon,
-  Phone,
   ShieldCheck,
   User,
+  UserRound,
   X,
 } from 'lucide-react';
 import { AvatarCropModal } from './AvatarCropModal';
+import { CountryPhoneFields } from './CountryPhoneFields';
 import { PWAInstallButton } from './PWAInstallButton';
 import type { Profile, UserRole } from '../types';
+import {
+  DEFAULT_COUNTRY_CODE,
+  detectDeviceTimezone,
+  findCountryByTimezone,
+  normalizeAndValidatePhone,
+} from '../utils/worldCountries';
 
 interface AuthScreenProps {
   onMemberAuthenticated: (
@@ -26,6 +33,11 @@ interface AuthScreenProps {
     supabaseSession?: { access_token: string; refresh_token: string } | null,
     referralMessage?: string | null
   ) => Promise<void> | void;
+  onGuestAuthenticated: (
+    user: { id: string; email: string },
+    profile: Profile,
+    guestToken: string
+  ) => Promise<void> | void;
   onAdminAuthenticated: (token: string) => Promise<void> | void;
 }
 
@@ -34,19 +46,22 @@ interface AdminStatus {
   mode: 'env' | 'claimed' | 'unclaimed';
 }
 
-function isValidEgyptianPhone(phone: string): boolean {
-  return /^(010|011|012|015)\d{8}$/.test(phone);
-}
-
 export const AuthScreen: React.FC<AuthScreenProps> = ({
   onMemberAuthenticated,
+  onGuestAuthenticated,
   onAdminAuthenticated,
 }) => {
   const [authMode, setAuthMode] = useState<'login' | 'signup'>('login');
   const [authType, setAuthType] = useState<UserRole>('member');
   const [fullName, setFullName] = useState('');
+  const [timezone, setTimezone] = useState<string>(() => detectDeviceTimezone());
+  const [countryCode, setCountryCode] = useState<string>(() => {
+    const detected = findCountryByTimezone(detectDeviceTimezone());
+    return detected?.code || DEFAULT_COUNTRY_CODE;
+  });
   const [phone, setPhone] = useState('');
   const [password, setPassword] = useState('');
+  const [guestBusy, setGuestBusy] = useState(false);
   const [avatarDataUrl, setAvatarDataUrl] = useState<string | null>(null);
   const [pendingAvatarFile, setPendingAvatarFile] = useState<File | null>(null);
   const avatarInputRef = useRef<HTMLInputElement | null>(null);
@@ -109,15 +124,53 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
   }, [authType]);
 
   function handlePhoneChange(raw: string) {
-    const clean = raw.replace(/[^0-9]/g, '').slice(0, 11);
-    setPhone(clean);
-    if (/[٠-٩۰-۹]/.test(raw)) {
-      setStatusMessage({
-        text: 'يرجى كتابة رقم الهاتف بالأرقام الإنجليزية (0-9).',
-        tone: 'info',
-      });
-    } else if (statusMessage) {
+    setPhone(raw);
+    if (statusMessage) {
       setStatusMessage(null);
+    }
+  }
+
+  async function handleEnterAsGuest() {
+    if (busy || guestBusy) return;
+    setGuestBusy(true);
+    setStatusMessage(null);
+    try {
+      const res = await fetch('/api/guest/session', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'XMLHttpRequest',
+        },
+        body: JSON.stringify({
+          countryCode,
+          timezone,
+        }),
+      });
+      const payload = (await res.json().catch(() => ({}))) as {
+        token?: string;
+        user?: Profile;
+        error?: string;
+      };
+      if (!res.ok || !payload.token || !payload.user) {
+        setStatusMessage({
+          text: payload.error || 'تعذر بدء جلسة الزائر حالياً، حاول مرة أخرى.',
+          tone: 'error',
+        });
+        return;
+      }
+      await onGuestAuthenticated(
+        { id: payload.user.id, email: payload.user.email },
+        payload.user,
+        payload.token
+      );
+    } catch {
+      setStatusMessage({
+        text: 'تعذر الاتصال بالخادم لبدء جلسة الزائر.',
+        tone: 'error',
+      });
+    } finally {
+      setGuestBusy(false);
     }
   }
 
@@ -131,7 +184,6 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
 
   async function handleMemberSubmit(e: React.FormEvent) {
     e.preventDefault();
-    const cleanPhone = phone.trim();
 
     if (authMode === 'signup' && fullName.trim().length < 2) {
       setStatusMessage({
@@ -141,13 +193,15 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
       return;
     }
 
-    if (!isValidEgyptianPhone(cleanPhone)) {
+    const phoneCheck = normalizeAndValidatePhone(phone, countryCode);
+    if (!phoneCheck.ok) {
       setStatusMessage({
-        text: 'أدخل رقم هاتف صحيح من 11 رقماً يبدأ بـ 010 أو 011 أو 012 أو 015.',
+        text: phoneCheck.error || 'يرجى إدخال رقم هاتف صحيح.',
         tone: 'error',
       });
       return;
     }
+    const cleanPhone = phoneCheck.canonicalPhone;
 
     if (!password) {
       setStatusMessage({
@@ -177,12 +231,15 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
           ? {
               fullName: fullName.trim(),
               phone: cleanPhone,
+              countryCode: phoneCheck.countryCode,
+              timezone,
               password,
               avatarDataUrl: avatarDataUrl || undefined,
               referralCode: referralCode.trim() || undefined,
             }
           : {
               phone: cleanPhone,
+              countryCode: phoneCheck.countryCode,
               password,
             };
 
@@ -541,28 +598,22 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                   </>
                 )}
 
-                <label className="block text-[11px] text-[#c9d1cb]">
-                  <span className="block mb-1.5">رقم الهاتف</span>
-                  <div className="relative">
-                    <span className="absolute right-3.5 top-1/2 -translate-y-1/2 text-[#55c69a]">
-                      <Phone size={15} />
-                    </span>
-                    <input
-                      type="tel"
-                      dir="ltr"
-                      inputMode="numeric"
-                      maxLength={11}
-                      autoComplete="tel"
-                      value={phone}
-                      onChange={(e) => handlePhoneChange(e.target.value)}
-                      placeholder="01012345678"
-                      className="w-full min-h-[46px] bg-[#080d0b] border border-[#26342c] rounded-[12px] pl-12 pr-10 text-[13px] tracking-wider text-[#f1f2ec] placeholder:text-[#5c6b62] focus:outline-none focus:border-[#55c69a]"
-                    />
-                    <span className="absolute left-3 top-1/2 -translate-y-1/2 text-[10px] text-[#75857c] tabular-nums">
-                      {phone.length}/11
-                    </span>
-                  </div>
-                </label>
+                <CountryPhoneFields
+                  countryCode={countryCode}
+                  onCountryChange={(c) => {
+                    setCountryCode(c.code);
+                    if (!c.timezones.some((t) => t.value === timezone)) {
+                      setTimezone(c.timezones[0]?.value || 'Africa/Cairo');
+                    }
+                    if (statusMessage) setStatusMessage(null);
+                  }}
+                  phone={phone}
+                  onPhoneChange={handlePhoneChange}
+                  timezone={timezone}
+                  onTimezoneChange={setTimezone}
+                  showTimezonePicker={authMode === 'signup'}
+                  disabled={busy || guestBusy}
+                />
 
                 <label className="block text-[11px] text-[#c9d1cb]">
                   <span className="block mb-1.5">كلمة المرور</span>
@@ -631,7 +682,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
 
                 <button
                   type="submit"
-                  disabled={busy}
+                  disabled={busy || guestBusy}
                   className="w-full min-h-[48px] rounded-[13px] bg-gradient-to-l from-[#247656] to-[#3ca77a] text-white text-[13px] font-bold flex items-center justify-center gap-2 shadow-[0_10px_26px_rgba(29,118,88,0.28)] active:scale-[0.99] transition-transform disabled:opacity-60"
                 >
                   {busy && <LoaderCircle size={17} className="animate-spin" />}
@@ -641,6 +692,26 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                       : 'إنشاء الحساب والدخول'}
                   </span>
                   <ChevronLeft size={18} />
+                </button>
+
+                <div className="pt-1 flex items-center gap-3">
+                  <span className="h-px flex-1 bg-[#1f2c25]" />
+                  <span className="text-[11px] text-[#75867c]">أو</span>
+                  <span className="h-px flex-1 bg-[#1f2c25]" />
+                </div>
+
+                <button
+                  type="button"
+                  disabled={busy || guestBusy}
+                  onClick={() => void handleEnterAsGuest()}
+                  className="w-full min-h-[46px] rounded-[13px] border border-[#32463b] bg-[#0f1713] hover:border-[#55c69a]/60 text-[#d7e2db] text-[13px] font-semibold flex items-center justify-center gap-2 active:scale-[0.99] transition-colors disabled:opacity-60"
+                >
+                  {guestBusy ? (
+                    <LoaderCircle size={16} className="animate-spin text-[#c9ad72]" />
+                  ) : (
+                    <UserRound size={16} className="text-[#c9ad72]" />
+                  )}
+                  <span>الدخول كزائر</span>
                 </button>
               </form>
             </>

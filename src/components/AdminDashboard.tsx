@@ -35,6 +35,8 @@ import {
 import {
   CATEGORIES,
   CONTENT_CATEGORIES,
+  type AdminGuestEntry,
+  type AdminGuestsResponse,
   type AdminRegisteredUser,
   type AdminSupabaseDiagnostics,
   type AdminUsersResponse,
@@ -47,6 +49,7 @@ import {
   type ScheduledPushNotification,
   type SeedPostsResult,
 } from '../types';
+import { getCountryByCode } from '../utils/worldCountries';
 import { AdminQuizManager } from './AdminQuizManager';
 import { CustomSelectSheet } from './CustomSelectSheet';
 
@@ -117,8 +120,26 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   onDeleteNotice,
 }) => {
   const [adminTab, setAdminTab] = useState<
-    'posts' | 'users' | 'quiz' | 'notices' | 'push' | 'reminders' | 'calendar'
+    | 'posts'
+    | 'users'
+    | 'guests'
+    | 'quiz'
+    | 'notices'
+    | 'push'
+    | 'reminders'
+    | 'calendar'
   >('posts');
+
+  // Guests directory state
+  const [guests, setGuests] = useState<AdminGuestEntry[]>([]);
+  const [guestsLoading, setGuestsLoading] = useState(false);
+  const [guestsError, setGuestsError] = useState<string | null>(null);
+  const [guestsSource, setGuestsSource] = useState<
+    'supabase' | 'server-store' | 'table-missing' | null
+  >(null);
+  const [guestsTotalCount, setGuestsTotalCount] = useState(0);
+  const [guestsActiveCount, setGuestsActiveCount] = useState(0);
+  const [guestsConvertedCount, setGuestsConvertedCount] = useState(0);
 
   // Content management state
   const [showEditor, setShowEditor] = useState(false);
@@ -289,6 +310,48 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       // Ignore transient error
     }
   }, []);
+
+  const loadGuests = useCallback(async () => {
+    setGuestsLoading(true);
+    setGuestsError(null);
+    try {
+      const headers = await getAdminHeaders();
+      const res = await fetch('/api/admin/guests', {
+        credentials: 'same-origin',
+        cache: 'no-store',
+        headers: {
+          'X-Requested-With': 'XMLHttpRequest',
+          ...headers,
+        },
+      });
+      const data = (await res.json().catch(() => ({}))) as Partial<AdminGuestsResponse> & {
+        error?: string | null;
+      };
+      if (!res.ok || !Array.isArray(data.guests)) {
+        setGuestsError(data.error || 'تعذر جلب سجل الزوار من الخادم.');
+        return;
+      }
+      setGuestsSource(data.source || 'supabase');
+      setGuests(data.guests);
+      setGuestsTotalCount(Number(data.totalCount ?? data.guests.length));
+      setGuestsActiveCount(
+        Number(data.activeCount ?? data.guests.filter((g) => g.isActive).length)
+      );
+      setGuestsConvertedCount(
+        Number(
+          data.convertedCount ??
+            data.guests.filter((g) => Boolean(g.convertedUserId)).length
+        )
+      );
+      if (data.error) {
+        setGuestsError(data.error);
+      }
+    } catch {
+      setGuestsError('تعذر الاتصال بالخادم لجلب سجل الزوار.');
+    } finally {
+      setGuestsLoading(false);
+    }
+  }, [getAdminHeaders]);
 
   const loadRegisteredUsers = useCallback(async () => {
     setUsersLoading(true);
@@ -873,8 +936,24 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
         <button
           type="button"
+          onClick={() => {
+            setAdminTab('guests');
+            void loadGuests();
+          }}
+          className={`min-h-[42px] rounded-[11px] text-[12px] font-semibold flex items-center justify-center gap-1.5 transition-colors ${
+            adminTab === 'guests'
+              ? 'bg-[#1b3b2d] text-[#a7e6c4]'
+              : 'text-[#93a098] hover:text-[#f1f2ec]'
+          }`}
+        >
+          <UserRound size={14} />
+          <span>الزوار ({guestsTotalCount})</span>
+        </button>
+
+        <button
+          type="button"
           onClick={() => setAdminTab('calendar')}
-          className={`col-span-2 min-h-[42px] rounded-[11px] text-[12px] font-semibold flex items-center justify-center gap-1.5 transition-colors ${
+          className={`min-h-[42px] rounded-[11px] text-[12px] font-semibold flex items-center justify-center gap-1.5 transition-colors ${
             adminTab === 'calendar'
               ? 'bg-[#2a2315] border border-[#c9ad72]/70 text-[#f0d89d]'
               : 'text-[#c9ad72]/85 hover:text-[#f0d89d]'
@@ -884,6 +963,164 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           <span>التاريخ الهجري ({hijriOffset > 0 ? `+${hijriOffset}` : hijriOffset})</span>
         </button>
       </div>
+
+      {adminTab === 'guests' && (
+        <div className="space-y-4">
+          <div className="flex items-center justify-between gap-2">
+            <div>
+              <h3 className="text-[14px] font-bold text-[#f1f2ec]">
+                الزوار (Guest Mode)
+              </h3>
+              <p className="text-[11px] text-[#9eb0a5] mt-0.5">
+                سجل حقيقي للزوار المحفوظين في قاعدة البيانات مع نقاطهم وأوقات نشاطهم.
+              </p>
+            </div>
+            <button
+              type="button"
+              disabled={guestsLoading}
+              onClick={() => void loadGuests()}
+              className="min-h-[38px] px-3 rounded-[11px] border border-[#2d5843] bg-[#14281f] text-[#a5e1bd] text-[11px] font-semibold flex items-center gap-1.5 shrink-0"
+            >
+              {guestsLoading ? (
+                <LoaderCircle size={13} className="animate-spin" />
+              ) : (
+                <RefreshCw size={13} />
+              )}
+              <span>تحديث</span>
+            </button>
+          </div>
+
+          <div className="grid grid-cols-3 gap-2">
+            <div className="rounded-[14px] border border-[#202c26] bg-[#101613] p-3 text-center">
+              <span className="block text-[18px] font-bold text-[#f1f2ec] tabular-nums">
+                {guestsTotalCount}
+              </span>
+              <small className="text-[10px] text-[#93a098]">إجمالي الزوار</small>
+            </div>
+            <div className="rounded-[14px] border border-[#202c26] bg-[#101613] p-3 text-center">
+              <span className="block text-[18px] font-bold text-[#55c69a] tabular-nums">
+                {guestsActiveCount}
+              </span>
+              <small className="text-[10px] text-[#93a098]">نشط (7 أيام)</small>
+            </div>
+            <div className="rounded-[14px] border border-[#202c26] bg-[#101613] p-3 text-center">
+              <span className="block text-[18px] font-bold text-[#c9ad72] tabular-nums">
+                {guestsConvertedCount}
+              </span>
+              <small className="text-[10px] text-[#93a098]">تحوّلوا لأعضاء</small>
+            </div>
+          </div>
+
+          {guestsError && (
+            <div className="rounded-[14px] border border-[#5f2b2f] bg-[#2a1517] px-3.5 py-3 text-[11px] leading-[1.8] text-[#f0a5a5]">
+              {guestsError}
+            </div>
+          )}
+
+          {guestsSource === 'server-store' && (
+            <div className="rounded-[14px] border border-[#443a21] bg-[#1d1a11] px-3.5 py-2.5 text-[11px] text-[#e0c892]">
+              يتم العرض حالياً من مخزن الخادم المحلي لعدم توفر متغيرات Supabase في بيئة التشغيل الحالية.
+            </div>
+          )}
+
+          {guestsLoading && guests.length === 0 ? (
+            <div className="py-10 flex items-center justify-center gap-2 text-[12px] text-[#93a098]">
+              <LoaderCircle size={18} className="animate-spin text-[#55c69a]" />
+              <span>جارٍ تحميل سجل الزوار...</span>
+            </div>
+          ) : guests.length === 0 ? (
+            <div className="rounded-[16px] border border-[#202c26] bg-[#101613] p-6 text-center text-[12px] text-[#93a098]">
+              لا يوجد زوار مسجلون بعد.
+            </div>
+          ) : (
+            <div className="space-y-2.5">
+              {guests.map((g) => {
+                const country = getCountryByCode(g.countryCode);
+                const firstFmt = g.firstSeenAt
+                  ? new Date(g.firstSeenAt).toLocaleString('ar-EG', {
+                      dateStyle: 'short',
+                      timeStyle: 'short',
+                    })
+                  : '—';
+                const lastFmt = g.lastSeenAt
+                  ? new Date(g.lastSeenAt).toLocaleString('ar-EG', {
+                      dateStyle: 'short',
+                      timeStyle: 'short',
+                    })
+                  : '—';
+                return (
+                  <div
+                    key={g.guestId}
+                    className="rounded-[16px] border border-[#202c26] bg-[#101613] p-3.5 space-y-2"
+                  >
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-2 flex-wrap">
+                          <b className="text-[12px] font-bold text-[#f1f2ec]">
+                            {g.displayName || 'زائر'}
+                          </b>
+                          {g.convertedUserId ? (
+                            <span className="text-[10px] font-semibold text-[#c9ad72]">
+                              تم التحويل لعضو
+                            </span>
+                          ) : g.isActive ? (
+                            <span className="text-[10px] font-semibold text-[#55c69a]">
+                              نشط
+                            </span>
+                          ) : (
+                            <span className="text-[10px] text-[#809086]">
+                              غير نشط
+                            </span>
+                          )}
+                        </div>
+                        <p
+                          dir="ltr"
+                          className="text-[10px] text-[#7e9185] font-mono break-all mt-0.5 text-right"
+                        >
+                          {g.guestId}
+                        </p>
+                      </div>
+                      <div className="text-left shrink-0">
+                        <span className="block text-[15px] font-bold text-[#e0c892] tabular-nums">
+                          {g.points}
+                        </span>
+                        <small className="text-[9px] text-[#93a098]">نقطة</small>
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-2 gap-2 pt-1.5 border-t border-[#1b2620] text-[10px] text-[#a7b5ac]">
+                      <div>
+                        <span className="text-[#78897f] block">أول دخول</span>
+                        <span className="tabular-nums">{firstFmt}</span>
+                      </div>
+                      <div>
+                        <span className="text-[#78897f] block">آخر نشاط</span>
+                        <span className="tabular-nums">{lastFmt}</span>
+                      </div>
+                      {(country || g.countryCode) && (
+                        <div>
+                          <span className="text-[#78897f] block">الدولة</span>
+                          <span>
+                            {country ? `${country.flag} ${country.nameAr}` : g.countryCode}
+                          </span>
+                        </div>
+                      )}
+                      {g.timezone && (
+                        <div className="min-w-0">
+                          <span className="text-[#78897f] block">المنطقة الزمنية</span>
+                          <span dir="ltr" className="block truncate text-right">
+                            {g.timezone}
+                          </span>
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      )}
 
       {adminTab === 'users' && (
         <div className="space-y-4">

@@ -82,6 +82,12 @@ import {
   saveUserIslamicPreferences,
   sendTestIslamicReminderForUser,
 } from './islamicReminders.ts';
+import {
+  getCountryByCode,
+  isValidIanaTimezone,
+  normalizeAndValidatePhone,
+  toAsciiDigits,
+} from '../src/utils/worldCountries.ts';
 
 export type ContentCategory =
   | 'أدعية'
@@ -139,22 +145,51 @@ export interface StoredMember {
   email: string;
   full_name: string;
   avatar_url?: string | null;
+  country_code?: string | null;
+  timezone?: string | null;
   role: 'member';
   passwordHash: string;
   created_at: string;
 }
 
-function normalizePhone(raw: unknown): string {
-  if (typeof raw !== 'string') return '';
-  return raw.replace(/[\s\-()]+/g, '').trim();
+export interface StoredGuestSession {
+  guest_id: string;
+  device_token_hash: string;
+  display_name: string;
+  country_code: string | null;
+  timezone: string | null;
+  converted_user_id: string | null;
+  converted_at: string | null;
+  first_seen_at: string;
+  last_seen_at: string;
+  created_at: string;
 }
 
-function isValidPhone(phone: string): boolean {
-  return /^(010|011|012|015)\d{8}$/.test(phone);
+interface GuestsStore {
+  guests: StoredGuestSession[];
 }
 
 function phoneToInternalEmail(phone: string): string {
-  return `p${phone}@phone.zadalmuslim.app`;
+  const digits = toAsciiDigits(phone).replace(/\D/g, '');
+  return `p${digits}@phone.zadalmuslim.app`;
+}
+
+function hashGuestDeviceToken(rawToken: string): string {
+  return crypto.createHash('sha256').update(rawToken).digest('hex');
+}
+
+function sanitizeCountryCode(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const upper = raw.trim().toUpperCase();
+  if (!upper) return null;
+  return getCountryByCode(upper) ? upper : null;
+}
+
+function sanitizeOptionalTimezone(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  return isValidIanaTimezone(trimmed) ? trimmed : null;
 }
 
 interface MembersStore {
@@ -190,6 +225,7 @@ const SESSION_SECRET = deriveSessionSecret();
 
 let memoryAuthStore: AdminAuthStore = { passcodeHash: null };
 let memoryMembersStore: MembersStore = { members: [] };
+let memoryGuestsStore: GuestsStore = { guests: [] };
 let memoryContentStore: ContentStore = {
   posts: [...DEFAULT_POSTS],
   notices: [...DEFAULT_NOTICES],
@@ -339,6 +375,543 @@ function getMembersStore(): MembersStore {
 function saveMembersStore(next: MembersStore): void {
   memoryMembersStore = next;
   writeJsonStore('members-store.json', next);
+}
+
+function getGuestsStore(): GuestsStore {
+  const loaded = readJsonStore<Partial<GuestsStore>>(
+    'guests-store.json',
+    memoryGuestsStore
+  );
+  const normalized: GuestsStore = {
+    guests: Array.isArray(loaded?.guests)
+      ? loaded.guests.filter(
+          (g): g is StoredGuestSession =>
+            Boolean(
+              g &&
+                typeof g === 'object' &&
+                typeof g.guest_id === 'string' &&
+                typeof g.device_token_hash === 'string'
+            )
+        )
+      : [],
+  };
+  memoryGuestsStore = normalized;
+  return normalized;
+}
+
+function saveGuestsStore(next: GuestsStore): void {
+  memoryGuestsStore = next;
+  writeJsonStore('guests-store.json', next);
+}
+
+const guestLastSeenWriteMap = new Map<string, number>();
+const GUEST_LAST_SEEN_THROTTLE_MS = 2 * 60 * 1000;
+
+async function touchGuestLastSeenThrottled(
+  sb: SupabaseClient | null,
+  guestId: string
+): Promise<void> {
+  const now = Date.now();
+  const prev = guestLastSeenWriteMap.get(guestId) || 0;
+  if (now - prev < GUEST_LAST_SEEN_THROTTLE_MS) return;
+  guestLastSeenWriteMap.set(guestId, now);
+  if (guestLastSeenWriteMap.size > 5000) {
+    const firstKey = guestLastSeenWriteMap.keys().next().value;
+    if (firstKey) guestLastSeenWriteMap.delete(firstKey);
+  }
+  const iso = new Date(now).toISOString();
+  if (sb) {
+    try {
+      await sb
+        .from('guest_sessions')
+        .update({ last_seen_at: iso })
+        .eq('guest_id', guestId);
+    } catch {
+      // Non-fatal
+    }
+  }
+  const gStore = getGuestsStore();
+  const idx = gStore.guests.findIndex((g) => g.guest_id === guestId);
+  if (idx >= 0) {
+    gStore.guests[idx] = { ...gStore.guests[idx], last_seen_at: iso };
+    saveGuestsStore(gStore);
+  }
+}
+
+const GUEST_SESSION_COLUMNS =
+  'guest_id, device_token_hash, display_name, country_code, timezone, converted_user_id, converted_at, first_seen_at, last_seen_at, created_at';
+const convertedGuestIdsCache = new Set<string>();
+
+function markGuestConvertedInCache(guestId: string): void {
+  if (!guestId) return;
+  convertedGuestIdsCache.add(guestId);
+  if (convertedGuestIdsCache.size > 5000) {
+    const first = convertedGuestIdsCache.values().next().value;
+    if (first) convertedGuestIdsCache.delete(first);
+  }
+}
+
+async function resolveGuestRecordById(
+  sb: SupabaseClient | null,
+  guestId: string
+): Promise<StoredGuestSession | null> {
+  if (!guestId.startsWith('guest_')) return null;
+  if (sb) {
+    try {
+      const { data, error } = await sb
+        .from('guest_sessions')
+        .select(GUEST_SESSION_COLUMNS)
+        .eq('guest_id', guestId)
+        .maybeSingle();
+      if (!error) {
+        if (data && (data as StoredGuestSession).converted_user_id) {
+          markGuestConvertedInCache(guestId);
+        }
+        return (data as StoredGuestSession | null) ?? null;
+      }
+      if (!isMissingRelationError(error)) {
+        return null;
+      }
+    } catch {
+      return null;
+    }
+  }
+  const gStore = getGuestsStore();
+  return gStore.guests.find((g) => g.guest_id === guestId) || null;
+}
+
+async function resolveGuestRecordByDeviceHash(
+  sb: SupabaseClient | null,
+  deviceTokenHash: string
+): Promise<StoredGuestSession | null> {
+  if (!deviceTokenHash) return null;
+  if (sb) {
+    try {
+      const { data, error } = await sb
+        .from('guest_sessions')
+        .select(GUEST_SESSION_COLUMNS)
+        .eq('device_token_hash', deviceTokenHash)
+        .maybeSingle();
+      if (!error) {
+        if (data && (data as StoredGuestSession).converted_user_id) {
+          markGuestConvertedInCache((data as StoredGuestSession).guest_id);
+        }
+        return (data as StoredGuestSession | null) ?? null;
+      }
+      if (!isMissingRelationError(error)) {
+        return null;
+      }
+    } catch {
+      return null;
+    }
+  }
+  const gStore = getGuestsStore();
+  return gStore.guests.find((g) => g.device_token_hash === deviceTokenHash) || null;
+}
+
+/**
+ * Safely migrate a guest's real gamification, quiz, and Quran progress to a newly created member account.
+ * Respects all unique constraints so duplicate points or quiz answers are never created.
+ */
+async function migrateGuestDataToMember(params: {
+  sb: SupabaseClient | null;
+  guestId: string;
+  memberId: string;
+  memberName: string;
+  avatarUrl: string | null;
+}): Promise<boolean> {
+  const { sb, guestId, memberId, memberName, avatarUrl } = params;
+  if (!guestId || !guestId.startsWith('guest_') || !memberId || guestId === memberId) {
+    return false;
+  }
+
+  let migratedAnything = false;
+
+  // 1) Migrate local stores (always kept safe for dev/fallback)
+  try {
+    const gamStore = getGamificationStore();
+    const guestGam = gamStore.users[guestId];
+    if (guestGam) {
+      const memberGam = gamStore.users[memberId];
+      const existingTxKeys = new Set(
+        (memberGam?.transactions || []).map(
+          (t) => `${t.action_key}|${t.label}|${t.created_at}`
+        )
+      );
+      const mergedTx = [...(memberGam?.transactions || [])];
+      let addedPoints = 0;
+      for (const tx of guestGam.transactions || []) {
+        const key = `${tx.action_key}|${tx.label}|${tx.created_at}`;
+        if (!existingTxKeys.has(key)) {
+          mergedTx.push(tx);
+          existingTxKeys.add(key);
+          addedPoints += Number(tx.points) || 0;
+        }
+      }
+      const nextPoints = Math.max(
+        Number(memberGam?.points || 0) + (memberGam ? addedPoints : Number(guestGam.points || 0)),
+        Number(guestGam.points || 0)
+      );
+      gamStore.users[memberId] = {
+        ...(memberGam || guestGam),
+        user_id: memberId,
+        display_name: memberName,
+        avatar_url: avatarUrl ?? memberGam?.avatar_url ?? guestGam.avatar_url ?? null,
+        points: nextPoints,
+        streak_days: Math.max(
+          Number(memberGam?.streak_days || 0),
+          Number(guestGam.streak_days || 0)
+        ),
+        transactions: mergedTx,
+        updated_at: new Date().toISOString(),
+      };
+      delete gamStore.users[guestId];
+      saveGamificationStore(gamStore);
+      migratedAnything = true;
+    }
+  } catch {
+    // Non-fatal
+  }
+
+  try {
+    const quizStore = getQuizStore();
+    let changed = false;
+    const memberAnsweredIds = new Set(
+      quizStore.answers
+        .filter((a) => a.user_id === memberId)
+        .map((a) => a.question_id)
+    );
+    const nextAnswers = quizStore.answers.flatMap((a) => {
+      if (a.user_id !== guestId) return [a];
+      changed = true;
+      if (memberAnsweredIds.has(a.question_id)) return [];
+      memberAnsweredIds.add(a.question_id);
+      return [{ ...a, user_id: memberId }];
+    });
+    const memberDays = new Set(
+      quizStore.dailyProgress
+        .filter((d) => d.user_id === memberId)
+        .map((d) => d.day_date)
+    );
+    const nextDaily = quizStore.dailyProgress.flatMap((d) => {
+      if (d.user_id !== guestId) return [d];
+      changed = true;
+      if (memberDays.has(d.day_date)) return [];
+      memberDays.add(d.day_date);
+      return [{ ...d, user_id: memberId }];
+    });
+    if (changed) {
+      saveQuizStore({ ...quizStore, answers: nextAnswers, dailyProgress: nextDaily });
+      migratedAnything = true;
+    }
+  } catch {
+    // Non-fatal
+  }
+
+  try {
+    const qStore = getQuranUsersStore();
+    const guestQ = qStore.users[guestId];
+    if (guestQ) {
+      const existingQ = qStore.users[memberId];
+      if (!existingQ) {
+        qStore.users[memberId] = guestQ;
+      } else {
+        const bmKeys = new Set(existingQ.bookmarks.map((b) => `${b.surah_number}:${b.ayah_number}`));
+        const favKeys = new Set(existingQ.favorites.map((f) => `${f.surah_number}:${f.ayah_number}`));
+        qStore.users[memberId] = {
+          progress: existingQ.progress || guestQ.progress,
+          bookmarks: [
+            ...existingQ.bookmarks,
+            ...guestQ.bookmarks.filter((b) => !bmKeys.has(`${b.surah_number}:${b.ayah_number}`)),
+          ],
+          favorites: [
+            ...existingQ.favorites,
+            ...guestQ.favorites.filter((f) => !favKeys.has(`${f.surah_number}:${f.ayah_number}`)),
+          ],
+          settings: existingQ.settings || guestQ.settings,
+        };
+      }
+      delete qStore.users[guestId];
+      saveQuranUsersStore(qStore);
+      migratedAnything = true;
+    }
+  } catch {
+    // Non-fatal
+  }
+
+  // 2) Migrate Supabase rows when configured
+  if (sb) {
+    try {
+      // Ensure member has their own user_gamification row with a unique referral_code first
+      const [{ data: guestGamRow }, { data: initialMemberGamRow }] = await Promise.all([
+        sb.from('user_gamification').select('*').eq('user_id', guestId).maybeSingle(),
+        sb.from('user_gamification').select('*').eq('user_id', memberId).maybeSingle(),
+      ]);
+
+      await ensureUserGamification({
+        sb,
+        getLocalStore: getGamificationStore,
+        saveLocalStore: saveGamificationStore,
+        userId: memberId,
+        displayName: memberName,
+        avatarUrl,
+      });
+
+      // point_transactions: deduplicate by (action_key, source_ref) and (action_key, label, created_at)
+      const [{ data: guestTxs }, { data: memberTxs }] = await Promise.all([
+        sb.from('point_transactions').select('*').eq('user_id', guestId),
+        sb.from('point_transactions').select('action_key, label, source_ref, created_at').eq('user_id', memberId),
+      ]);
+      const existingRefKeys = new Set<string>();
+      const existingFallbackKeys = new Set<string>();
+      if (Array.isArray(memberTxs)) {
+        for (const m of memberTxs) {
+          const rec = m as { action_key?: string; label?: string; source_ref?: string | null; created_at?: string };
+          if (rec.source_ref) {
+            existingRefKeys.add(`${rec.action_key || ''}|${rec.source_ref}`);
+          }
+          existingFallbackKeys.add(`${rec.action_key || ''}|${rec.label || ''}|${rec.created_at || ''}`);
+        }
+      }
+      if (Array.isArray(guestTxs) && guestTxs.length > 0) {
+        for (const tx of guestTxs) {
+          const row = tx as Record<string, unknown>;
+          const actionKey = typeof row.action_key === 'string' ? row.action_key : '';
+          const label = typeof row.label === 'string' ? row.label : '';
+          const sourceRef = typeof row.source_ref === 'string' && row.source_ref ? row.source_ref : null;
+          const createdAt = typeof row.created_at === 'string' ? row.created_at : '';
+          const refKey = sourceRef ? `${actionKey}|${sourceRef}` : null;
+          const fallbackKey = `${actionKey}|${label}|${createdAt}`;
+          if ((refKey && existingRefKeys.has(refKey)) || existingFallbackKeys.has(fallbackKey)) {
+            continue;
+          }
+          const payload: Record<string, unknown> = {
+            user_id: memberId,
+            action_key: actionKey,
+            label,
+            points: Number(row.points) || 0,
+            ...(sourceRef ? { source_ref: sourceRef } : {}),
+            ...(createdAt ? { created_at: createdAt } : {}),
+          };
+          const { error: txErr } = await sb.from('point_transactions').insert(payload);
+          if (txErr && txErr.code !== '23505' && sourceRef) {
+            await sb.from('point_transactions').insert({
+              user_id: memberId,
+              action_key: actionKey,
+              label,
+              points: Number(row.points) || 0,
+              ...(createdAt ? { created_at: createdAt } : {}),
+            });
+          }
+          if (refKey) existingRefKeys.add(refKey);
+          existingFallbackKeys.add(fallbackKey);
+        }
+        migratedAnything = true;
+      }
+
+      // user_gamification: UPDATE only non-unique columns (never copy guest's referral_code!)
+      if (guestGamRow) {
+        const gRow = guestGamRow as Record<string, unknown>;
+        const mRow = (initialMemberGamRow || null) as Record<string, unknown> | null;
+        const gPts = Math.max(0, Number(gRow.points) || 0);
+        const mPts = Math.max(0, Number(mRow?.points) || 0);
+        const gStreak = Math.max(0, Number(gRow.streak_days) || 0);
+        const mStreak = Math.max(0, Number(mRow?.streak_days) || 0);
+        const mergedPatch: Record<string, unknown> = {
+          display_name: memberName,
+          avatar_url: avatarUrl ?? (mRow?.avatar_url as string | null) ?? null,
+          points: Math.max(mPts, gPts),
+          streak_days: Math.max(mStreak, gStreak),
+          last_checkin_date: (mRow?.last_checkin_date as string | null) ?? (gRow.last_checkin_date as string | null) ?? null,
+          daily_tasbih_awards_date: (mRow?.daily_tasbih_awards_date as string | null) ?? (gRow.daily_tasbih_awards_date as string | null) ?? null,
+          daily_tasbih_awards_count: Math.max(
+            Number(mRow?.daily_tasbih_awards_count) || 0,
+            Number(gRow.daily_tasbih_awards_count) || 0
+          ),
+          daily_quran_award_date: (mRow?.daily_quran_award_date as string | null) ?? (gRow.daily_quran_award_date as string | null) ?? null,
+          push_bonus_awarded: Boolean(mRow?.push_bonus_awarded) || Boolean(gRow.push_bonus_awarded),
+          goal_5000_reached_at: (mRow?.goal_5000_reached_at as string | null) ?? (gRow.goal_5000_reached_at as string | null) ?? null,
+          last_achievement_label: (mRow?.last_achievement_label as string | null) ?? (gRow.last_achievement_label as string | null) ?? null,
+          last_achievement_at: (mRow?.last_achievement_at as string | null) ?? (gRow.last_achievement_at as string | null) ?? null,
+          updated_at: new Date().toISOString(),
+        };
+        const { error: gamUpdErr } = await sb
+          .from('user_gamification')
+          .update(mergedPatch)
+          .eq('user_id', memberId);
+        if (gamUpdErr) {
+          // Retry without newer optional columns if remote schema is older
+          const {
+            goal_5000_reached_at: _g,
+            last_achievement_label: _l,
+            last_achievement_at: _la,
+            ...legacyPatch
+          } = mergedPatch;
+          await sb.from('user_gamification').update(legacyPatch).eq('user_id', memberId);
+        }
+        migratedAnything = true;
+      }
+
+      // quiz_user_answers (ignore duplicates via unique (user_id, question_id))
+      const { data: guestAnswers } = await sb
+        .from('quiz_user_answers')
+        .select('*')
+        .eq('user_id', guestId);
+      if (Array.isArray(guestAnswers) && guestAnswers.length > 0) {
+        const payload = guestAnswers.map((row) => {
+          const { id: _id, ...rest } = row as Record<string, unknown>;
+          return { ...rest, user_id: memberId };
+        });
+        await sb
+          .from('quiz_user_answers')
+          .upsert(payload, { onConflict: 'user_id,question_id', ignoreDuplicates: true });
+        migratedAnything = true;
+      }
+
+      // quiz_daily_progress (ignore duplicates via unique (user_id, day_date))
+      const { data: guestDaily } = await sb
+        .from('quiz_daily_progress')
+        .select('*')
+        .eq('user_id', guestId);
+      if (Array.isArray(guestDaily) && guestDaily.length > 0) {
+        const payload = guestDaily.map((row) => {
+          const { id: _id, ...rest } = row as Record<string, unknown>;
+          return { ...rest, user_id: memberId };
+        });
+        await sb
+          .from('quiz_daily_progress')
+          .upsert(payload, { onConflict: 'user_id,day_date', ignoreDuplicates: true });
+        migratedAnything = true;
+      }
+
+      // Quran tables (explicitly deduplicate before insert/upsert so missing composite indexes never break migration)
+      const { data: guestProg } = await sb
+        .from('quran_reading_progress')
+        .select('*')
+        .eq('user_identifier', guestId)
+        .maybeSingle();
+      if (guestProg) {
+        const { id: _id, ...rest } = guestProg as Record<string, unknown>;
+        await sb
+          .from('quran_reading_progress')
+          .upsert(
+            { ...rest, user_identifier: memberId },
+            { onConflict: 'user_identifier', ignoreDuplicates: true }
+          );
+      }
+
+      const [{ data: guestBms }, { data: memberBms }] = await Promise.all([
+        sb.from('quran_bookmarks').select('*').eq('user_identifier', guestId),
+        sb.from('quran_bookmarks').select('surah_number, ayah_number').eq('user_identifier', memberId),
+      ]);
+      if (Array.isArray(guestBms) && guestBms.length > 0) {
+        const existingBmKeys = new Set(
+          (Array.isArray(memberBms) ? memberBms : []).map(
+            (r) => `${(r as { surah_number?: number }).surah_number}:${(r as { ayah_number?: number }).ayah_number}`
+          )
+        );
+        const toInsert = guestBms
+          .filter((row) => {
+            const r = row as { surah_number?: number; ayah_number?: number };
+            const key = `${r.surah_number}:${r.ayah_number}`;
+            if (existingBmKeys.has(key)) return false;
+            existingBmKeys.add(key);
+            return true;
+          })
+          .map((row) => {
+            const { id: _id, ...rest } = row as Record<string, unknown>;
+            return { ...rest, user_identifier: memberId };
+          });
+        if (toInsert.length > 0) {
+          const { error: bmErr } = await sb.from('quran_bookmarks').insert(toInsert);
+          if (bmErr) {
+            const withoutTitle = toInsert.map((r) => {
+              const { title: _t, ...rest } = r as Record<string, unknown>;
+              return rest;
+            });
+            await sb.from('quran_bookmarks').insert(withoutTitle);
+          }
+        }
+      }
+
+      const [{ data: guestFavs }, { data: memberFavs }] = await Promise.all([
+        sb.from('quran_favorites').select('*').eq('user_identifier', guestId),
+        sb.from('quran_favorites').select('surah_number, ayah_number').eq('user_identifier', memberId),
+      ]);
+      if (Array.isArray(guestFavs) && guestFavs.length > 0) {
+        const existingFavKeys = new Set(
+          (Array.isArray(memberFavs) ? memberFavs : []).map(
+            (r) => `${(r as { surah_number?: number }).surah_number}:${(r as { ayah_number?: number }).ayah_number}`
+          )
+        );
+        const toInsert = guestFavs
+          .filter((row) => {
+            const r = row as { surah_number?: number; ayah_number?: number };
+            const key = `${r.surah_number}:${r.ayah_number}`;
+            if (existingFavKeys.has(key)) return false;
+            existingFavKeys.add(key);
+            return true;
+          })
+          .map((row) => {
+            const { id: _id, ...rest } = row as Record<string, unknown>;
+            return { ...rest, user_identifier: memberId };
+          });
+        if (toInsert.length > 0) {
+          await sb.from('quran_favorites').insert(toInsert);
+        }
+      }
+
+      const { data: guestSettings } = await sb
+        .from('quran_user_settings')
+        .select('*')
+        .eq('user_identifier', guestId)
+        .maybeSingle();
+      if (guestSettings) {
+        const { id: _id, ...rest } = guestSettings as Record<string, unknown>;
+        await sb
+          .from('quran_user_settings')
+          .upsert(
+            { ...rest, user_identifier: memberId },
+            { onConflict: 'user_identifier', ignoreDuplicates: true }
+          );
+      }
+
+      // Mark guest session as converted (audit trail preserved, never deletes row)
+      const nowIso = new Date().toISOString();
+      await sb
+        .from('guest_sessions')
+        .update({
+          converted_user_id: memberId,
+          converted_at: nowIso,
+          last_seen_at: nowIso,
+        })
+        .eq('guest_id', guestId);
+    } catch {
+      // Non-fatal
+    }
+  }
+
+  markGuestConvertedInCache(guestId);
+
+  // Always mark local fallback record as converted
+  try {
+    const gStore = getGuestsStore();
+    const gIdx = gStore.guests.findIndex((g) => g.guest_id === guestId);
+    if (gIdx >= 0) {
+      const nowIso = new Date().toISOString();
+      gStore.guests[gIdx] = {
+        ...gStore.guests[gIdx],
+        converted_user_id: memberId,
+        converted_at: nowIso,
+        last_seen_at: nowIso,
+      };
+      saveGuestsStore(gStore);
+    }
+  } catch {
+    // Non-fatal
+  }
+
+  return migratedAnything;
 }
 
 function getContentStore(): ContentStore {
@@ -695,6 +1268,8 @@ interface CachedMemberDetails {
   fullName: string | null;
   avatarUrl: string | null;
   phone: string | null;
+  countryCode: string | null;
+  timezone: string | null;
   expiresAt: number;
 }
 
@@ -739,12 +1314,16 @@ async function resolveMemberDetailsFromSupabase(
     phone?: string | null;
     fullName?: string | null;
     avatarUrl?: string | null;
+    countryCode?: string | null;
+    timezone?: string | null;
   }
 ): Promise<{
   role: 'admin' | 'member';
   fullName: string | null;
   avatarUrl: string | null;
   phone: string | null;
+  countryCode: string | null;
+  timezone: string | null;
 }> {
   const cached = memberDetailsCache.get(userId);
   if (cached && cached.expiresAt > Date.now()) {
@@ -753,6 +1332,8 @@ async function resolveMemberDetailsFromSupabase(
       fullName: cached.fullName || fallback?.fullName || null,
       avatarUrl: cached.avatarUrl || fallback?.avatarUrl || null,
       phone: cached.phone || fallback?.phone || null,
+      countryCode: cached.countryCode || fallback?.countryCode || null,
+      timezone: cached.timezone || fallback?.timezone || null,
     };
   }
   let role: 'admin' | 'member' = 'member';
@@ -763,6 +1344,8 @@ async function resolveMemberDetailsFromSupabase(
   let metaName: string | null = null;
   let metaAvatar: string | null = null;
   let metaPhone: string | null = null;
+  let metaCountryCode: string | null = null;
+  let metaTimezone: string | null = null;
   let gamName: string | null = null;
   let gamAvatar: string | null = null;
   let hasProfileRow = false;
@@ -801,6 +1384,8 @@ async function resolveMemberDetailsFromSupabase(
     if (typeof meta.full_name === 'string') metaName = meta.full_name;
     if (typeof meta.avatar_url === 'string') metaAvatar = meta.avatar_url;
     if (typeof meta.phone === 'string') metaPhone = meta.phone;
+    if (typeof meta.country_code === 'string') metaCountryCode = sanitizeCountryCode(meta.country_code);
+    if (typeof meta.timezone === 'string') metaTimezone = sanitizeOptionalTimezone(meta.timezone);
     if (!profEmail && typeof sbUser.email === 'string') profEmail = sbUser.email;
   }
 
@@ -856,15 +1441,20 @@ async function resolveMemberDetailsFromSupabase(
     const firstKey = memberDetailsCache.keys().next().value;
     if (firstKey) memberDetailsCache.delete(firstKey);
   }
+  const countryCode = metaCountryCode || fallback?.countryCode || null;
+  const timezone = metaTimezone || fallback?.timezone || null;
+
   memberDetailsCache.set(userId, {
     role,
     fullName,
     avatarUrl,
     phone,
+    countryCode,
+    timezone,
     expiresAt: Date.now() + MEMBER_DETAILS_CACHE_TTL_MS,
   });
 
-  return { role, fullName, avatarUrl, phone };
+  return { role, fullName, avatarUrl, phone, countryCode, timezone };
 }
 
 async function resolveAuthenticatedUser(
@@ -872,7 +1462,7 @@ async function resolveAuthenticatedUser(
   sb: SupabaseClient | null
 ): Promise<{
   userId: string;
-  role: 'admin' | 'member';
+  role: 'admin' | 'member' | 'guest';
   displayName: string;
   avatarUrl: string | null;
 } | null> {
@@ -884,6 +1474,23 @@ async function resolveAuthenticatedUser(
           userId: 'passcode-admin',
           role: 'admin' as const,
           displayName: 'مدير المنصة',
+          avatarUrl: null,
+        };
+      }
+      if (verified.role === 'guest' && verified.sub && verified.sub.startsWith('guest_')) {
+        if (convertedGuestIdsCache.has(verified.sub)) {
+          return null;
+        }
+        const guestRec = await resolveGuestRecordById(sb, verified.sub);
+        if (guestRec?.converted_user_id) {
+          markGuestConvertedInCache(verified.sub);
+          return null;
+        }
+        void touchGuestLastSeenThrottled(sb, verified.sub);
+        return {
+          userId: verified.sub,
+          role: 'guest' as const,
+          displayName: guestRec?.display_name || 'زائر',
           avatarUrl: null,
         };
       }
@@ -1010,8 +1617,11 @@ function verifyAdminPasscode(passcode: string): boolean {
 }
 
 const SESSION_COOKIE_NAME = 'zad_session';
+const GUEST_DEVICE_COOKIE_NAME = 'zad_guest_device';
 const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 const SESSION_MAX_LIFETIME_MS = 14 * 24 * 60 * 60 * 1000;
+const GUEST_SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+const GUEST_SESSION_MAX_LIFETIME_MS = 365 * 24 * 60 * 60 * 1000;
 
 function parseCookies(req: Request): Record<string, string> {
   const raw = req.headers.cookie || '';
@@ -1077,6 +1687,59 @@ function clearSessionCookie(req: Request, res: Response): void {
   res.append('Set-Cookie', parts.join('; '));
 }
 
+function getGuestDeviceCookieToken(req: Request): string | null {
+  const cookies = parseCookies(req);
+  const raw = cookies[GUEST_DEVICE_COOKIE_NAME];
+  return raw && raw.trim().length >= 32 ? raw.trim() : null;
+}
+
+function setGuestDeviceCookie(req: Request, res: Response, deviceToken: string): void {
+  const maxAgeSec = Math.floor(GUEST_SESSION_MAX_LIFETIME_MS / 1000);
+  const parts = [
+    `${GUEST_DEVICE_COOKIE_NAME}=${encodeURIComponent(deviceToken)}`,
+    'Path=/',
+    'HttpOnly',
+    `Max-Age=${maxAgeSec}`,
+  ];
+  if (isHttpsRequest(req)) {
+    parts.push('Secure', 'SameSite=None', 'Partitioned');
+  } else {
+    parts.push('SameSite=Lax');
+  }
+  res.append('Set-Cookie', parts.join('; '));
+}
+
+function clearGuestDeviceCookie(req: Request, res: Response): void {
+  const parts = [
+    `${GUEST_DEVICE_COOKIE_NAME}=`,
+    'Path=/',
+    'HttpOnly',
+    'Max-Age=0',
+  ];
+  if (isHttpsRequest(req)) {
+    parts.push('Secure', 'SameSite=None', 'Partitioned');
+  } else {
+    parts.push('SameSite=Lax');
+  }
+  res.append('Set-Cookie', parts.join('; '));
+}
+
+function setGuestSessionCookie(req: Request, res: Response, token: string): void {
+  const maxAgeSec = Math.floor(GUEST_SESSION_TTL_MS / 1000);
+  const parts = [
+    `${SESSION_COOKIE_NAME}=${encodeURIComponent(token)}`,
+    'Path=/',
+    'HttpOnly',
+    `Max-Age=${maxAgeSec}`,
+  ];
+  if (isHttpsRequest(req)) {
+    parts.push('Secure', 'SameSite=None', 'Partitioned');
+  } else {
+    parts.push('SameSite=Lax');
+  }
+  res.append('Set-Cookie', parts.join('; '));
+}
+
 function verifyCookieOrigin(req: Request): boolean {
   const originHeader = req.headers.origin;
   const hostHeader = String(
@@ -1100,15 +1763,20 @@ function verifyCookieOrigin(req: Request): boolean {
 }
 
 function signSessionToken(payloadData: {
-  role: 'admin' | 'member';
+  role: 'admin' | 'member' | 'guest';
   sub?: string;
   email?: string;
   sessionStart?: number;
 }): string {
   const now = Date.now();
   const sessionStart = payloadData.sessionStart ?? now;
-  const maxExp = sessionStart + SESSION_MAX_LIFETIME_MS;
-  const exp = Math.min(now + SESSION_TTL_MS, maxExp);
+  const ttl = payloadData.role === 'guest' ? GUEST_SESSION_TTL_MS : SESSION_TTL_MS;
+  const maxLifetime =
+    payloadData.role === 'guest'
+      ? GUEST_SESSION_MAX_LIFETIME_MS
+      : SESSION_MAX_LIFETIME_MS;
+  const maxExp = sessionStart + maxLifetime;
+  const exp = Math.min(now + ttl, maxExp);
   const payload = {
     role: payloadData.role,
     sub: payloadData.sub,
@@ -1129,7 +1797,7 @@ function signSessionToken(payloadData: {
 function verifySessionToken(
   token: string
 ): {
-  role: 'admin' | 'member';
+  role: 'admin' | 'member' | 'guest';
   sub?: string;
   email?: string;
   exp: number;
@@ -1160,19 +1828,25 @@ function verifySessionToken(
       sessionStart?: number;
     };
     if (
-      (parsed.role !== 'admin' && parsed.role !== 'member') ||
+      (parsed.role !== 'admin' &&
+        parsed.role !== 'member' &&
+        parsed.role !== 'guest') ||
       typeof parsed.exp !== 'number' ||
       parsed.exp <= Date.now()
     ) {
       return null;
     }
+    const maxLifetime =
+      parsed.role === 'guest'
+        ? GUEST_SESSION_MAX_LIFETIME_MS
+        : SESSION_MAX_LIFETIME_MS;
     const sessionStart =
       typeof parsed.sessionStart === 'number'
         ? parsed.sessionStart
         : typeof parsed.iat === 'number'
         ? parsed.iat
         : Date.now();
-    if (Date.now() > sessionStart + SESSION_MAX_LIFETIME_MS) {
+    if (Date.now() > sessionStart + maxLifetime) {
       return null;
     }
     return {
@@ -1990,12 +2664,16 @@ export function createApiRouter(): express.Router {
       return;
     }
 
-    // Rolling refresh when < 3 days remain (bounded by 14-day max sessionStart)
+    // Rolling refresh when < 3 days remain
     let activeToken = rawToken;
     const remainingMs = verified.exp - Date.now();
+    const maxLife =
+      verified.role === 'guest'
+        ? GUEST_SESSION_MAX_LIFETIME_MS
+        : SESSION_MAX_LIFETIME_MS;
     if (
       remainingMs < 3 * 24 * 60 * 60 * 1000 &&
-      Date.now() + 60 * 1000 < verified.sessionStart + SESSION_MAX_LIFETIME_MS
+      Date.now() + 60 * 1000 < verified.sessionStart + maxLife
     ) {
       activeToken = signSessionToken({
         role: verified.role,
@@ -2003,7 +2681,11 @@ export function createApiRouter(): express.Router {
         email: verified.email,
         sessionStart: verified.sessionStart,
       });
-      setSessionCookie(req, res, activeToken);
+      if (verified.role === 'guest') {
+        setGuestSessionCookie(req, res, activeToken);
+      } else {
+        setSessionCookie(req, res, activeToken);
+      }
     }
 
     if (verified.role === 'admin') {
@@ -2021,6 +2703,33 @@ export function createApiRouter(): express.Router {
       return;
     }
 
+    if (verified.role === 'guest' && verified.sub) {
+      const sbAdmin = getSupabaseAdminClient();
+      const record = await resolveGuestRecordById(sbAdmin, verified.sub);
+      if (record?.converted_user_id) {
+        clearSessionCookie(req, res);
+        res.json({ authenticated: false });
+        return;
+      }
+      void touchGuestLastSeenThrottled(sbAdmin, verified.sub);
+      res.json({
+        authenticated: true,
+        role: 'guest',
+        token: activeToken,
+        user: {
+          id: verified.sub,
+          email: verified.sub,
+          phone: null,
+          full_name: record?.display_name || 'زائر',
+          avatar_url: null,
+          role: 'guest',
+          country_code: record?.country_code || null,
+          timezone: record?.timezone || null,
+        },
+      });
+      return;
+    }
+
     const store = getMembersStore();
     const member = store.members.find(
       (m) => m.id === verified.sub || m.phone === verified.email
@@ -2030,6 +2739,8 @@ export function createApiRouter(): express.Router {
     let effectiveRole: 'admin' | 'member' = 'member';
     let dbFullName = pickRealMemberName(member?.full_name);
     let dbAvatar = pickValidAvatar(member?.avatar_url);
+    let countryCode: string | null = member?.country_code || null;
+    let timezone: string | null = member?.timezone || null;
 
     const sbAdmin = getSupabaseAdminClient();
     if (sbAdmin && userId) {
@@ -2038,11 +2749,15 @@ export function createApiRouter(): express.Router {
           phone,
           fullName: dbFullName,
           avatarUrl: dbAvatar,
+          countryCode,
+          timezone,
         });
         effectiveRole = sbDetails.role;
         dbFullName = sbDetails.fullName || dbFullName;
         dbAvatar = sbDetails.avatarUrl || dbAvatar;
         if (sbDetails.phone) phone = sbDetails.phone;
+        countryCode = sbDetails.countryCode || countryCode;
+        timezone = sbDetails.timezone || timezone;
       } catch {
         // Ignore non-fatal Supabase profile sync failure
       }
@@ -2059,6 +2774,8 @@ export function createApiRouter(): express.Router {
         full_name: dbFullName,
         avatar_url: dbAvatar,
         role: effectiveRole,
+        country_code: countryCode,
+        timezone,
       },
     });
   });
@@ -2072,7 +2789,7 @@ export function createApiRouter(): express.Router {
     res.json({ ok: true });
   });
 
-  // Member registration by name + 11-digit phone + password (always role = 'member')
+  // Member registration by name + international/Egyptian phone + password (always role = 'member')
   router.post('/member/register', async (req: Request, res: Response) => {
     if (!checkAuthRateLimit(req, 'member-register', 30, 15 * 60 * 1000)) {
       res.status(429).json({ error: 'تم تجاوز عدد محاولات التسجيل المسموح بها. يرجى الانتظار قليلاً.' });
@@ -2083,22 +2800,27 @@ export function createApiRouter(): express.Router {
         string,
         unknown
       >;
-      const phone = normalizePhone(obj.phone);
+      const phoneInfo = normalizeAndValidatePhone(obj.phone, obj.countryCode);
       const password = typeof obj.password === 'string' ? obj.password : '';
       const fullName =
         typeof obj.fullName === 'string' ? obj.fullName.trim().slice(0, 100) : '';
+      const countryCode = phoneInfo.ok ? phoneInfo.countryCode : null;
+      const timezone =
+        sanitizeOptionalTimezone(obj.timezone) ||
+        getCountryByCode(countryCode)?.timezones[0]?.value ||
+        null;
 
       if (fullName.length < 2) {
         res.status(400).json({ error: 'يرجى إدخال اسمك (حرفين على الأقل).' });
         return;
       }
-      if (!isValidPhone(phone)) {
+      if (!phoneInfo.ok) {
         res.status(400).json({
-          error:
-            'يرجى إدخال رقم هاتف مكون من 11 رقماً بالإنجليزية يبدأ بـ 010 أو 011 أو 012 أو 015.',
+          error: phoneInfo.error || 'يرجى إدخال رقم هاتف صحيح.',
         });
         return;
       }
+      const phone = phoneInfo.canonicalPhone;
       if (password.length < 6 || password.length > 128) {
         res
           .status(400)
@@ -2120,7 +2842,13 @@ export function createApiRouter(): express.Router {
       }
 
       const store = getMembersStore();
-      if (store.members.some((m) => m.phone === phone)) {
+      if (
+        store.members.some(
+          (m) =>
+            phoneInfo.lookupPhones.includes(m.phone) ||
+            phoneInfo.lookupEmails.includes(phoneToInternalEmail(m.phone))
+        )
+      ) {
         res.status(409).json({
           error: 'رقم الهاتف مسجل بالفعل. سجّل الدخول مباشرة.',
           code: 'PHONE_EXISTS',
@@ -2128,19 +2856,56 @@ export function createApiRouter(): express.Router {
         return;
       }
 
+      const primaryInternalEmail = phoneInfo.lookupEmails[0] || phoneToInternalEmail(phone);
       let memberId: string = crypto.randomUUID();
 
       // Sync with Supabase Auth when configured so accounts persist across container/serverless restarts
       const sbAdmin = getSupabaseAdminClient();
       if (sbAdmin) {
+        // Cross-format duplicate check (prevents Egypt 010... vs +2010... duplicates)
+        try {
+          for (const candidatePhone of phoneInfo.lookupPhones) {
+            const { data: existingByPhone } = await sbAdmin
+              .from('profiles')
+              .select('id')
+              .eq('phone', candidatePhone)
+              .maybeSingle();
+            if (existingByPhone?.id) {
+              res.status(409).json({
+                error: 'رقم الهاتف مسجل بالفعل. سجّل الدخول مباشرة.',
+                code: 'PHONE_EXISTS',
+              });
+              return;
+            }
+          }
+          for (const candidateEmail of phoneInfo.lookupEmails) {
+            const { data: existingByEmail } = await sbAdmin
+              .from('profiles')
+              .select('id')
+              .eq('email', candidateEmail)
+              .maybeSingle();
+            if (existingByEmail?.id) {
+              res.status(409).json({
+                error: 'رقم الهاتف مسجل بالفعل. سجّل الدخول مباشرة.',
+                code: 'PHONE_EXISTS',
+              });
+              return;
+            }
+          }
+        } catch {
+          // Proceed to Auth createUser which also enforces unique email
+        }
+
         try {
           const { data: createdSb, error: sbErr } = await sbAdmin.auth.admin.createUser({
-            email: phoneToInternalEmail(phone),
+            email: primaryInternalEmail,
             password,
             email_confirm: true,
             user_metadata: {
               phone,
               full_name: fullName,
+              country_code: countryCode,
+              ...(timezone ? { timezone } : {}),
               ...(avatarUrl ? { avatar_url: avatarUrl } : {}),
             },
           });
@@ -2159,7 +2924,7 @@ export function createApiRouter(): express.Router {
               const { error: upsertErr } = await sbAdmin.from('profiles').upsert(
                 {
                   id: memberId,
-                  email: phoneToInternalEmail(phone),
+                  email: primaryInternalEmail,
                   phone,
                   full_name: fullName,
                   ...(avatarUrl ? { avatar_url: avatarUrl } : {}),
@@ -2171,7 +2936,7 @@ export function createApiRouter(): express.Router {
                 await sbAdmin.from('profiles').upsert(
                   {
                     id: memberId,
-                    email: phoneToInternalEmail(phone),
+                    email: primaryInternalEmail,
                     phone,
                     full_name: fullName,
                     role: 'member',
@@ -2194,14 +2959,33 @@ export function createApiRouter(): express.Router {
         email: phone,
         full_name: fullName,
         avatar_url: avatarUrl,
+        country_code: countryCode,
+        timezone,
         role: 'member',
         passwordHash: hashSecret(password),
         created_at: new Date().toISOString(),
       };
 
       saveMembersStore({
-        members: [created, ...store.members.filter((m) => m.phone !== phone)],
+        members: [
+          created,
+          ...store.members.filter((m) => !phoneInfo.lookupPhones.includes(m.phone)),
+        ],
       });
+
+      // Check if caller currently has an active guest session and migrate their progress safely
+      const currentAuth = await resolveAuthenticatedUser(req, sbAdmin);
+      let guestMigrated = false;
+      if (currentAuth?.role === 'guest' && currentAuth.userId.startsWith('guest_')) {
+        guestMigrated = await migrateGuestDataToMember({
+          sb: sbAdmin,
+          guestId: currentAuth.userId,
+          memberId: created.id,
+          memberName: created.full_name,
+          avatarUrl,
+        });
+        clearGuestDeviceCookie(req, res);
+      }
 
       const referralInput = normalizeReferralCode(obj.referralCode);
       await ensureUserGamification({
@@ -2244,7 +3028,7 @@ export function createApiRouter(): express.Router {
       if (sbAuth) {
         try {
           const { data: sbSignIn } = await sbAuth.auth.signInWithPassword({
-            email: phoneToInternalEmail(phone),
+            email: primaryInternalEmail,
             password,
           });
           if (
@@ -2265,12 +3049,15 @@ export function createApiRouter(): express.Router {
         token,
         supabaseSession,
         referralMessage,
+        guestMigrated,
         user: {
           id: created.id,
           phone: created.phone,
           email: created.phone,
           full_name: created.full_name,
           avatar_url: avatarUrl,
+          country_code: countryCode,
+          timezone,
           role: 'member',
         },
       });
@@ -2281,20 +3068,19 @@ export function createApiRouter(): express.Router {
     }
   });
 
-  // Member login by 11-digit phone + password
+  // Member login by international or legacy Egyptian phone + password
   router.post('/member/login', async (req: Request, res: Response) => {
     try {
       const obj = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<
         string,
         unknown
       >;
-      const phone = normalizePhone(obj.phone);
+      const phoneInfo = normalizeAndValidatePhone(obj.phone, obj.countryCode);
       const password = typeof obj.password === 'string' ? obj.password : '';
 
-      if (!isValidPhone(phone)) {
+      if (!phoneInfo.ok) {
         res.status(400).json({
-          error:
-            'يرجى إدخال رقم هاتف مكون من 11 رقماً بالإنجليزية يبدأ بـ 010 أو 011 أو 012 أو 015.',
+          error: phoneInfo.error || 'يرجى إدخال رقم هاتف صحيح.',
         });
         return;
       }
@@ -2308,66 +3094,109 @@ export function createApiRouter(): express.Router {
         return;
       }
       const store = getMembersStore();
-      let member = store.members.find((m) => m.phone === phone);
+      let member = store.members.find(
+        (m) =>
+          phoneInfo.lookupPhones.includes(m.phone) ||
+          phoneInfo.lookupEmails.includes(phoneToInternalEmail(m.phone))
+      );
+      let matchedEmail =
+        (member ? phoneToInternalEmail(member.phone) : null) ||
+        phoneInfo.lookupEmails[0] ||
+        phoneToInternalEmail(phoneInfo.canonicalPhone);
 
       if (!member) {
-        // Check Supabase Auth if available (for accounts created prior to a cold start/restart)
+        // Check Supabase Auth across legacy & E.164 email candidates
         const sbAuth = getSupabaseAuthClient();
         if (sbAuth) {
           try {
-            const { data: signInData, error: signInErr } =
-              await sbAuth.auth.signInWithPassword({
-                email: phoneToInternalEmail(phone),
-                password,
-              });
-            if (!signInErr && signInData.user) {
-              const meta = (signInData.user.user_metadata || {}) as Record<
+            let signedInUser: {
+              id: string;
+              email?: string;
+              created_at?: string;
+              user_metadata?: Record<string, unknown>;
+            } | null = null;
+            let sawInvalidLogin = false;
+
+            for (const candidateEmail of phoneInfo.lookupEmails) {
+              const { data: signInData, error: signInErr } =
+                await sbAuth.auth.signInWithPassword({
+                  email: candidateEmail,
+                  password,
+                });
+              if (!signInErr && signInData.user) {
+                signedInUser = signInData.user;
+                matchedEmail = candidateEmail;
+                break;
+              }
+              if (
+                signInErr &&
+                signInErr.message.toLowerCase().includes('invalid login')
+              ) {
+                sawInvalidLogin = true;
+              }
+            }
+
+            if (signedInUser) {
+              const meta = (signedInUser.user_metadata || {}) as Record<
                 string,
                 unknown
               >;
+              const resolvedPhone =
+                (typeof meta.phone === 'string' && meta.phone.trim()) ||
+                phoneInfo.canonicalPhone;
               const syncedMember: StoredMember = {
-                id: signInData.user.id,
-                phone,
-                email: phone,
+                id: signedInUser.id,
+                phone: resolvedPhone,
+                email: resolvedPhone,
                 full_name:
                   typeof meta.full_name === 'string' ? meta.full_name : '',
                 avatar_url:
                   typeof meta.avatar_url === 'string' ? meta.avatar_url : null,
+                country_code:
+                  sanitizeCountryCode(meta.country_code) || phoneInfo.countryCode,
+                timezone: sanitizeOptionalTimezone(meta.timezone),
                 role: 'member',
                 passwordHash: hashSecret(password),
                 created_at:
-                  signInData.user.created_at || new Date().toISOString(),
+                  signedInUser.created_at || new Date().toISOString(),
               };
               saveMembersStore({
                 members: [
                   syncedMember,
-                  ...store.members.filter((m) => m.phone !== phone),
+                  ...store.members.filter(
+                    (m) => !phoneInfo.lookupPhones.includes(m.phone)
+                  ),
                 ],
               });
               member = syncedMember;
-            } else if (
-              signInErr &&
-              signInErr.message.toLowerCase().includes('invalid login')
-            ) {
-              // Indexed profiles lookup instead of scanning 1000 auth users
+            } else if (sawInvalidLogin) {
               const sbAdmin = getSupabaseAdminClient();
               if (sbAdmin) {
-                const { data: byEmail } = await sbAdmin
-                  .from('profiles')
-                  .select('id')
-                  .eq('email', phoneToInternalEmail(phone))
-                  .maybeSingle();
-                const existsInSb = byEmail
-                  ? true
-                  : Boolean(
-                      (
-                        await sbAdmin
-                          .from('profiles')
-                          .select('id')
-                          .eq('phone', phone)
-                          .maybeSingle()
-                      ).data
-                    );
+                let existsInSb = false;
+                for (const candidateEmail of phoneInfo.lookupEmails) {
+                  const { data: byEmail } = await sbAdmin
+                    .from('profiles')
+                    .select('id')
+                    .eq('email', candidateEmail)
+                    .maybeSingle();
+                  if (byEmail) {
+                    existsInSb = true;
+                    break;
+                  }
+                }
+                if (!existsInSb) {
+                  for (const candidatePhone of phoneInfo.lookupPhones) {
+                    const { data: byPhone } = await sbAdmin
+                      .from('profiles')
+                      .select('id')
+                      .eq('phone', candidatePhone)
+                      .maybeSingle();
+                    if (byPhone) {
+                      existsInSb = true;
+                      break;
+                    }
+                  }
+                }
                 if (existsInSb) {
                   res.status(401).json({ error: 'كلمة المرور غير صحيحة.' });
                   return;
@@ -2393,21 +3222,28 @@ export function createApiRouter(): express.Router {
         const sbAuthFallback = getSupabaseAuthClient();
         if (sbAuthFallback) {
           try {
-            const { data: sbCheck, error: sbCheckErr } =
-              await sbAuthFallback.auth.signInWithPassword({
-                email: phoneToInternalEmail(phone),
-                password,
-              });
-            if (!sbCheckErr && sbCheck.user) {
-              verifiedViaSupabase = true;
-              const refreshed = getMembersStore();
-              const idx = refreshed.members.findIndex((m) => m.id === member!.id);
-              if (idx >= 0) {
-                refreshed.members[idx] = {
-                  ...refreshed.members[idx],
-                  passwordHash: hashSecret(password),
-                };
-                saveMembersStore(refreshed);
+            const candidateEmails = Array.from(
+              new Set([matchedEmail, ...phoneInfo.lookupEmails])
+            );
+            for (const cand of candidateEmails) {
+              const { data: sbCheck, error: sbCheckErr } =
+                await sbAuthFallback.auth.signInWithPassword({
+                  email: cand,
+                  password,
+                });
+              if (!sbCheckErr && sbCheck.user) {
+                verifiedViaSupabase = true;
+                matchedEmail = cand;
+                const refreshed = getMembersStore();
+                const idx = refreshed.members.findIndex((m) => m.id === member!.id);
+                if (idx >= 0) {
+                  refreshed.members[idx] = {
+                    ...refreshed.members[idx],
+                    passwordHash: hashSecret(password),
+                  };
+                  saveMembersStore(refreshed);
+                }
+                break;
               }
             }
           } catch {
@@ -2423,6 +3259,9 @@ export function createApiRouter(): express.Router {
       let effectiveRole: 'admin' | 'member' = 'member';
       let effectiveName = pickRealMemberName(member.full_name);
       let effectiveAvatar = pickValidAvatar(member.avatar_url);
+      let effectiveCountryCode: string | null =
+        member.country_code || phoneInfo.countryCode;
+      let effectiveTimezone: string | null = member.timezone || null;
       const sbAdminForRole = getSupabaseAdminClient();
       if (sbAdminForRole) {
         try {
@@ -2433,11 +3272,15 @@ export function createApiRouter(): express.Router {
               phone: member.phone,
               fullName: effectiveName,
               avatarUrl: effectiveAvatar,
+              countryCode: effectiveCountryCode,
+              timezone: effectiveTimezone,
             }
           );
           effectiveRole = sbDetails.role;
           effectiveName = sbDetails.fullName || effectiveName;
           effectiveAvatar = sbDetails.avatarUrl || effectiveAvatar;
+          effectiveCountryCode = sbDetails.countryCode || effectiveCountryCode;
+          effectiveTimezone = sbDetails.timezone || effectiveTimezone;
 
           if (
             (effectiveName && effectiveName !== member.full_name) ||
@@ -2451,6 +3294,8 @@ export function createApiRouter(): express.Router {
                 full_name: effectiveName || refreshedStore.members[mIdx].full_name,
                 avatar_url:
                   effectiveAvatar ?? refreshedStore.members[mIdx].avatar_url,
+                country_code: effectiveCountryCode,
+                timezone: effectiveTimezone,
               };
               saveMembersStore(refreshedStore);
             }
@@ -2475,7 +3320,7 @@ export function createApiRouter(): express.Router {
       if (sbAuth) {
         try {
           const { data: sbSignIn } = await sbAuth.auth.signInWithPassword({
-            email: phoneToInternalEmail(phone),
+            email: matchedEmail,
             password,
           });
           if (
@@ -2501,6 +3346,8 @@ export function createApiRouter(): express.Router {
           email: member.phone,
           full_name: effectiveName,
           avatar_url: effectiveAvatar,
+          country_code: effectiveCountryCode,
+          timezone: effectiveTimezone,
           role: effectiveRole,
         },
       });
@@ -2511,7 +3358,7 @@ export function createApiRouter(): express.Router {
     }
   });
 
-  // Member profile update (name only; role cannot be changed)
+  // Member profile update (name & locale preferences; role cannot be changed; guests blocked from member profiles)
   router.patch('/member/profile', async (req: Request, res: Response) => {
     const sb = getSupabaseAdminClient();
     const authUser = await resolveAuthenticatedUser(req, sb);
@@ -2519,15 +3366,25 @@ export function createApiRouter(): express.Router {
       res.status(401).json({ error: 'انتهت صلاحية الجلسة، يرجى تسجيل الدخول مجدداً.' });
       return;
     }
+    if (authUser.role === 'guest') {
+      res.status(403).json({ error: 'هذا الإجراء متاح للأعضاء المسجلين فقط.' });
+      return;
+    }
 
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<
+      string,
+      unknown
+    >;
     const fullName =
-      req.body && typeof req.body.fullName === 'string'
-        ? req.body.fullName.trim().slice(0, 100)
+      typeof body.fullName === 'string'
+        ? body.fullName.trim().slice(0, 100)
         : '';
     if (fullName.length < 2) {
       res.status(400).json({ error: 'يرجى إدخال اسم لا يقل عن حرفين.' });
       return;
     }
+    const nextCountryCode = sanitizeCountryCode(body.countryCode);
+    const nextTimezone = sanitizeOptionalTimezone(body.timezone);
 
     const store = getMembersStore();
     const idx = store.members.findIndex((m) => m.id === authUser.userId);
@@ -2535,6 +3392,8 @@ export function createApiRouter(): express.Router {
       store.members[idx] = {
         ...store.members[idx],
         full_name: fullName,
+        ...(nextCountryCode ? { country_code: nextCountryCode } : {}),
+        ...(nextTimezone ? { timezone: nextTimezone } : {}),
       };
       saveMembersStore(store);
     }
@@ -2557,6 +3416,8 @@ export function createApiRouter(): express.Router {
             user_metadata: {
               ...(userRes.user.user_metadata || {}),
               full_name: fullName,
+              ...(nextCountryCode ? { country_code: nextCountryCode } : {}),
+              ...(nextTimezone ? { timezone: nextTimezone } : {}),
             },
           });
         }
@@ -2583,6 +3444,8 @@ export function createApiRouter(): express.Router {
         email: updatedMember?.phone || '',
         full_name: fullName,
         avatar_url: updatedMember?.avatar_url ?? authUser.avatarUrl,
+        country_code: nextCountryCode || updatedMember?.country_code || null,
+        timezone: nextTimezone || updatedMember?.timezone || null,
         role: authUser.role,
       },
     });
@@ -2594,6 +3457,10 @@ export function createApiRouter(): express.Router {
     const authUser = await resolveAuthenticatedUser(req, sb);
     if (!authUser) {
       res.status(401).json({ error: 'يرجى تسجيل الدخول أولاً.' });
+      return;
+    }
+    if (authUser.role === 'guest') {
+      res.status(403).json({ error: 'تغيير الصورة الشخصية متاح للأعضاء المسجلين فقط.' });
       return;
     }
 
@@ -2668,6 +3535,10 @@ export function createApiRouter(): express.Router {
       res.status(401).json({ error: 'يرجى تسجيل الدخول أولاً.' });
       return;
     }
+    if (authUser.role === 'guest') {
+      res.status(403).json({ error: 'هذا الإجراء متاح للأعضاء المسجلين فقط.' });
+      return;
+    }
 
     const store = getMembersStore();
     const idx = store.members.findIndex((m) => m.id === authUser.userId);
@@ -2711,6 +3582,575 @@ export function createApiRouter(): express.Router {
     });
 
     res.json({ ok: true, avatar_url: null });
+  });
+
+  // ============================================================================
+  // Guest Mode Sessions, Preferences, Conversion & Admin Guests Directory
+  // ============================================================================
+
+  router.post('/guest/session', async (req: Request, res: Response) => {
+    if (!checkAuthRateLimit(req, 'guest-session', 60, 15 * 60 * 1000)) {
+      res.status(429).json({ error: 'تم تجاوز عدد المحاولات المسموح به. يرجى الانتظار قليلاً.' });
+      return;
+    }
+    try {
+      const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<
+        string,
+        unknown
+      >;
+      const reqCountryCode = sanitizeCountryCode(body.countryCode);
+      const reqTimezone = sanitizeOptionalTimezone(body.timezone);
+      const sb = getSupabaseAdminClient();
+      const nowIso = new Date().toISOString();
+
+      let deviceToken = getGuestDeviceCookieToken(req);
+      let existingRecord: StoredGuestSession | null = null;
+
+      if (deviceToken) {
+        const deviceHash = hashGuestDeviceToken(deviceToken);
+        existingRecord = await resolveGuestRecordByDeviceHash(sb, deviceHash);
+        // If this device's previous guest was already converted into a member account,
+        // issue a brand-new guest identity on explicit new guest visit.
+        if (existingRecord?.converted_user_id) {
+          existingRecord = null;
+          deviceToken = null;
+        }
+      }
+
+      let record: StoredGuestSession;
+      let isNewGuest = false;
+
+      if (existingRecord && deviceToken) {
+        const updatedCountry = reqCountryCode || existingRecord.country_code;
+        const updatedTimezone = reqTimezone || existingRecord.timezone;
+        record = {
+          ...existingRecord,
+          country_code: updatedCountry,
+          timezone: updatedTimezone,
+          last_seen_at: nowIso,
+        };
+        if (sb) {
+          try {
+            const { error: updateErr } = await sb
+              .from('guest_sessions')
+              .update({
+                country_code: updatedCountry,
+                timezone: updatedTimezone,
+                last_seen_at: nowIso,
+              })
+              .eq('guest_id', existingRecord.guest_id);
+            if (updateErr && !isMissingRelationError(updateErr)) {
+              res.status(503).json({
+                error: 'تعذر تحديث جلسة الزائر في قاعدة البيانات حالياً. يرجى المحاولة لاحقاً.',
+              });
+              return;
+            }
+          } catch {
+            if (isEphemeralServerlessEnv() && isSupabaseUrlConfigured()) {
+              res.status(503).json({
+                error: 'تعذر تحديث جلسة الزائر مؤقتاً، يرجى المحاولة مرة أخرى.',
+              });
+              return;
+            }
+          }
+        }
+        setGuestDeviceCookie(req, res, deviceToken);
+        const gStore = getGuestsStore();
+        const idx = gStore.guests.findIndex(
+          (g) => g.guest_id === existingRecord!.guest_id
+        );
+        if (idx >= 0) {
+          gStore.guests[idx] = record;
+          saveGuestsStore(gStore);
+        } else {
+          saveGuestsStore({ guests: [record, ...gStore.guests] });
+        }
+      } else {
+        isNewGuest = true;
+        deviceToken = crypto.randomBytes(32).toString('hex');
+        const deviceHash = hashGuestDeviceToken(deviceToken);
+        const guestId = `guest_${crypto.randomUUID()}`;
+        record = {
+          guest_id: guestId,
+          device_token_hash: deviceHash,
+          display_name: 'زائر',
+          country_code: reqCountryCode,
+          timezone: reqTimezone,
+          converted_user_id: null,
+          converted_at: null,
+          first_seen_at: nowIso,
+          last_seen_at: nowIso,
+          created_at: nowIso,
+        };
+
+        if (sb) {
+          try {
+            const { error: insertErr } = await sb.from('guest_sessions').insert({
+              guest_id: record.guest_id,
+              device_token_hash: record.device_token_hash,
+              display_name: record.display_name,
+              country_code: record.country_code,
+              timezone: record.timezone,
+              first_seen_at: record.first_seen_at,
+              last_seen_at: record.last_seen_at,
+              created_at: record.created_at,
+            });
+            if (insertErr && !isMissingRelationError(insertErr)) {
+              res.status(503).json({
+                error: 'تعذر حفظ جلسة الزائر في قاعدة البيانات حالياً. يرجى المحاولة لاحقاً.',
+              });
+              return;
+            }
+          } catch {
+            if (isEphemeralServerlessEnv() && isSupabaseUrlConfigured()) {
+              res.status(503).json({
+                error: 'تعذر إنشاء جلسة الزائر مؤقتاً، يرجى المحاولة مرة أخرى.',
+              });
+              return;
+            }
+          }
+        }
+
+        const gStore = getGuestsStore();
+        saveGuestsStore({ guests: [record, ...gStore.guests] });
+        setGuestDeviceCookie(req, res, deviceToken);
+      }
+
+      // Ensure guest has a gamification bucket ready (role = guest, never touches profiles)
+      await ensureUserGamification({
+        sb,
+        getLocalStore: getGamificationStore,
+        saveLocalStore: saveGamificationStore,
+        userId: record.guest_id,
+        displayName: 'زائر',
+        avatarUrl: null,
+      });
+
+      const token = signSessionToken({
+        role: 'guest',
+        sub: record.guest_id,
+        email: record.guest_id,
+      });
+      setGuestSessionCookie(req, res, token);
+
+      res.status(isNewGuest ? 201 : 200).json({
+        token,
+        isNewGuest,
+        user: {
+          id: record.guest_id,
+          email: record.guest_id,
+          phone: null,
+          full_name: record.display_name || 'زائر',
+          avatar_url: null,
+          role: 'guest',
+          country_code: record.country_code,
+          timezone: record.timezone,
+        },
+      });
+    } catch {
+      res.status(500).json({
+        error: 'حدث خطأ أثناء بدء جلسة الزائر، يرجى المحاولة مرة أخرى.',
+      });
+    }
+  });
+
+  router.patch('/guest/preferences', async (req: Request, res: Response) => {
+    const sb = getSupabaseAdminClient();
+    const authUser = await resolveAuthenticatedUser(req, sb);
+    if (!authUser || authUser.role !== 'guest') {
+      res.status(401).json({ error: 'جلسة الزائر غير صالحة.' });
+      return;
+    }
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<
+      string,
+      unknown
+    >;
+    const countryCode = sanitizeCountryCode(body.countryCode);
+    const timezone = sanitizeOptionalTimezone(body.timezone);
+    if (!countryCode && !timezone) {
+      res.status(400).json({ error: 'يرجى تحديد دولة أو منطقة زمنية صالحة.' });
+      return;
+    }
+    const nowIso = new Date().toISOString();
+    const patch: Record<string, string> = { last_seen_at: nowIso };
+    if (countryCode) patch.country_code = countryCode;
+    if (timezone) patch.timezone = timezone;
+
+    if (sb) {
+      try {
+        const { error: prefErr } = await sb
+          .from('guest_sessions')
+          .update(patch)
+          .eq('guest_id', authUser.userId);
+        if (prefErr && !isMissingRelationError(prefErr)) {
+          res.status(503).json({
+            error: 'تعذر حفظ تفضيلات الزائر في قاعدة البيانات حالياً.',
+          });
+          return;
+        }
+      } catch {
+        if (isEphemeralServerlessEnv() && isSupabaseUrlConfigured()) {
+          res.status(503).json({ error: 'تعذر حفظ تفضيلات الزائر مؤقتاً.' });
+          return;
+        }
+      }
+    }
+    const gStore = getGuestsStore();
+    const idx = gStore.guests.findIndex((g) => g.guest_id === authUser.userId);
+    if (idx >= 0) {
+      gStore.guests[idx] = {
+        ...gStore.guests[idx],
+        ...(countryCode ? { country_code: countryCode } : {}),
+        ...(timezone ? { timezone } : {}),
+        last_seen_at: nowIso,
+      };
+      saveGuestsStore(gStore);
+    }
+
+    res.json({
+      ok: true,
+      country_code: countryCode,
+      timezone,
+    });
+  });
+
+  router.post('/guest/convert', async (req: Request, res: Response) => {
+    if (!checkAuthRateLimit(req, 'guest-convert', 20, 15 * 60 * 1000)) {
+      res.status(429).json({ error: 'تم تجاوز عدد المحاولات المسموح بها. يرجى الانتظار قليلاً.' });
+      return;
+    }
+    const sbAdmin = getSupabaseAdminClient();
+    const authUser = await resolveAuthenticatedUser(req, sbAdmin);
+    if (!authUser || authUser.role !== 'guest' || !authUser.userId.startsWith('guest_')) {
+      res.status(401).json({ error: 'لا توجد جلسة زائر نشطة للتحويل.' });
+      return;
+    }
+
+    try {
+      const obj = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<
+        string,
+        unknown
+      >;
+      const fullName =
+        typeof obj.fullName === 'string' ? obj.fullName.trim().slice(0, 100) : '';
+      const phoneInfo = normalizeAndValidatePhone(obj.phone, obj.countryCode);
+      const password = typeof obj.password === 'string' ? obj.password : '';
+
+      if (fullName.length < 2) {
+        res.status(400).json({ error: 'يرجى إدخال اسمك (حرفين على الأقل).' });
+        return;
+      }
+      if (!phoneInfo.ok) {
+        res.status(400).json({ error: phoneInfo.error || 'يرجى إدخال رقم هاتف صحيح.' });
+        return;
+      }
+      if (password.length < 6 || password.length > 128) {
+        res.status(400).json({ error: 'يجب أن تتكون كلمة المرور من 6 أحرف على الأقل.' });
+        return;
+      }
+
+      const guestRecord = await resolveGuestRecordById(sbAdmin, authUser.userId);
+      if (guestRecord?.converted_user_id) {
+        markGuestConvertedInCache(authUser.userId);
+        clearSessionCookie(req, res);
+        res.status(409).json({
+          error: 'تمت ترقية جلسة الزائر هذه مسبقاً إلى حساب عضو دائم.',
+          code: 'GUEST_ALREADY_CONVERTED',
+        });
+        return;
+      }
+      const countryCode = phoneInfo.countryCode;
+      const timezone =
+        sanitizeOptionalTimezone(obj.timezone) ||
+        guestRecord?.timezone ||
+        getCountryByCode(countryCode)?.timezones[0]?.value ||
+        null;
+      const phone = phoneInfo.canonicalPhone;
+      const primaryInternalEmail = phoneInfo.lookupEmails[0] || phoneToInternalEmail(phone);
+
+      const store = getMembersStore();
+      if (
+        store.members.some(
+          (m) =>
+            phoneInfo.lookupPhones.includes(m.phone) ||
+            phoneInfo.lookupEmails.includes(phoneToInternalEmail(m.phone))
+        )
+      ) {
+        res.status(409).json({
+          error: 'رقم الهاتف مسجل بالفعل. سجّل الدخول مباشرة.',
+          code: 'PHONE_EXISTS',
+        });
+        return;
+      }
+
+      let memberId: string = crypto.randomUUID();
+      if (sbAdmin) {
+        for (const candidatePhone of phoneInfo.lookupPhones) {
+          const { data: existingByPhone } = await sbAdmin
+            .from('profiles')
+            .select('id')
+            .eq('phone', candidatePhone)
+            .maybeSingle();
+          if (existingByPhone?.id) {
+            res.status(409).json({
+              error: 'رقم الهاتف مسجل بالفعل. سجّل الدخول مباشرة.',
+              code: 'PHONE_EXISTS',
+            });
+            return;
+          }
+        }
+        for (const candidateEmail of phoneInfo.lookupEmails) {
+          const { data: existingByEmail } = await sbAdmin
+            .from('profiles')
+            .select('id')
+            .eq('email', candidateEmail)
+            .maybeSingle();
+          if (existingByEmail?.id) {
+            res.status(409).json({
+              error: 'رقم الهاتف مسجل بالفعل. سجّل الدخول مباشرة.',
+              code: 'PHONE_EXISTS',
+            });
+            return;
+          }
+        }
+
+        const { data: createdSb, error: sbErr } = await sbAdmin.auth.admin.createUser({
+          email: primaryInternalEmail,
+          password,
+          email_confirm: true,
+          user_metadata: {
+            phone,
+            full_name: fullName,
+            country_code: countryCode,
+            ...(timezone ? { timezone } : {}),
+          },
+        });
+        if (sbErr) {
+          const msg = sbErr.message.toLowerCase();
+          if (msg.includes('already') || msg.includes('registered') || msg.includes('exists')) {
+            res.status(409).json({
+              error: 'رقم الهاتف مسجل بالفعل. سجّل الدخول مباشرة.',
+              code: 'PHONE_EXISTS',
+            });
+            return;
+          }
+          res.status(503).json({
+            error: 'تعذر إنشاء الحساب الدائم في خدمة المصادقة حالياً. يرجى المحاولة لاحقاً.',
+          });
+          return;
+        } else if (createdSb.user?.id) {
+          memberId = createdSb.user.id;
+          await sbAdmin
+            .from('profiles')
+            .upsert(
+              {
+                id: memberId,
+                email: primaryInternalEmail,
+                phone,
+                full_name: fullName,
+                role: 'member',
+              },
+              { onConflict: 'id' }
+            )
+            .then(
+              () => undefined,
+              () => undefined
+            );
+        }
+      }
+
+      const created: StoredMember = {
+        id: memberId,
+        phone,
+        email: phone,
+        full_name: fullName,
+        avatar_url: null,
+        country_code: countryCode,
+        timezone,
+        role: 'member',
+        passwordHash: hashSecret(password),
+        created_at: new Date().toISOString(),
+      };
+      saveMembersStore({
+        members: [
+          created,
+          ...store.members.filter((m) => !phoneInfo.lookupPhones.includes(m.phone)),
+        ],
+      });
+
+      const migrated = await migrateGuestDataToMember({
+        sb: sbAdmin,
+        guestId: authUser.userId,
+        memberId: created.id,
+        memberName: created.full_name,
+        avatarUrl: null,
+      });
+
+      await ensureUserGamification({
+        sb: sbAdmin,
+        getLocalStore: getGamificationStore,
+        saveLocalStore: saveGamificationStore,
+        userId: created.id,
+        displayName: created.full_name,
+        avatarUrl: null,
+      });
+
+      clearGuestDeviceCookie(req, res);
+      const token = signSessionToken({
+        role: 'member',
+        sub: created.id,
+        email: created.phone,
+      });
+      setSessionCookie(req, res, token);
+
+      let supabaseSession: { access_token: string; refresh_token: string } | null = null;
+      const sbAuth = getSupabaseAuthClient();
+      if (sbAuth) {
+        try {
+          const { data: sbSignIn } = await sbAuth.auth.signInWithPassword({
+            email: primaryInternalEmail,
+            password,
+          });
+          if (sbSignIn.session?.access_token && sbSignIn.session?.refresh_token) {
+            supabaseSession = {
+              access_token: sbSignIn.session.access_token,
+              refresh_token: sbSignIn.session.refresh_token,
+            };
+          }
+        } catch {
+          // Non-fatal
+        }
+      }
+
+      res.status(201).json({
+        ok: true,
+        migrated,
+        token,
+        supabaseSession,
+        user: {
+          id: created.id,
+          phone: created.phone,
+          email: created.phone,
+          full_name: created.full_name,
+          avatar_url: null,
+          country_code: countryCode,
+          timezone,
+          role: 'member',
+        },
+      });
+    } catch {
+      res.status(500).json({
+        error: 'حدث خطأ أثناء ترقية الحساب، يرجى المحاولة مرة أخرى.',
+      });
+    }
+  });
+
+  // Admin-only real guests directory synced from public.guest_sessions + user_gamification
+  router.get('/admin/guests', requireAdmin, async (_req: Request, res: Response) => {
+    const sb = getSupabaseAdminClient();
+    const ACTIVE_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
+    const nowMs = Date.now();
+
+    const formatGuests = (
+      rows: StoredGuestSession[],
+      pointsMap: Map<string, number>,
+      source: 'supabase' | 'server-store'
+    ) => {
+      const guests = rows.map((row) => {
+        const lastMs = new Date(row.last_seen_at || row.created_at).getTime();
+        const isActive =
+          !row.converted_user_id &&
+          Number.isFinite(lastMs) &&
+          nowMs - lastMs <= ACTIVE_WINDOW_MS;
+        return {
+          guestId: row.guest_id,
+          displayName: row.display_name || 'زائر',
+          countryCode: row.country_code || null,
+          timezone: row.timezone || null,
+          points: Math.max(0, Number(pointsMap.get(row.guest_id) || 0)),
+          firstSeenAt: row.first_seen_at || row.created_at,
+          lastSeenAt: row.last_seen_at || row.created_at,
+          isActive,
+          convertedUserId: row.converted_user_id || null,
+          convertedAt: row.converted_at || null,
+        };
+      });
+      res.json({
+        source,
+        guests,
+        totalCount: guests.length,
+        activeCount: guests.filter((g) => g.isActive).length,
+        convertedCount: guests.filter((g) => Boolean(g.convertedUserId)).length,
+        error: null,
+      });
+    };
+
+    if (sb) {
+      try {
+        const { data, error } = await sb
+          .from('guest_sessions')
+          .select(
+            'guest_id, display_name, country_code, timezone, converted_user_id, converted_at, first_seen_at, last_seen_at, created_at'
+          )
+          .order('last_seen_at', { ascending: false })
+          .limit(500);
+
+        if (error) {
+          if (isMissingRelationError(error)) {
+            res.json({
+              source: 'table-missing',
+              guests: [],
+              totalCount: 0,
+              activeCount: 0,
+              convertedCount: 0,
+              error:
+                'جدول public.guest_sessions غير موجود بعد في Supabase. نفّذ ملف supabase/migrations/20261225_guest_sessions.sql.',
+            });
+            return;
+          }
+          const formatted = formatSupabaseDbError(error, 'تعذر قراءة سجل الزوار');
+          res.status(formatted.status).json({ error: formatted.message });
+          return;
+        }
+
+        const rows = (data || []) as StoredGuestSession[];
+        const pointsMap = new Map<string, number>();
+        if (rows.length > 0) {
+          const ids = rows.map((r) => r.guest_id);
+          const { data: gamRows } = await sb
+            .from('user_gamification')
+            .select('user_id, points')
+            .in('user_id', ids);
+          if (Array.isArray(gamRows)) {
+            for (const g of gamRows) {
+              const rec = g as { user_id: string; points?: number };
+              pointsMap.set(rec.user_id, Math.max(0, Number(rec.points) || 0));
+            }
+          }
+        }
+        formatGuests(rows, pointsMap, 'supabase');
+        return;
+      } catch (err: unknown) {
+        const formatted = formatSupabaseDbError(
+          err as { message?: string; code?: string } | null,
+          'تعذر قراءة سجل الزوار'
+        );
+        res.status(formatted.status).json({ error: formatted.message });
+        return;
+      }
+    }
+
+    const gStore = getGuestsStore();
+    const gamStore = getGamificationStore();
+    const pointsMap = new Map<string, number>();
+    for (const g of gStore.guests) {
+      const pts = Number(gamStore.users[g.guest_id]?.points || 0);
+      pointsMap.set(g.guest_id, pts);
+    }
+    const sorted = [...gStore.guests].sort((a, b) =>
+      (b.last_seen_at || b.created_at).localeCompare(a.last_seen_at || a.created_at)
+    );
+    formatGuests(sorted, pointsMap, 'server-store');
   });
 
   // ============================================================================
@@ -7138,6 +8578,12 @@ export function createApiRouter(): express.Router {
     const sb = getSupabaseAdminClient();
     const appSettings = await loadPersistedAppSettings(sb);
 
+    const rawTimezone =
+      typeof req.query.timezone === 'string' ? req.query.timezone.trim() : '';
+    const explicitTimezone = isValidIanaTimezone(rawTimezone)
+      ? rawTimezone
+      : undefined;
+
     try {
       const payload = await fetchPrayerTimesAndDates({
         lat,
@@ -7145,6 +8591,7 @@ export function createApiRouter(): express.Router {
         cityName,
         hijriOffset: appSettings.hijriOffset,
         method: appSettings.calculationMethod,
+        timeZone: explicitTimezone,
       });
       res.json(payload);
     } catch (err: unknown) {

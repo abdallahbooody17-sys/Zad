@@ -251,6 +251,12 @@ export function usePrayerTimes() {
           if (loc.cityName && loc.mode === 'city') {
             params.set('cityName', loc.cityName);
           }
+          try {
+            const deviceTz = Intl.DateTimeFormat().resolvedOptions().timeZone;
+            if (deviceTz) params.set('timezone', deviceTz);
+          } catch {
+            // Leave server coordinate-based timezone fallback
+          }
         }
 
         const res = await fetch(`/api/prayer-times?${params.toString()}`);

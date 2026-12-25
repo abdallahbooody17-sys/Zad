@@ -19,7 +19,7 @@ import type {
 export interface OfflineSessionSnapshot {
   user: { id: string; email: string; phone?: string };
   profile: Profile | null;
-  authSource: 'supabase' | 'member-cookie' | 'admin-cookie';
+  authSource: 'supabase' | 'member-cookie' | 'admin-cookie' | 'guest-cookie';
   savedAt: string;
 }
 

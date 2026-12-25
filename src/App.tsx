@@ -82,6 +82,7 @@ const QuizSection = lazy(() =>
     default: m.QuizSection,
   }))
 );
+import { GuestUpgradeCard } from './components/GuestUpgradeCard';
 import { RARE_RECITATIONS } from './utils/rareRecitations';
 import { useOnboarding } from './hooks/useOnboarding';
 import { useWebPush } from './hooks/useWebPush';
@@ -289,7 +290,9 @@ export default function App() {
   const [quranActiveView, setQuranActiveView] = useState<QuranSectionView>('home');
   const surahPlayer = useSurahAudioPlayer();
 
-  const authSourceRef = useRef<'none' | 'supabase' | 'member-cookie' | 'admin-cookie'>('none');
+  const authSourceRef = useRef<
+    'none' | 'supabase' | 'member-cookie' | 'admin-cookie' | 'guest-cookie'
+  >('none');
   const explicitSignOutRef = useRef(false);
   const avatarInputRef = useRef<HTMLInputElement>(null);
   const knownNoticeIdsRef = useRef<Set<string>>(new Set());
@@ -362,8 +365,9 @@ export default function App() {
     isModalBlocked: Boolean(selectedPost || pendingAvatarFile),
   });
 
-  const isPasscodeAdmin = Boolean(adminToken);
-  const isAdmin = isPasscodeAdmin || profile?.role === 'admin';
+  const isGuest = profile?.role === 'guest';
+  const isPasscodeAdmin = Boolean(adminToken) && !isGuest;
+  const isAdmin = !isGuest && (isPasscodeAdmin || profile?.role === 'admin');
 
   const showToast = useCallback((msg: string) => {
     setToast(msg);
@@ -1130,7 +1134,7 @@ export default function App() {
           if (res.ok && active) {
             const data = (await res.json()) as {
               authenticated?: boolean;
-              role?: 'admin' | 'member';
+              role?: 'admin' | 'member' | 'guest';
               token?: string;
               user?: Profile;
             };
@@ -1157,6 +1161,33 @@ export default function App() {
                 savedAt: new Date().toISOString(),
               });
               await loadContent(data.token);
+              restored = true;
+            } else if (
+              data.authenticated &&
+              data.role === 'guest' &&
+              data.user &&
+              data.token
+            ) {
+              authSourceRef.current = 'guest-cookie';
+              adminTokenRef.current = null;
+              memberTokenRef.current = data.token;
+              profileRoleRef.current = 'guest';
+              const guestUser = {
+                id: data.user.id,
+                email: data.user.email,
+              };
+              setAdminToken(null);
+              setMemberToken(data.token);
+              setSessionUser(guestUser);
+              setProfile(data.user);
+              setEditingName(data.user.full_name ?? 'زائر');
+              void saveOfflineSession({
+                user: guestUser,
+                profile: data.user,
+                authSource: 'guest-cookie',
+                savedAt: new Date().toISOString(),
+              });
+              await loadContent(null);
               restored = true;
             } else if (
               data.authenticated &&
@@ -2765,6 +2796,29 @@ export default function App() {
             showToast(referralMessage);
           }
         }}
+        onGuestAuthenticated={async (user, guestProfile, guestToken) => {
+          explicitSignOutRef.current = false;
+          authSourceRef.current = 'guest-cookie';
+          adminTokenRef.current = null;
+          memberTokenRef.current = guestToken;
+          profileRoleRef.current = 'guest';
+          dailyQuizLoadedKeyRef.current = null;
+          dailyQuizInFlightRef.current = null;
+          setAdminToken(null);
+          setMemberToken(guestToken);
+          setSessionUser(user);
+          setProfile(guestProfile);
+          setEditingName(guestProfile.full_name ?? 'زائر');
+          void saveOfflineSession({
+            user,
+            profile: guestProfile,
+            authSource: 'guest-cookie',
+            savedAt: new Date().toISOString(),
+          });
+          await loadContent(null);
+          setTab('الرئيسية');
+          showToast('مرحباً بك كزائر! تُحفظ نقاطك وتقدمك تلقائياً على حسابك.');
+        }}
         onAdminAuthenticated={handleAdminPasscodeAuthenticated}
       />
     );
@@ -3849,81 +3903,144 @@ export default function App() {
                     )}
                   </div>
 
-                  <button
-                    type="button"
-                    disabled={uploadingAvatar}
-                    onClick={() => avatarInputRef.current?.click()}
-                    aria-label="تغيير الصورة الشخصية"
-                    title="تغيير الصورة الشخصية"
-                    className="absolute -bottom-1 -left-1 w-8 h-8 rounded-[10px] bg-gradient-to-l from-[#8d6e2f] to-[#c9ad72] text-[#080a0c] border-2 border-[#0e1210] grid place-items-center shadow-md active:scale-95 transition-transform disabled:opacity-60"
-                  >
-                    <Camera size={14} />
-                  </button>
+                  {!isGuest && (
+                    <button
+                      type="button"
+                      disabled={uploadingAvatar}
+                      onClick={() => avatarInputRef.current?.click()}
+                      aria-label="تغيير الصورة الشخصية"
+                      title="تغيير الصورة الشخصية"
+                      className="absolute -bottom-1 -left-1 w-8 h-8 rounded-[10px] bg-gradient-to-l from-[#8d6e2f] to-[#c9ad72] text-[#080a0c] border-2 border-[#0e1210] grid place-items-center shadow-md active:scale-95 transition-transform disabled:opacity-60"
+                    >
+                      <Camera size={14} />
+                    </button>
+                  )}
                 </div>
 
                 <b className="text-[15px] font-bold text-[#f1f2ec]">
-                  {(() => {
-                    const pName = profile?.full_name?.trim();
-                    if (
-                      pName &&
-                      pName !== 'عضو زاد المسلم' &&
-                      pName !== 'مستخدم زاد المسلم'
-                    ) {
-                      return pName;
-                    }
-                    return (
-                      pName ||
-                      profile?.phone ||
-                      sessionUser.phone ||
-                      sessionUser.email ||
-                      'عضو زاد المسلم'
-                    );
-                  })()}
+                  {isGuest
+                    ? 'زائر زاد المسلم'
+                    : (() => {
+                        const pName = profile?.full_name?.trim();
+                        if (
+                          pName &&
+                          pName !== 'عضو زاد المسلم' &&
+                          pName !== 'مستخدم زاد المسلم'
+                        ) {
+                          return pName;
+                        }
+                        return (
+                          pName ||
+                          profile?.phone ||
+                          sessionUser.phone ||
+                          sessionUser.email ||
+                          'عضو زاد المسلم'
+                        );
+                      })()}
                 </b>
                 <span
-                  dir={isPasscodeAdmin ? 'rtl' : 'ltr'}
+                  dir={isPasscodeAdmin || isGuest ? 'rtl' : 'ltr'}
                   className="text-[12px] text-[#93a098] mt-1"
                 >
-                  {profile?.phone || sessionUser.phone || sessionUser.email}
+                  {isGuest
+                    ? `معرّف الزائر: ${sessionUser.id.slice(0, 14)}…`
+                    : profile?.phone || sessionUser.phone || sessionUser.email}
                 </span>
                 <div className="mt-2.5 flex items-center gap-2 text-[11px]">
                   <span
                     className={
-                      isAdmin ? 'text-[#c9ad72] font-semibold' : 'text-[#55c69a]'
+                      isAdmin
+                        ? 'text-[#c9ad72] font-semibold'
+                        : isGuest
+                        ? 'text-[#e0c892] font-semibold'
+                        : 'text-[#55c69a]'
                     }
                   >
                     {isPasscodeAdmin
                       ? 'مدير المنصة (دخول برمز المرور)'
                       : isAdmin
                       ? 'مدير المنصة'
+                      : isGuest
+                      ? 'وضع الزائر (نقاطك وتقدمك محفوظان)'
                       : 'عضو في زاد المسلم'}
                   </span>
                 </div>
 
-                <div className="mt-3 flex items-center gap-2">
-                  <button
-                    type="button"
-                    disabled={uploadingAvatar}
-                    onClick={() => avatarInputRef.current?.click()}
-                    className="min-h-[36px] px-3.5 rounded-[10px] border border-[#2d5843] bg-[#14281f] text-[#a5e1bd] text-[11px] font-semibold flex items-center gap-1.5"
-                  >
-                    <Camera size={13} />
-                    <span>{profile?.avatar_url ? 'تغيير الصورة' : 'إضافة صورة شخصية'}</span>
-                  </button>
-                  {profile?.avatar_url && (
+                {!isGuest && (
+                  <div className="mt-3 flex items-center gap-2">
                     <button
                       type="button"
                       disabled={uploadingAvatar}
-                      onClick={() => void handleRemoveAvatar()}
-                      aria-label="حذف الصورة الشخصية"
-                      className="min-h-[36px] px-3 rounded-[10px] border border-[#3a2427] bg-[#1a1113] text-[#e08989] text-[11px] font-semibold flex items-center gap-1"
+                      onClick={() => avatarInputRef.current?.click()}
+                      className="min-h-[36px] px-3.5 rounded-[10px] border border-[#2d5843] bg-[#14281f] text-[#a5e1bd] text-[11px] font-semibold flex items-center gap-1.5"
                     >
-                      <Trash2 size={13} />
-                      <span>إزالة</span>
+                      <Camera size={13} />
+                      <span>{profile?.avatar_url ? 'تغيير الصورة' : 'إضافة صورة شخصية'}</span>
                     </button>
-                  )}
-                </div>
+                    {profile?.avatar_url && (
+                      <button
+                        type="button"
+                        disabled={uploadingAvatar}
+                        onClick={() => void handleRemoveAvatar()}
+                        aria-label="حذف الصورة الشخصية"
+                        className="min-h-[36px] px-3 rounded-[10px] border border-[#3a2427] bg-[#1a1113] text-[#e08989] text-[11px] font-semibold flex items-center gap-1"
+                      >
+                        <Trash2 size={13} />
+                        <span>إزالة</span>
+                      </button>
+                    )}
+                  </div>
+                )}
               </div>
+
+              {isGuest && (
+                <GuestUpgradeCard
+                  initialCountryCode={profile?.country_code}
+                  initialTimezone={profile?.timezone}
+                  getAuthHeaders={getUserAuthHeaders}
+                  onUpgraded={async (
+                    user,
+                    upgradedProfile,
+                    token,
+                    supabaseSession
+                  ) => {
+                    authSourceRef.current =
+                      supabase && supabaseSession ? 'supabase' : 'member-cookie';
+                    adminTokenRef.current = null;
+                    memberTokenRef.current = token;
+                    profileRoleRef.current = 'member';
+                    dailyQuizLoadedKeyRef.current = null;
+                    dailyQuizInFlightRef.current = null;
+                    setAdminToken(null);
+                    setMemberToken(token);
+                    setSessionUser(user);
+                    setProfile(upgradedProfile);
+                    setEditingName(upgradedProfile.full_name ?? '');
+                    void saveOfflineSession({
+                      user,
+                      profile: upgradedProfile,
+                      authSource:
+                        supabase && supabaseSession
+                          ? 'supabase'
+                          : 'member-cookie',
+                      savedAt: new Date().toISOString(),
+                    });
+                    if (supabase && supabaseSession) {
+                      await supabase.auth
+                        .setSession({
+                          access_token: supabaseSession.access_token,
+                          refresh_token: supabaseSession.refresh_token,
+                        })
+                        .catch(() => undefined);
+                    }
+                    await loadGamification();
+                    await loadDailyQuiz({ force: true });
+                    showToast(
+                      'تمت ترقية حسابك بنجاح ونقل جميع نقاطك وتقدمك!'
+                    );
+                  }}
+                />
+              )}
 
               <PointsAndReferralCard
                 summary={gamification}
@@ -3948,7 +4065,7 @@ export default function App() {
                 </div>
               </div>
 
-              {!isPasscodeAdmin && (
+              {!isPasscodeAdmin && !isGuest && (
                 <form
                   onSubmit={handleUpdateName}
                   className="rounded-[18px] border border-[#202c26] bg-[#101613] p-4 space-y-3"
