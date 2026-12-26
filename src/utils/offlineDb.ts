@@ -483,6 +483,92 @@ export async function getQuranCachedPageCount(): Promise<number> {
   });
 }
 
+export async function buildQuranMetaFromCachedPages(): Promise<QuranMetaPayload | null> {
+  const allPages = await loadAllQuranPagesFromIdb();
+  if (allPages.length === 0) return null;
+
+  const surahsMap = new Map<number, QuranSurahMeta>();
+  const surahAyahCounts = new Map<number, number>();
+  const juzMap = new Map<number, { number: number; name: string; surah: number; ayah: number }>();
+  const hizbMap = new Map<
+    number,
+    {
+      number: number;
+      hizb: number;
+      quarterIndex: number;
+      surah: number;
+      ayah: number;
+    }
+  >();
+  let totalAyahs = 0;
+
+  for (const p of allPages) {
+    for (const s of p.surahsInSegment || []) {
+      if (!surahsMap.has(s.number)) {
+        surahsMap.set(s.number, {
+          number: s.number,
+          name: s.name,
+          englishName: s.englishName || `Surah ${s.number}`,
+          englishNameTranslation: s.englishNameTranslation || '',
+          numberOfAyahs: s.numberOfAyahs || 0,
+          revelationType: s.revelationType || 'Meccan',
+        });
+      }
+    }
+    for (const a of p.ayahs || []) {
+      totalAyahs += 1;
+      surahAyahCounts.set(
+        a.surahNumber,
+        Math.max(surahAyahCounts.get(a.surahNumber) || 0, a.numberInSurah)
+      );
+      if (!surahsMap.has(a.surahNumber)) {
+        surahsMap.set(a.surahNumber, {
+          number: a.surahNumber,
+          name: a.surahName,
+          englishName: a.surahEnglishName || `Surah ${a.surahNumber}`,
+          englishNameTranslation: '',
+          numberOfAyahs: a.numberInSurah,
+          revelationType: a.revelationType || 'Meccan',
+        });
+      }
+      if (!juzMap.has(a.juz)) {
+        juzMap.set(a.juz, {
+          number: a.juz,
+          name: `الجزء ${a.juz}`,
+          surah: a.surahNumber,
+          ayah: a.numberInSurah,
+        });
+      }
+      if (!hizbMap.has(a.hizbQuarter)) {
+        hizbMap.set(a.hizbQuarter, {
+          number: a.hizbQuarter,
+          hizb: Math.ceil(a.hizbQuarter / 4),
+          quarterIndex: ((a.hizbQuarter - 1) % 4) + 1,
+          surah: a.surahNumber,
+          ayah: a.numberInSurah,
+        });
+      }
+    }
+  }
+
+  const surahs = Array.from(surahsMap.values())
+    .sort((a, b) => a.number - b.number)
+    .map((s) => ({
+      ...s,
+      numberOfAyahs: s.numberOfAyahs || surahAyahCounts.get(s.number) || 0,
+    }));
+
+  if (surahs.length === 0) return null;
+
+  return {
+    surahs,
+    juzs: Array.from(juzMap.values()).sort((a, b) => a.number - b.number),
+    hizbQuarters: Array.from(hizbMap.values()).sort((a, b) => a.number - b.number),
+    totalPages: 604,
+    totalAyahs,
+  };
+}
+
 export async function readOfflineQuranSegment(
   mode: QuranReaderMode,
   value: number

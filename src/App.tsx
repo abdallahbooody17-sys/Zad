@@ -49,8 +49,11 @@ import { PrayerAndDateBanner } from './components/PrayerAndDateBanner';
 import { PWAInstallButton } from './components/PWAInstallButton';
 import { HomeBrandFooter } from './components/HomeBrandFooter';
 import { OnboardingTourModal } from './components/OnboardingTourModal';
+import { OpenInExternalBrowserBanner } from './components/OpenInExternalBrowserBanner';
+import { PushPermissionPromptModal } from './components/PushPermissionPromptModal';
 import { WelcomeModal } from './components/WelcomeModal';
 import type { QuranSectionView } from './components/quran/QuranSection';
+import { startFullQuranOfflineDownload } from './utils/quranOfflineDownload';
 
 const AdminDashboard = lazy(() =>
   import('./components/AdminDashboard').then((m) => ({
@@ -234,6 +237,8 @@ function getLibraryCategoryMeta(cat: ContentCategory): {
   }
 }
 
+const PUSH_PROMPT_DISMISSED_KEY = 'zad_push_prompt_dismissed_v1';
+
 export default function App() {
   const [sessionUser, setSessionUser] = useState<{
     id: string;
@@ -280,6 +285,7 @@ export default function App() {
   const [loading, setLoading] = useState(true);
   const [toast, setToast] = useState<string | null>(null);
   const [showWelcomeModal, setShowWelcomeModal] = useState(false);
+  const [showPushPromptModal, setShowPushPromptModal] = useState(false);
   const [showNotificationSettings, setShowNotificationSettings] =
     useState(false);
   const [quranInitialJump, setQuranInitialJump] = useState<{
@@ -362,7 +368,9 @@ export default function App() {
     userId: sessionUser?.id ?? null,
     getAuthHeaders: getUserAuthHeaders,
     showWelcomeModal,
-    isModalBlocked: Boolean(selectedPost || pendingAvatarFile),
+    isModalBlocked: Boolean(
+      selectedPost || pendingAvatarFile || showPushPromptModal
+    ),
   });
 
   const isGuest = profile?.role === 'guest';
@@ -393,6 +401,71 @@ export default function App() {
   useEffect(() => {
     return initNotificationSoundUnlock();
   }, []);
+
+  // Warm the full 604-page Quran & Uthmani fonts into IndexedDB/Cache Storage in the background
+  useEffect(() => {
+    const triggerWarmup = () => {
+      if (typeof navigator !== 'undefined' && !navigator.onLine) return;
+      void startFullQuranOfflineDownload({ silentIfOffline: true });
+    };
+    const timer = window.setTimeout(triggerWarmup, 3500);
+    window.addEventListener('online', triggerWarmup);
+    return () => {
+      window.clearTimeout(timer);
+      window.removeEventListener('online', triggerWarmup);
+    };
+  }, []);
+
+  const dismissPushPrompt = useCallback(() => {
+    try {
+      window.localStorage.setItem(PUSH_PROMPT_DISMISSED_KEY, '1');
+    } catch {
+      // Ignore localStorage write errors
+    }
+    setShowPushPromptModal(false);
+  }, []);
+
+  useEffect(() => {
+    if (!sessionUser || loading) return;
+    if (
+      showWelcomeModal ||
+      onboarding.isOpen ||
+      selectedPost ||
+      pendingAvatarFile ||
+      showNotificationSettings
+    ) {
+      return;
+    }
+    if (webPush.loading || webPush.isSubscribed) return;
+    if (webPush.permission !== 'default') return;
+    if (!webPush.supported && !webPush.isIOSNeedsInstall) return;
+
+    let dismissed = false;
+    try {
+      dismissed = window.localStorage.getItem(PUSH_PROMPT_DISMISSED_KEY) === '1';
+    } catch {
+      dismissed = false;
+    }
+    if (dismissed) return;
+
+    const timer = window.setTimeout(() => {
+      setShowPushPromptModal(true);
+    }, 2200);
+    return () => window.clearTimeout(timer);
+  }, [
+    sessionUser,
+    loading,
+    showWelcomeModal,
+    onboarding.isOpen,
+    selectedPost,
+    pendingAvatarFile,
+    showNotificationSettings,
+    webPush.loading,
+    webPush.isSubscribed,
+    webPush.permission,
+    webPush.supported,
+    webPush.isIOSNeedsInstall,
+  ]);
 
   const refreshContinueReading = useCallback((userKey: string) => {
     setLastPostRead(getLastPostReading(userKey));
@@ -2754,73 +2827,76 @@ export default function App() {
 
   if (!sessionUser) {
     return (
-      <AuthScreen
-        onMemberAuthenticated={async (
-          user,
-          loadedProfile,
-          token,
-          supabaseSession,
-          referralMessage
-        ) => {
-          explicitSignOutRef.current = false;
-          authSourceRef.current =
-            supabase && supabaseSession ? 'supabase' : 'member-cookie';
-          adminTokenRef.current = null;
-          memberTokenRef.current = token ?? null;
-          profileRoleRef.current = loadedProfile?.role;
-          dailyQuizLoadedKeyRef.current = null;
-          dailyQuizInFlightRef.current = null;
-          setAdminToken(null);
-          setMemberToken(token ?? null);
-          setSessionUser(user);
-          setProfile(loadedProfile);
-          setEditingName(loadedProfile?.full_name ?? '');
-          void saveOfflineSession({
+      <>
+        <OpenInExternalBrowserBanner onNotifyToast={showToast} />
+        <AuthScreen
+          onMemberAuthenticated={async (
             user,
-            profile: loadedProfile,
-            authSource: supabase && supabaseSession ? 'supabase' : 'member-cookie',
-            savedAt: new Date().toISOString(),
-          });
-          if (supabase && supabaseSession) {
-            await supabase.auth
-              .setSession({
-                access_token: supabaseSession.access_token,
-                refresh_token: supabaseSession.refresh_token,
-              })
-              .catch(() => undefined);
-          }
-          await loadContent(null);
-          setTab('الرئيسية');
-          setShowWelcomeModal(true);
-          if (referralMessage) {
-            showToast(referralMessage);
-          }
-        }}
-        onGuestAuthenticated={async (user, guestProfile, guestToken) => {
-          explicitSignOutRef.current = false;
-          authSourceRef.current = 'guest-cookie';
-          adminTokenRef.current = null;
-          memberTokenRef.current = guestToken;
-          profileRoleRef.current = 'guest';
-          dailyQuizLoadedKeyRef.current = null;
-          dailyQuizInFlightRef.current = null;
-          setAdminToken(null);
-          setMemberToken(guestToken);
-          setSessionUser(user);
-          setProfile(guestProfile);
-          setEditingName(guestProfile.full_name ?? 'زائر');
-          void saveOfflineSession({
-            user,
-            profile: guestProfile,
-            authSource: 'guest-cookie',
-            savedAt: new Date().toISOString(),
-          });
-          await loadContent(null);
-          setTab('الرئيسية');
-          showToast('مرحباً بك كزائر! تُحفظ نقاطك وتقدمك تلقائياً على حسابك.');
-        }}
-        onAdminAuthenticated={handleAdminPasscodeAuthenticated}
-      />
+            loadedProfile,
+            token,
+            supabaseSession,
+            referralMessage
+          ) => {
+            explicitSignOutRef.current = false;
+            authSourceRef.current =
+              supabase && supabaseSession ? 'supabase' : 'member-cookie';
+            adminTokenRef.current = null;
+            memberTokenRef.current = token ?? null;
+            profileRoleRef.current = loadedProfile?.role;
+            dailyQuizLoadedKeyRef.current = null;
+            dailyQuizInFlightRef.current = null;
+            setAdminToken(null);
+            setMemberToken(token ?? null);
+            setSessionUser(user);
+            setProfile(loadedProfile);
+            setEditingName(loadedProfile?.full_name ?? '');
+            void saveOfflineSession({
+              user,
+              profile: loadedProfile,
+              authSource: supabase && supabaseSession ? 'supabase' : 'member-cookie',
+              savedAt: new Date().toISOString(),
+            });
+            if (supabase && supabaseSession) {
+              await supabase.auth
+                .setSession({
+                  access_token: supabaseSession.access_token,
+                  refresh_token: supabaseSession.refresh_token,
+                })
+                .catch(() => undefined);
+            }
+            await loadContent(null);
+            setTab('الرئيسية');
+            setShowWelcomeModal(true);
+            if (referralMessage) {
+              showToast(referralMessage);
+            }
+          }}
+          onGuestAuthenticated={async (user, guestProfile, guestToken) => {
+            explicitSignOutRef.current = false;
+            authSourceRef.current = 'guest-cookie';
+            adminTokenRef.current = null;
+            memberTokenRef.current = guestToken;
+            profileRoleRef.current = 'guest';
+            dailyQuizLoadedKeyRef.current = null;
+            dailyQuizInFlightRef.current = null;
+            setAdminToken(null);
+            setMemberToken(guestToken);
+            setSessionUser(user);
+            setProfile(guestProfile);
+            setEditingName(guestProfile.full_name ?? 'زائر');
+            void saveOfflineSession({
+              user,
+              profile: guestProfile,
+              authSource: 'guest-cookie',
+              savedAt: new Date().toISOString(),
+            });
+            await loadContent(null);
+            setTab('الرئيسية');
+            showToast('مرحباً بك كزائر! تُحفظ نقاطك وتقدمك تلقائياً على حسابك.');
+          }}
+          onAdminAuthenticated={handleAdminPasscodeAuthenticated}
+        />
+      </>
     );
   }
 
@@ -2951,6 +3027,7 @@ export default function App() {
           </div>
         </header>
 
+        <OpenInExternalBrowserBanner onNotifyToast={showToast} />
         <OfflineIndicator />
 
         <div className="px-4 pt-4 space-y-5">
@@ -4394,6 +4471,16 @@ export default function App() {
             setShowNotificationSettings(false);
             setTab('الرئيسية');
           }}
+        />
+
+        <PushPermissionPromptModal
+          open={showPushPromptModal}
+          supported={webPush.supported}
+          isIOSNeedsInstall={webPush.isIOSNeedsInstall}
+          permission={webPush.permission}
+          busy={webPush.busy}
+          onEnable={handleEnablePushWithPoints}
+          onDismiss={dismissPushPrompt}
         />
 
         <OnboardingTourModal

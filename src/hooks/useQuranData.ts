@@ -11,18 +11,21 @@ import {
   type QuranUserSettings,
 } from '../types';
 import {
-  getQuranCachedPageCount,
+  buildQuranMetaFromCachedPages,
   loadQuranMetaFromIdb,
-  loadQuranPageFromIdb,
   loadQuranUserSnapshotFromIdb,
   locateOfflineQuranPage,
   readOfflineQuranSegment,
   saveQuranMetaToIdb,
   saveQuranPageToIdb,
-  saveQuranPagesBatchToIdb,
   saveQuranUserSnapshotToIdb,
-  type OfflineQuranPageRecord,
 } from '../utils/offlineDb';
+import {
+  getQuranOfflineState,
+  startFullQuranOfflineDownload,
+  subscribeQuranOfflineState,
+  type QuranOfflineState,
+} from '../utils/quranOfflineDownload';
 import {
   enqueueOfflineMutation,
   handleLocalBookmarkMutation,
@@ -54,49 +57,6 @@ interface LocalQuranUserState {
 
 const META_STORAGE_KEY = 'zad_quran_meta_v1';
 
-let offlineBundleSyncPromise: Promise<void> | null = null;
-
-async function ensureFullQuranCachedOffline(
-  onMetaLoaded?: (meta: QuranMetaPayload) => void
-): Promise<void> {
-  if (typeof navigator !== 'undefined' && !navigator.onLine) return;
-  if (offlineBundleSyncPromise) return offlineBundleSyncPromise;
-
-  offlineBundleSyncPromise = (async () => {
-    try {
-      const count = await getQuranCachedPageCount();
-      if (count >= 604) return;
-
-      const res = await fetch('/api/quran/offline-bundle', {
-        credentials: 'same-origin',
-      });
-      if (!res.ok) return;
-      const bundle = (await res.json()) as {
-        meta?: QuranMetaPayload;
-        pages?: OfflineQuranPageRecord[];
-      };
-      if (bundle.meta) {
-        await saveQuranMetaToIdb(bundle.meta);
-        try {
-          localStorage.setItem(META_STORAGE_KEY, JSON.stringify(bundle.meta));
-        } catch {
-          // Ignore quota errors
-        }
-        onMetaLoaded?.(bundle.meta);
-      }
-      if (Array.isArray(bundle.pages) && bundle.pages.length > 0) {
-        await saveQuranPagesBatchToIdb(bundle.pages);
-      }
-    } catch {
-      // Retry on next online session
-    } finally {
-      offlineBundleSyncPromise = null;
-    }
-  })();
-
-  return offlineBundleSyncPromise;
-}
-
 function ayahKey(surahNumber: number, ayahNumber: number): string {
   return `${surahNumber}:${ayahNumber}`;
 }
@@ -122,6 +82,9 @@ export function useQuranData(
   });
   const [metaLoading, setMetaLoading] = useState(!meta);
   const [metaError, setMetaError] = useState<string | null>(null);
+  const [offlineState, setOfflineState] = useState<QuranOfflineState>(() =>
+    getQuranOfflineState()
+  );
 
   const [userState, setUserState] = useState<LocalQuranUserState>(() => {
     try {
@@ -175,7 +138,8 @@ export function useQuranData(
     let active = true;
     void (async () => {
       if (!metaRef.current) {
-        const idbMeta = await loadQuranMetaFromIdb();
+        const idbMeta =
+          (await loadQuranMetaFromIdb()) || (await buildQuranMetaFromCachedPages());
         if (active && idbMeta) {
           setMeta(idbMeta);
           setMetaLoading(false);
@@ -207,13 +171,20 @@ export function useQuranData(
     setMetaLoading(true);
     setMetaError(null);
     try {
-      const idbMeta = await loadQuranMetaFromIdb();
+      const idbMeta =
+        (await loadQuranMetaFromIdb()) || (await buildQuranMetaFromCachedPages());
       if (idbMeta) {
         setMeta(idbMeta);
         setMetaLoading(false);
         if (typeof navigator !== 'undefined' && !navigator.onLine) {
           return;
         }
+      }
+
+      if (typeof navigator !== 'undefined' && !navigator.onLine) {
+        throw new Error(
+          'أنت غير متصل بالإنترنت حاليًا ولم تُحمَّل بيانات المصحف على هذا الجهاز بعد. اتصل بالإنترنت مرة واحدة لتنزيل المصحف كاملًا.'
+        );
       }
 
       const res = await fetch('/api/quran/meta', {
@@ -233,7 +204,8 @@ export function useQuranData(
       }
     } catch (err: unknown) {
       if (!metaRef.current) {
-        const idbMeta = await loadQuranMetaFromIdb();
+        const idbMeta =
+          (await loadQuranMetaFromIdb()) || (await buildQuranMetaFromCachedPages());
         if (idbMeta) {
           setMeta(idbMeta);
         } else {
@@ -306,17 +278,27 @@ export function useQuranData(
     void loadUserData();
   }, [loadUserData]);
 
-  // Background-cache the entire 604-page Mushaf into IndexedDB once when online
-  useEffect(() => {
-    void ensureFullQuranCachedOffline((loadedMeta) => {
-      setMeta((prev) => prev || loadedMeta);
-      setMetaLoading(false);
-    });
-    const onOnline = () => {
-      void ensureFullQuranCachedOffline((loadedMeta) => {
-        setMeta((prev) => prev || loadedMeta);
-        setMetaLoading(false);
+  const startOfflineDownload = useCallback(
+    async (silentIfOffline = false) => {
+      const next = await startFullQuranOfflineDownload({
+        silentIfOffline,
+        onMetaLoaded: (loadedMeta) => {
+          setMeta((prev) => prev || loadedMeta);
+          setMetaLoading(false);
+          setMetaError(null);
+        },
       });
+      return next;
+    },
+    []
+  );
+
+  // Subscribe to shared offline download state & auto-resume chunked caching when online
+  useEffect(() => {
+    const unsubscribe = subscribeQuranOfflineState(setOfflineState);
+    void startOfflineDownload(true);
+    const onOnline = () => {
+      void startOfflineDownload(true);
     };
     const onSyncDone = () => {
       void loadUserData();
@@ -324,10 +306,11 @@ export function useQuranData(
     window.addEventListener('online', onOnline);
     window.addEventListener('zad-sync-complete', onSyncDone);
     return () => {
+      unsubscribe();
       window.removeEventListener('online', onOnline);
       window.removeEventListener('zad-sync-complete', onSyncDone);
     };
-  }, [loadUserData]);
+  }, [loadUserData, startOfflineDownload]);
 
   const readSegment = useCallback(
     async (
@@ -995,5 +978,7 @@ export function useQuranData(
     removeBookmark,
     toggleFavoriteAyah,
     updateSettings,
+    offlineState,
+    startOfflineDownload,
   };
 }

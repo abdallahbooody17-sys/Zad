@@ -2,7 +2,9 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Bookmark,
   BookOpen,
+  CheckCircle2,
   ChevronRight,
+  Download,
   Headphones,
   LoaderCircle,
   Search,
@@ -418,14 +420,43 @@ export function QuranSection({
         </div>
       ) : quran.metaError && !quran.meta ? (
         <div className="rounded-[20px] border border-[#543034] bg-[#1c1113] p-5 text-center space-y-3">
-          <p className="text-[14px] text-[#eba0a0]">{quran.metaError}</p>
-          <button
-            type="button"
-            onClick={() => void quran.reloadMeta()}
-            className="min-h-[48px] px-6 rounded-[14px] bg-[#2a2315] border border-[#c9ad72] text-[#f0d89d] text-[14px] font-bold"
-          >
-            إعادة التحميل
-          </button>
+          <p className="text-[14px] text-[#eba0a0] leading-[1.8]">
+            {quran.metaError}
+          </p>
+          {quran.offlineState.status === 'downloading' && (
+            <div className="space-y-2 text-right">
+              <div className="flex items-center justify-between text-[12px] text-[#d9e5dd]">
+                <span>جاري تنزيل المصحف...</span>
+                <span className="tabular-nums font-bold text-[#55c69a]">
+                  {toArabicDigits(quran.offlineState.percent)}%
+                </span>
+              </div>
+              <div className="h-2 rounded-full bg-[#151e19] overflow-hidden">
+                <div
+                  className="h-full bg-gradient-to-l from-[#247656] to-[#55c69a] transition-all duration-300"
+                  style={{ width: `${Math.max(3, quran.offlineState.percent)}%` }}
+                />
+              </div>
+            </div>
+          )}
+          <div className="flex flex-wrap items-center justify-center gap-2">
+            <button
+              type="button"
+              onClick={() => void quran.reloadMeta()}
+              className="min-h-[46px] px-5 rounded-[14px] bg-[#2a2315] border border-[#c9ad72] text-[#f0d89d] text-[13px] font-bold"
+            >
+              إعادة المحاولة
+            </button>
+            <button
+              type="button"
+              disabled={quran.offlineState.status === 'downloading'}
+              onClick={() => void quran.startOfflineDownload(false)}
+              className="min-h-[46px] px-5 rounded-[14px] bg-gradient-to-l from-[#247656] to-[#3ca77a] text-white text-[13px] font-bold flex items-center gap-1.5 disabled:opacity-60"
+            >
+              <Download size={15} />
+              <span>تنزيل المصحف كاملًا</span>
+            </button>
+          </div>
         </div>
       ) : (
         quran.meta && (
@@ -460,6 +491,73 @@ export function QuranSection({
                     </span>
                   </button>
                 </div>
+
+                {/* Offline Full Mushaf Storage & Progress Card */}
+                {quran.offlineState.status === 'complete' ? (
+                  <div className="rounded-[16px] border border-[#244233] bg-[#0e1813] px-3.5 py-2.5 flex items-center justify-between gap-2 text-[12px] text-[#a7dec0]">
+                    <span className="flex items-center gap-2 font-semibold">
+                      <CheckCircle2 size={15} className="text-[#55c69a] shrink-0" />
+                      <span>المصحف محفوظ بالكامل للقراءة دون إنترنت</span>
+                    </span>
+                    <span className="text-[11px] text-[#83b89b] tabular-nums shrink-0">
+                      ٦٠٤ / ٦٠٤
+                    </span>
+                  </div>
+                ) : (
+                  <div className="rounded-[18px] border border-[#2b3f34] bg-[#0e1612] p-3.5 space-y-2.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="min-w-0">
+                        <b className="block text-[13px] font-bold text-[#f0d89d]">
+                          {quran.offlineState.status === 'downloading'
+                            ? 'جاري تنزيل المصحف للقراءة دون إنترنت...'
+                            : 'تحميل المصحف للعمل دون إنترنت'}
+                        </b>
+                        <small className="block text-[11px] text-[#9eb0a5] tabular-nums">
+                          {toArabicDigits(quran.offlineState.cachedPages)} / ٦٠٤ صفحة
+                          {quran.offlineState.completedJuz > 0
+                            ? ` • ${toArabicDigits(quran.offlineState.completedJuz)} / ٣٠ جزءًا`
+                            : ''}
+                        </small>
+                      </div>
+                      {quran.offlineState.status === 'downloading' ? (
+                        <span className="text-[13px] font-bold text-[#55c69a] tabular-nums shrink-0">
+                          {toArabicDigits(quran.offlineState.percent)}%
+                        </span>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => void quran.startOfflineDownload(false)}
+                          className="min-h-[40px] px-3.5 rounded-[11px] bg-gradient-to-l from-[#247656] to-[#3ca77a] text-white text-[12px] font-bold flex items-center gap-1.5 shrink-0 active:scale-[0.98]"
+                        >
+                          <Download size={14} />
+                          <span>
+                            {quran.offlineState.cachedPages > 0
+                              ? 'استكمال التنزيل'
+                              : 'تنزيل الكل'}
+                          </span>
+                        </button>
+                      )}
+                    </div>
+
+                    {(quran.offlineState.status === 'downloading' ||
+                      quran.offlineState.cachedPages > 0) && (
+                      <div className="h-2 rounded-full bg-[#15201a] overflow-hidden">
+                        <div
+                          className="h-full bg-gradient-to-l from-[#247656] to-[#55c69a] transition-all duration-300"
+                          style={{
+                            width: `${Math.max(2, quran.offlineState.percent)}%`,
+                          }}
+                        />
+                      </div>
+                    )}
+
+                    {quran.offlineState.error && (
+                      <p className="text-[11px] leading-[1.6] text-[#eba0a0]">
+                        {quran.offlineState.error}
+                      </p>
+                    )}
+                  </div>
+                )}
 
                 {/* 2. 4 Big Cards (2×2 Grid) */}
                 <div className="grid grid-cols-2 gap-3.5">
