@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
   CalendarDays,
+  Check,
   ChevronDown,
   Clock,
   LoaderCircle,
@@ -11,12 +12,85 @@ import {
   Search,
   X,
 } from 'lucide-react';
+import type { PrayerNameKey } from '../types';
 import {
   PRAYER_LABELS,
   PRAYER_ORDER,
   usePrayerTimes,
 } from '../hooks/usePrayerTimes';
 import { toArabicDigits } from './quran/QuranUtils';
+
+const OBLIGATORY_PRAYERS: ReadonlySet<PrayerNameKey> = new Set([
+  'Fajr',
+  'Dhuhr',
+  'Asr',
+  'Maghrib',
+  'Isha',
+]);
+
+const PRAYER_DONE_STORAGE_PREFIX = 'zad_prayer_completed_v1';
+
+function getPrayerDateKey(isoDate?: string, timeZone?: string): string {
+  if (isoDate && /^\d{4}-\d{2}-\d{2}$/.test(isoDate)) {
+    return isoDate;
+  }
+  try {
+    const parts = new Intl.DateTimeFormat('en-CA', {
+      timeZone: timeZone || undefined,
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+    }).formatToParts(new Date());
+    const y = parts.find((p) => p.type === 'year')?.value || '2026';
+    const m = parts.find((p) => p.type === 'month')?.value || '01';
+    const d = parts.find((p) => p.type === 'day')?.value || '01';
+    return `${y}-${m}-${d}`;
+  } catch {
+    return new Date().toISOString().slice(0, 10);
+  }
+}
+
+function getPrayerDoneStorageKey(userId: string, dateKey: string): string {
+  return `${PRAYER_DONE_STORAGE_PREFIX}_${userId || 'guest'}_${dateKey}`;
+}
+
+function loadCompletedPrayers(
+  userId: string,
+  dateKey: string
+): Partial<Record<PrayerNameKey, boolean>> {
+  try {
+    const raw = window.localStorage.getItem(
+      getPrayerDoneStorageKey(userId, dateKey)
+    );
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== 'object') return {};
+    const result: Partial<Record<PrayerNameKey, boolean>> = {};
+    for (const key of OBLIGATORY_PRAYERS) {
+      if ((parsed as Record<string, unknown>)[key] === true) {
+        result[key] = true;
+      }
+    }
+    return result;
+  } catch {
+    return {};
+  }
+}
+
+function saveCompletedPrayers(
+  userId: string,
+  dateKey: string,
+  state: Partial<Record<PrayerNameKey, boolean>>
+): void {
+  try {
+    window.localStorage.setItem(
+      getPrayerDoneStorageKey(userId, dateKey),
+      JSON.stringify(state)
+    );
+  } catch {
+    // Ignore storage errors
+  }
+}
 
 function format12HourArabic(hhmm: string): string {
   const [hStr, mStr] = hhmm.split(':');
@@ -30,16 +104,46 @@ function format12HourArabic(hhmm: string): string {
 }
 
 interface PrayerAndDateBannerProps {
+  userId?: string | null;
   onNotifyToast: (msg: string) => void;
   refreshSignal?: number;
 }
 
 export function PrayerAndDateBanner({
+  userId,
   onNotifyToast,
 }: PrayerAndDateBannerProps) {
   const prayer = usePrayerTimes();
   const [cityModalOpen, setCityModalOpen] = useState(false);
   const [citySearch, setCitySearch] = useState('');
+
+  const effectiveUserId = userId || 'guest';
+  const data = prayer.data;
+  const next = prayer.nextPrayer;
+  const prayerDateKey = getPrayerDateKey(data?.isoDate, data?.timezone);
+
+  const [completedPrayers, setCompletedPrayers] = useState<
+    Partial<Record<PrayerNameKey, boolean>>
+  >(() => loadCompletedPrayers(effectiveUserId, prayerDateKey));
+
+  useEffect(() => {
+    setCompletedPrayers(loadCompletedPrayers(effectiveUserId, prayerDateKey));
+  }, [effectiveUserId, prayerDateKey]);
+
+  const togglePrayerCompleted = (key: PrayerNameKey) => {
+    if (!OBLIGATORY_PRAYERS.has(key)) return;
+    setCompletedPrayers((prev) => {
+      const updated: Partial<Record<PrayerNameKey, boolean>> = {
+        ...prev,
+        [key]: !prev[key],
+      };
+      if (!updated[key]) {
+        delete updated[key];
+      }
+      saveCompletedPrayers(effectiveUserId, prayerDateKey, updated);
+      return updated;
+    });
+  };
 
   useEffect(() => {
     if (!cityModalOpen) return;
@@ -67,20 +171,17 @@ export function PrayerAndDateBanner({
     onNotifyToast(res.message);
   }
 
-  const data = prayer.data;
-  const next = prayer.nextPrayer;
-
   return (
     <section
       aria-label="التاريخ ومواقيت الصلاة"
-      className="rounded-[22px] border border-[#2c3a31] bg-gradient-to-b from-[#111814] via-[#0d1310] to-[#0a0f0c] p-3.5 space-y-3 shadow-[0_12px_30px_rgba(0,0,0,0.38)]"
+      className="rounded-[20px] border border-[#2c3a31] bg-gradient-to-b from-[#111814] via-[#0d1310] to-[#0a0f0c] p-2.5 sm:p-3 space-y-2 shadow-[0_12px_30px_rgba(0,0,0,0.38)]"
     >
       {/* 1. Compact Hijri + Gregorian Date & Location Header */}
-      <div className="flex items-start justify-between gap-2 pb-2.5 border-b border-white/[0.07]">
+      <div className="flex items-start justify-between gap-2 pb-2 border-b border-white/[0.07]">
         <div className="min-w-0 space-y-0.5">
           <div className="flex items-center gap-1.5 text-[#c9ad72]">
-            <CalendarDays size={14} className="shrink-0" />
-            <span className="text-[12px] font-bold text-[#f4ead5] truncate">
+            <CalendarDays size={13} className="shrink-0" />
+            <span className="text-[11.5px] font-bold text-[#f4ead5] truncate">
               {data
                 ? `${data.hijri.weekdayAr}، ${toArabicDigits(data.hijri.day)} ${
                     data.hijri.monthAr
@@ -89,7 +190,7 @@ export function PrayerAndDateBanner({
             </span>
           </div>
           {data && (
-            <p className="text-[10px] text-[#8da095] pr-5 tabular-nums">
+            <p className="text-[9.5px] text-[#8da095] pr-[19px] tabular-nums">
               {toArabicDigits(data.gregorian.formatted)}
             </p>
           )}
@@ -99,13 +200,13 @@ export function PrayerAndDateBanner({
           <button
             type="button"
             onClick={() => setCityModalOpen(true)}
-            className="min-h-[34px] px-2.5 rounded-[10px] border border-[#25352c] bg-[#131b17] hover:border-[#c9ad72]/60 text-[10px] font-semibold text-[#d9e4dc] flex items-center gap-1 max-w-[140px]"
+            className="min-h-[30px] px-2 rounded-[9px] border border-[#25352c] bg-[#131b17] hover:border-[#c9ad72]/60 text-[9.5px] font-semibold text-[#d9e4dc] flex items-center gap-1 max-w-[132px]"
           >
-            <MapPin size={12} className="text-[#c9ad72] shrink-0" />
+            <MapPin size={11} className="text-[#c9ad72] shrink-0" />
             <span className="truncate">
               {data?.cityName || prayer.location.cityName}
             </span>
-            <ChevronDown size={12} className="text-[#7e9186] shrink-0" />
+            <ChevronDown size={11} className="text-[#7e9186] shrink-0" />
           </button>
 
           <button
@@ -114,12 +215,12 @@ export function PrayerAndDateBanner({
             onClick={() => void handleUseGps()}
             title="تحديد موقعي الحالي"
             aria-label="تحديد موقعي الحالي"
-            className="min-w-[34px] min-h-[34px] rounded-[10px] border border-[#263f32] bg-[#13221b] text-[#55c69a] grid place-items-center"
+            className="min-w-[30px] min-h-[30px] rounded-[9px] border border-[#263f32] bg-[#13221b] text-[#55c69a] grid place-items-center"
           >
             {prayer.locatingGps ? (
-              <LoaderCircle size={13} className="animate-spin" />
+              <LoaderCircle size={12} className="animate-spin" />
             ) : (
-              <LocateFixed size={13} />
+              <LocateFixed size={12} />
             )}
           </button>
         </div>
@@ -127,28 +228,28 @@ export function PrayerAndDateBanner({
 
       {/* 2. Next Prayer Highlight + Live Countdown */}
       {data && next && (
-        <div className="rounded-[14px] border border-[#3a5547] bg-gradient-to-l from-[#142c21] to-[#101914] px-3 py-2 flex items-center justify-between gap-2">
+        <div className="rounded-[12px] border border-[#3a5547] bg-gradient-to-l from-[#142c21] to-[#101914] px-2.5 py-1.5 flex items-center justify-between gap-2">
           <div className="flex items-center gap-2 min-w-0">
-            <span className="w-7 h-7 rounded-[9px] bg-[#1b3f2f] text-[#55c69a] grid place-items-center shrink-0">
-              <Clock size={14} />
+            <span className="w-6 h-6 rounded-[8px] bg-[#1b3f2f] text-[#55c69a] grid place-items-center shrink-0">
+              <Clock size={12.5} />
             </span>
             <div className="min-w-0">
-              <span className="block text-[10px] text-[#9ec4b0]">
+              <span className="block text-[9.5px] text-[#9ec4b0] leading-tight">
                 الصلاة القادمة {next.isTomorrow ? '(غداً)' : ''}
               </span>
-              <b className="block text-[12px] font-bold text-[#f4ead5]">
+              <b className="block text-[11.5px] font-bold text-[#f4ead5] leading-snug">
                 {next.label} • {format12HourArabic(next.timeHHMM)}
               </b>
             </div>
           </div>
 
           <div className="text-left shrink-0">
-            <span className="block text-[9px] text-[#c9ad72] font-semibold">
+            <span className="block text-[8.5px] text-[#c9ad72] font-semibold leading-tight">
               متبقي
             </span>
             <b
               dir="ltr"
-              className="block text-[14px] font-bold text-[#83d2a7] tabular-nums tracking-wide"
+              className="block text-[13px] font-bold text-[#83d2a7] tabular-nums tracking-wide leading-snug"
             >
               {toArabicDigits(next.formattedCountdown)}
             </b>
@@ -158,21 +259,21 @@ export function PrayerAndDateBanner({
 
       {/* 3. Prayer Times Compact Grid (Fajr -> Isha) */}
       {prayer.loading && !data ? (
-        <div className="py-5 flex items-center justify-center gap-2 text-[#55c69a]">
-          <LoaderCircle size={18} className="animate-spin" />
-          <span className="text-[11px] text-[#95a69c]">
+        <div className="py-4 flex items-center justify-center gap-2 text-[#55c69a]">
+          <LoaderCircle size={16} className="animate-spin" />
+          <span className="text-[10.5px] text-[#95a69c]">
             جاري جلب مواقيت الصلاة الدقيقة...
           </span>
         </div>
       ) : prayer.error && !data ? (
-        <div className="rounded-[12px] border border-[#4e2d30] bg-[#1d1214] p-3 flex items-center justify-between gap-2">
-          <span className="text-[11px] text-[#eba0a0]">{prayer.error}</span>
+        <div className="rounded-[11px] border border-[#4e2d30] bg-[#1d1214] p-2.5 flex items-center justify-between gap-2">
+          <span className="text-[10.5px] text-[#eba0a0]">{prayer.error}</span>
           <button
             type="button"
             onClick={() => void prayer.refresh()}
-            className="min-h-[34px] px-2.5 rounded-[9px] border border-[#c9ad72]/60 text-[11px] font-semibold text-[#f0d89d] flex items-center gap-1 shrink-0"
+            className="min-h-[30px] px-2 rounded-[8px] border border-[#c9ad72]/60 text-[10.5px] font-semibold text-[#f0d89d] flex items-center gap-1 shrink-0"
           >
-            <RefreshCw size={12} />
+            <RefreshCw size={11} />
             <span>تحديث</span>
           </button>
         </div>
@@ -181,24 +282,52 @@ export function PrayerAndDateBanner({
           <div className="grid grid-cols-3 gap-1.5">
             {PRAYER_ORDER.map((key) => {
               const isNext = next?.key === key && !next.isTomorrow;
+              const isObligatory = OBLIGATORY_PRAYERS.has(key);
+              const isCompleted = isObligatory && Boolean(completedPrayers[key]);
               return (
                 <div
                   key={key}
-                  className={`rounded-[12px] border px-2 py-2 text-center transition-colors ${
+                  className={`rounded-[11px] border px-1.5 py-1.5 text-center transition-colors ${
                     isNext
                       ? 'border-[#c9ad72] bg-gradient-to-b from-[#262013] to-[#15130c] shadow-[0_0_0_1px_rgba(201,173,114,0.25)]'
                       : 'border-[#1d2822] bg-[#0e1411]'
                   }`}
                 >
-                  <span
-                    className={`block text-[10px] font-semibold ${
-                      isNext ? 'text-[#f0d89d]' : 'text-[#8ea095]'
-                    }`}
-                  >
-                    {PRAYER_LABELS[key]}
-                  </span>
+                  <div className="flex items-center justify-center gap-1 min-h-[15px]">
+                    <span
+                      className={`text-[9.5px] font-semibold leading-none ${
+                        isNext ? 'text-[#f0d89d]' : 'text-[#8ea095]'
+                      }`}
+                    >
+                      {PRAYER_LABELS[key]}
+                    </span>
+                    {isObligatory && (
+                      <button
+                        type="button"
+                        onClick={() => togglePrayerCompleted(key)}
+                        aria-pressed={isCompleted}
+                        aria-label={
+                          isCompleted
+                            ? `إلغاء تحديد إتمام صلاة ${PRAYER_LABELS[key]}`
+                            : `تحديد إتمام صلاة ${PRAYER_LABELS[key]}`
+                        }
+                        title={
+                          isCompleted
+                            ? `تم أداء صلاة ${PRAYER_LABELS[key]}`
+                            : `تحديد أداء صلاة ${PRAYER_LABELS[key]}`
+                        }
+                        className={`relative w-[15px] h-[15px] rounded-full border grid place-items-center shrink-0 transition-all before:content-[''] before:absolute before:-inset-1.5 ${
+                          isCompleted
+                            ? 'border-[#3fb37f] bg-[#163d2c] text-[#55e0a3] shadow-[0_0_8px_rgba(63,179,127,0.3)]'
+                            : 'border-[#33443b] bg-[#0a0f0c]/80 text-[#5d7166] hover:border-[#55c69a]/70 hover:text-[#98c8b0]'
+                        }`}
+                      >
+                        <Check size={9.5} strokeWidth={2.8} />
+                      </button>
+                    )}
+                  </div>
                   <b
-                    className={`block text-[12px] font-bold mt-0.5 tabular-nums ${
+                    className={`block text-[11px] font-bold mt-1 tabular-nums leading-none ${
                       isNext ? 'text-[#55c69a]' : 'text-[#eef3ef]'
                     }`}
                   >
@@ -213,7 +342,7 @@ export function PrayerAndDateBanner({
 
       {/* Calculation Method Attribution */}
       {data && (
-        <p className="text-[9px] text-[#708278] text-center">
+        <p className="text-[8.5px] text-[#708278] text-center leading-tight">
           حسب {data.methodNameAr}
         </p>
       )}

@@ -3062,7 +3062,10 @@ export default function App() {
                 </span>
               </button>
 
-              <PrayerAndDateBanner onNotifyToast={showToast} />
+              <PrayerAndDateBanner
+                userId={sessionUser.id}
+                onNotifyToast={showToast}
+              />
 
               {/* أكمل القراءة عند آخر موضع توقفت عنده */}
               <section
