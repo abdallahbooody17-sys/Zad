@@ -305,6 +305,20 @@ export default function App() {
   const noticesInitializedRef = useRef(false);
   const deletedNoticeIdsRef = useRef<Set<string>>(new Set());
   const contentReqSeqRef = useRef(0);
+  const contentEtagRef = useRef<string | null>(null);
+  const contentEtagScopeRef = useRef<string | null>(null);
+  const lastContentSyncAtRef = useRef<number>(0);
+  const contentInFlightRef = useRef<{
+    key: string;
+    promise: Promise<{
+      ok: boolean;
+      posts: Post[];
+      notices: Notice[];
+      source?: string;
+      error?: string;
+    }>;
+  } | null>(null);
+  const realtimeSubscribedRef = useRef<boolean>(false);
   const realtimeContentTimerRef = useRef<number | null>(null);
   const lastTrackedUserIdRef = useRef<string | null>(null);
   const knownPostIdsRef = useRef<Set<string>>(new Set());
@@ -320,10 +334,16 @@ export default function App() {
   adminTokenRef.current = adminToken;
   const memberTokenRef = useRef<string | null>(memberToken);
   memberTokenRef.current = memberToken;
+  const sessionUserIdRef = useRef<string | null>(sessionUser?.id ?? null);
+  sessionUserIdRef.current = sessionUser?.id ?? null;
   const profileRoleRef = useRef<Profile['role'] | undefined>(profile?.role);
   profileRoleRef.current = profile?.role;
   const dailyQuizRef = useRef<ClientDailyQuizState | null>(dailyQuiz);
   dailyQuizRef.current = dailyQuiz;
+  const postsRef = useRef<Post[]>(posts);
+  postsRef.current = posts;
+  const hasDatabasePostsRef = useRef<boolean>(hasDatabasePosts);
+  hasDatabasePostsRef.current = hasDatabasePosts;
   const postsLengthRef = useRef<number>(posts.length);
   postsLengthRef.current = posts.length;
   const noticesRef = useRef<Notice[]>(notices);
@@ -788,16 +808,26 @@ export default function App() {
         postsInitializedRef.current = true;
       }
       knownPostIdsRef.current = new Set(publishedCustom.map((p) => p.id));
+      postsRef.current = incomingPosts;
+      hasDatabasePostsRef.current = hasDb;
+      postsLengthRef.current = incomingPosts.length;
       setPosts(incomingPosts);
       setHasDatabasePosts(hasDb);
     },
     [showToast]
   );
 
+  const getContentScopeKey = useCallback(() => {
+    const role = profileRoleRef.current;
+    const roleBucket =
+      role === 'guest' ? 'guest' : role === 'admin' ? 'admin' : 'member';
+    return `${roleBucket}:${sessionUserIdRef.current || 'anon'}`;
+  }, []);
+
   const loadContent = useCallback(
     async (
       overrideToken?: string | null,
-      options?: { silent?: boolean }
+      options?: { silent?: boolean; force?: boolean }
     ): Promise<{
       ok: boolean;
       posts: Post[];
@@ -806,6 +836,27 @@ export default function App() {
       error?: string;
     }> => {
       const silent = Boolean(options?.silent);
+      const isForced = Boolean(options?.force) || !silent || overrideToken !== undefined;
+      const scopeKey = getContentScopeKey();
+
+      // Never reuse an ETag across different user/role scopes (guest vs member vs admin)
+      if (contentEtagScopeRef.current !== scopeKey) {
+        contentEtagScopeRef.current = scopeKey;
+        contentEtagRef.current = null;
+      }
+
+      const inFlightKey = `${scopeKey}:${overrideToken !== undefined ? 'override' : 'default'}`;
+      if (!isForced && contentInFlightRef.current?.key === inFlightKey) {
+        return contentInFlightRef.current.promise;
+      }
+
+      const runLoad = async (): Promise<{
+        ok: boolean;
+        posts: Post[];
+        notices: Notice[];
+        source?: string;
+        error?: string;
+      }> => {
       const reqSeq = ++contentReqSeqRef.current;
 
       // Hydrate from IndexedDB first if posts or notices are currently empty
@@ -817,6 +868,13 @@ export default function App() {
         if (cached && cached.posts.length > 0) {
           if (postsLengthRef.current === 0) {
             applyFetchedPosts(cached.posts, cached.hasDatabasePosts, false);
+          }
+          if (
+            !contentEtagRef.current &&
+            cached.etag &&
+            cached.etagScope === scopeKey
+          ) {
+            contentEtagRef.current = cached.etag;
           }
           if (Array.isArray(cached.notices) && cached.notices.length > 0) {
             applyFetchedNotices(cached.notices, { isCache: true, authoritative: false });
@@ -990,13 +1048,40 @@ export default function App() {
       }
 
       try {
+        const canSendEtag =
+          !isForced &&
+          Boolean(contentEtagRef.current) &&
+          contentEtagScopeRef.current === scopeKey &&
+          postsRef.current.length > 0;
+        if (canSendEtag && contentEtagRef.current) {
+          publicHeaders = {
+            ...publicHeaders,
+            'If-None-Match': contentEtagRef.current,
+          };
+        }
+
         const res = await fetch('/api/content', {
           credentials: 'same-origin',
-          cache: 'no-store',
+          cache: 'no-cache',
           headers: publicHeaders,
         });
         if (reqSeq !== contentReqSeqRef.current) {
           return { ok: false, posts: [], notices: [] };
+        }
+        if (res.status === 304 && postsRef.current.length > 0) {
+          const freshEtag = res.headers.get('ETag');
+          if (freshEtag) {
+            contentEtagRef.current = freshEtag;
+            contentEtagScopeRef.current = scopeKey;
+          }
+          lastContentSyncAtRef.current = Date.now();
+          // Do NOT overwrite posts, notices, or IndexedDB on 304
+          return {
+            ok: true,
+            posts: postsRef.current,
+            notices: noticesRef.current,
+            source: 'not-modified',
+          };
         }
         if (res.ok) {
           const payload = (await res.json()) as {
@@ -1006,6 +1091,9 @@ export default function App() {
             noticesAuthoritative?: boolean;
             source?: string;
           };
+          if (reqSeq !== contentReqSeqRef.current) {
+            return { ok: false, posts: [], notices: [] };
+          }
           const list = payload.posts ?? [];
           const noticeList = payload.notices ?? [];
           const hasDb =
@@ -1017,12 +1105,18 @@ export default function App() {
               authoritative: Boolean(payload.noticesAuthoritative),
             });
           applyFetchedPosts(list, hasDb, !alertedNotice);
+          const responseEtag = res.headers.get('ETag');
+          contentEtagRef.current = responseEtag || null;
+          contentEtagScopeRef.current = scopeKey;
+          lastContentSyncAtRef.current = Date.now();
           if (list.length > 0) {
             void saveOfflineContent({
               posts: list,
               notices: resolvedNotices,
               hasDatabasePosts: hasDb,
               savedAt: new Date().toISOString(),
+              etag: responseEtag || null,
+              etagScope: responseEtag ? scopeKey : null,
             });
           }
           return {
@@ -1135,8 +1229,21 @@ export default function App() {
         notices: [],
         error: 'تعذر الاتصال بالخادم لتحديث المحتوى.',
       };
+      };
+
+      const task = runLoad();
+      if (!isForced) {
+        contentInFlightRef.current = { key: inFlightKey, promise: task };
+      }
+      try {
+        return await task;
+      } finally {
+        if (contentInFlightRef.current?.promise === task) {
+          contentInFlightRef.current = null;
+        }
+      }
     },
-    [applyFetchedNotices, applyFetchedPosts, showToast]
+    [applyFetchedNotices, applyFetchedPosts, getContentScopeKey, showToast]
   );
 
   useEffect(() => {
@@ -2393,9 +2500,16 @@ export default function App() {
     showToast,
   ]);
 
-  // Keep posts & admin updates/duas/notices live across all users automatically
+  // Keep posts & admin updates/duas/notices live across all users using Realtime + safe fallback
   useEffect(() => {
     if (!sessionUserId) return;
+
+    const CONTENT_STALE_MS = 10 * 60 * 1000;
+    const REALTIME_FALLBACK_POLL_MS = 5 * 60 * 1000;
+    const NO_REALTIME_POLL_MS = 60 * 1000;
+
+    let fallbackIntervalId: number | null = null;
+    let wasDisconnected = false;
 
     const scheduleRealtimeRefresh = () => {
       if (realtimeContentTimerRef.current !== null) {
@@ -2403,8 +2517,41 @@ export default function App() {
       }
       realtimeContentTimerRef.current = window.setTimeout(() => {
         realtimeContentTimerRef.current = null;
-        void loadContent(undefined, { silent: true });
+        void loadContent(undefined, { silent: true, force: true });
       }, 350);
+    };
+
+    const stopFallbackPolling = () => {
+      if (fallbackIntervalId !== null) {
+        window.clearInterval(fallbackIntervalId);
+        fallbackIntervalId = null;
+      }
+    };
+
+    const startFallbackPolling = (intervalMs: number) => {
+      stopFallbackPolling();
+      fallbackIntervalId = window.setInterval(() => {
+        if (document.visibilityState === 'visible') {
+          void loadContent(undefined, { silent: true });
+          const todayKey = `${sessionUserId}:${getClientCairoDateString()}`;
+          if (dailyQuizLoadedKeyRef.current !== todayKey) {
+            void loadDailyQuiz();
+          }
+        }
+      }, intervalMs);
+    };
+
+    const persistPostsSnapshot = (nextPosts: Post[], hasDb: boolean) => {
+      // Clear cached ETag so the next conditional check confirms the authoritative server state
+      contentEtagRef.current = null;
+      void saveOfflineContent({
+        posts: nextPosts,
+        notices: noticesRef.current,
+        hasDatabasePosts: hasDb,
+        savedAt: new Date().toISOString(),
+        etag: null,
+        etagScope: null,
+      });
     };
 
     const syncOnActive = () => {
@@ -2412,25 +2559,32 @@ export default function App() {
       const now = Date.now();
       if (now - lastFocusSyncAtRef.current < 5000) return;
       lastFocusSyncAtRef.current = now;
-      void loadContent(undefined, { silent: true });
+      const isContentStale =
+        postsRef.current.length === 0 ||
+        now - lastContentSyncAtRef.current >= CONTENT_STALE_MS;
+      if (isContentStale || !realtimeSubscribedRef.current) {
+        void loadContent(undefined, { silent: true });
+      }
       void loadGamification();
       const todayKey = `${sessionUserId}:${getClientCairoDateString()}`;
       if (dailyQuizLoadedKeyRef.current !== todayKey) {
         void loadDailyQuiz();
       }
     };
+
+    const handleOnline = () => {
+      void loadContent(undefined, { silent: true, force: true });
+    };
+
     window.addEventListener('focus', syncOnActive);
     document.addEventListener('visibilitychange', syncOnActive);
-    const pollIntervalMs = isSupabaseConfigured && supabase ? 60000 : 25000;
-    const intervalId = window.setInterval(() => {
-      if (document.visibilityState === 'visible') {
-        void loadContent(undefined, { silent: true });
-        const todayKey = `${sessionUserId}:${getClientCairoDateString()}`;
-        if (dailyQuizLoadedKeyRef.current !== todayKey) {
-          void loadDailyQuiz();
-        }
-      }
-    }, pollIntervalMs);
+    window.addEventListener('online', handleOnline);
+
+    // Keep fallback polling active UNTIL Realtime actually reports SUBSCRIBED
+    realtimeSubscribedRef.current = false;
+    startFallbackPolling(
+      isSupabaseConfigured && supabase ? REALTIME_FALLBACK_POLL_MS : NO_REALTIME_POLL_MS
+    );
 
     let realtimeChannel: ReturnType<NonNullable<typeof supabase>['channel']> | null =
       null;
@@ -2440,7 +2594,48 @@ export default function App() {
         .on(
           'postgres_changes',
           { event: '*', schema: 'public', table: 'posts' },
-          () => {
+          (payload) => {
+            if (payload.eventType === 'DELETE') {
+              const oldRow = payload.old as { id?: string } | null;
+              const delId = oldRow?.id;
+              if (delId) {
+                const nextPosts = postsRef.current.filter((p) => p.id !== delId);
+                applyFetchedPosts(nextPosts, hasDatabasePostsRef.current, false);
+                persistPostsSnapshot(nextPosts, hasDatabasePostsRef.current);
+                return;
+              }
+              scheduleRealtimeRefresh();
+              return;
+            }
+
+            if (payload.eventType === 'INSERT' || payload.eventType === 'UPDATE') {
+              const row = payload.new as Partial<Post> | null;
+              if (
+                row &&
+                typeof row.id === 'string' &&
+                typeof row.title === 'string' &&
+                typeof row.body === 'string' &&
+                typeof row.category === 'string'
+              ) {
+                const isAdminView = profileRoleRef.current === 'admin' || Boolean(adminTokenRef.current);
+                const fullPost = row as Post;
+                if (fullPost.is_published === false && !isAdminView) {
+                  const nextPosts = postsRef.current.filter((p) => p.id !== fullPost.id);
+                  applyFetchedPosts(nextPosts, hasDatabasePostsRef.current, false);
+                  persistPostsSnapshot(nextPosts, hasDatabasePostsRef.current);
+                  return;
+                }
+                const exists = postsRef.current.some((p) => p.id === fullPost.id);
+                const nextPosts = exists
+                  ? postsRef.current.map((p) => (p.id === fullPost.id ? { ...p, ...fullPost } : p))
+                  : [fullPost, ...postsRef.current].sort((a, b) =>
+                      String(b.created_at || '').localeCompare(String(a.created_at || ''))
+                    );
+                applyFetchedPosts(nextPosts, true, payload.eventType === 'INSERT' && !exists);
+                persistPostsSnapshot(nextPosts, true);
+                return;
+              }
+            }
             scheduleRealtimeRefresh();
           }
         )
@@ -2468,25 +2663,51 @@ export default function App() {
                 applyFetchedNotices([row], { merge: true });
               }
             }
-            scheduleRealtimeRefresh();
+            contentEtagRef.current = null;
           }
         )
-        .subscribe();
+        .subscribe((status) => {
+          if (status === 'SUBSCRIBED') {
+            realtimeSubscribedRef.current = true;
+            stopFallbackPolling();
+            if (wasDisconnected) {
+              wasDisconnected = false;
+              void loadContent(undefined, { silent: true, force: true });
+            }
+          } else if (
+            status === 'CHANNEL_ERROR' ||
+            status === 'TIMED_OUT' ||
+            status === 'CLOSED'
+          ) {
+            realtimeSubscribedRef.current = false;
+            wasDisconnected = true;
+            startFallbackPolling(REALTIME_FALLBACK_POLL_MS);
+          }
+        });
     }
 
     return () => {
+      realtimeSubscribedRef.current = false;
       if (realtimeContentTimerRef.current !== null) {
         window.clearTimeout(realtimeContentTimerRef.current);
         realtimeContentTimerRef.current = null;
       }
       window.removeEventListener('focus', syncOnActive);
       document.removeEventListener('visibilitychange', syncOnActive);
-      window.clearInterval(intervalId);
+      window.removeEventListener('online', handleOnline);
+      stopFallbackPolling();
       if (realtimeChannel && supabase) {
         void supabase.removeChannel(realtimeChannel);
       }
     };
-  }, [sessionUserId, loadContent, loadGamification, loadDailyQuiz, applyFetchedNotices]);
+  }, [
+    sessionUserId,
+    loadContent,
+    loadGamification,
+    loadDailyQuiz,
+    applyFetchedNotices,
+    applyFetchedPosts,
+  ]);
 
   useEffect(() => {
     if (!sessionUserId || loading) return;
@@ -2496,7 +2717,13 @@ export default function App() {
       tab === 'الإشعارات' ||
       tab === 'لوحة الإدارة'
     ) {
-      void loadContent(undefined, { silent: true });
+      const CONTENT_STALE_MS = 10 * 60 * 1000;
+      const isContentStale =
+        postsRef.current.length === 0 ||
+        Date.now() - lastContentSyncAtRef.current >= CONTENT_STALE_MS;
+      if (isContentStale || !realtimeSubscribedRef.current) {
+        void loadContent(undefined, { silent: true });
+      }
     }
     if (tab === 'الرئيسية') {
       refreshContinueReading(sessionUserId);
@@ -3064,6 +3291,10 @@ export default function App() {
 
               <PrayerAndDateBanner
                 userId={sessionUser.id}
+                getAuthHeaders={getUserAuthHeaders}
+                onGamificationUpdated={(summary) =>
+                  commitGamificationSummary(sessionUser.id, summary)
+                }
                 onNotifyToast={showToast}
               />
 

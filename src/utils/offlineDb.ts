@@ -28,6 +28,8 @@ export interface OfflineContentSnapshot {
   notices: Notice[];
   hasDatabasePosts: boolean;
   savedAt: string;
+  etag?: string | null;
+  etagScope?: string | null;
 }
 
 export interface OfflineQuranPageRecord {

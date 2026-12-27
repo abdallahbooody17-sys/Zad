@@ -1084,3 +1084,430 @@ export async function claimFriendReferral(params: {
     pointsAdded: friendBonus,
   };
 }
+
+export const PRAYER_COMPLETED_POINTS = 10;
+export const PRAYER_ACTION_KEY = 'prayer_completed';
+
+export type ObligatoryPrayerKey = 'Fajr' | 'Dhuhr' | 'Asr' | 'Maghrib' | 'Isha';
+
+export const OBLIGATORY_PRAYER_LABELS: Record<ObligatoryPrayerKey, string> = {
+  Fajr: 'الفجر',
+  Dhuhr: 'الظهر',
+  Asr: 'العصر',
+  Maghrib: 'المغرب',
+  Isha: 'العشاء',
+};
+
+export const OBLIGATORY_PRAYER_KEYS: readonly ObligatoryPrayerKey[] = [
+  'Fajr',
+  'Dhuhr',
+  'Asr',
+  'Maghrib',
+  'Isha',
+];
+
+export function isObligatoryPrayerKey(value: unknown): value is ObligatoryPrayerKey {
+  return (
+    typeof value === 'string' &&
+    (OBLIGATORY_PRAYER_KEYS as readonly string[]).includes(value)
+  );
+}
+
+export function buildPrayerSourceRef(
+  prayerKey: ObligatoryPrayerKey,
+  dateKey: string
+): string {
+  return `prayer:${prayerKey}:${dateKey}`;
+}
+
+function isMissingSourceRefColumnError(err: { code?: string; message?: string } | null | undefined): boolean {
+  if (!err) return false;
+  if (err.code === '42703') return true;
+  const msg = (err.message || '').toLowerCase();
+  return msg.includes('source_ref') && (msg.includes('column') || msg.includes('schema cache'));
+}
+
+export async function getCompletedPrayersForDate(params: {
+  sb: SupabaseClient | null;
+  getLocalStore: () => GamificationStore;
+  userId: string;
+  dateKey?: string;
+}): Promise<{
+  dateKey: string;
+  completedPrayers: ObligatoryPrayerKey[];
+  source: 'supabase' | 'server-store';
+}> {
+  const { sb, getLocalStore, userId } = params;
+  const dateKey = params.dateKey || getCairoDateString();
+  const refs = OBLIGATORY_PRAYER_KEYS.map((key) => buildPrayerSourceRef(key, dateKey));
+  const refToKey = new Map<string, ObligatoryPrayerKey>(
+    OBLIGATORY_PRAYER_KEYS.map((key) => [buildPrayerSourceRef(key, dateKey), key])
+  );
+
+  if (sb) {
+    try {
+      const { data, error } = await sb
+        .from('point_transactions')
+        .select('source_ref')
+        .eq('user_id', userId)
+        .eq('action_key', PRAYER_ACTION_KEY)
+        .in('source_ref', refs);
+
+      if (!error && Array.isArray(data)) {
+        const seen = new Set<ObligatoryPrayerKey>();
+        for (const row of data) {
+          const ref = (row as { source_ref?: string | null }).source_ref;
+          if (!ref) continue;
+          const key = refToKey.get(ref);
+          if (key) seen.add(key);
+        }
+        return {
+          dateKey,
+          completedPrayers: OBLIGATORY_PRAYER_KEYS.filter((k) => seen.has(k)),
+          source: 'supabase',
+        };
+      }
+      if (error && isMissingSourceRefColumnError(error)) {
+        return { dateKey, completedPrayers: [], source: 'supabase' };
+      }
+    } catch {
+      // Fall through to local store only when Supabase is unreachable
+    }
+  }
+
+  const store = getLocalStore();
+  const user = store.users[userId];
+  const seen = new Set<ObligatoryPrayerKey>();
+  if (user && Array.isArray(user.transactions)) {
+    for (const tx of user.transactions) {
+      if (tx.action_key !== PRAYER_ACTION_KEY || !tx.source_ref) continue;
+      const key = refToKey.get(tx.source_ref);
+      if (key) seen.add(key);
+    }
+  }
+  return {
+    dateKey,
+    completedPrayers: OBLIGATORY_PRAYER_KEYS.filter((k) => seen.has(k)),
+    source: 'server-store',
+  };
+}
+
+export async function completePrayerAndAwardPoints(params: {
+  sb: SupabaseClient | null;
+  getLocalStore: () => GamificationStore;
+  saveLocalStore: (next: GamificationStore) => void;
+  userId: string;
+  displayName?: string | null;
+  avatarUrl?: string | null;
+  prayerKey: ObligatoryPrayerKey;
+}): Promise<{
+  ok: boolean;
+  awarded: boolean;
+  alreadyCompleted: boolean;
+  pointsAdded: number;
+  dateKey: string;
+  completedPrayers: ObligatoryPrayerKey[];
+  message: string;
+  record: StoredUserGamification;
+  source: 'supabase' | 'server-store';
+}> {
+  const {
+    sb,
+    getLocalStore,
+    saveLocalStore,
+    userId,
+    displayName,
+    avatarUrl,
+    prayerKey,
+  } = params;
+
+  const dateKey = getCairoDateString();
+  const sourceRef = buildPrayerSourceRef(prayerKey, dateKey);
+  const prayerLabel = OBLIGATORY_PRAYER_LABELS[prayerKey];
+  const label = `إتمام صلاة ${prayerLabel}`;
+  const successMessage = 'تقبّل الله، حصلت على 10 نقاط';
+  const duplicateMessage = `تم تسجيل إتمام صلاة ${prayerLabel} لهذا اليوم بالفعل.`;
+
+  const { record, source } = await ensureUserGamification({
+    sb,
+    getLocalStore,
+    saveLocalStore,
+    userId,
+    displayName,
+    avatarUrl,
+  });
+
+  if (source === 'supabase' && sb) {
+    // 1) Fast idempotency check by unique (user_id, action_key, source_ref)
+    const { data: existingTx, error: checkErr } = await sb
+      .from('point_transactions')
+      .select('id')
+      .eq('user_id', userId)
+      .eq('action_key', PRAYER_ACTION_KEY)
+      .eq('source_ref', sourceRef)
+      .maybeSingle();
+
+    if (checkErr && isMissingSourceRefColumnError(checkErr)) {
+      return {
+        ok: false,
+        awarded: false,
+        alreadyCompleted: false,
+        pointsAdded: 0,
+        dateKey,
+        completedPrayers: [],
+        message: 'يتعذر التحقق من عدم تكرار النقاط حالياً، لم تُضف نقاط للحفاظ على الأمان.',
+        record,
+        source,
+      };
+    }
+
+    if (existingTx) {
+      const state = await getCompletedPrayersForDate({
+        sb,
+        getLocalStore,
+        userId,
+        dateKey,
+      });
+      return {
+        ok: true,
+        awarded: false,
+        alreadyCompleted: true,
+        pointsAdded: 0,
+        dateKey,
+        completedPrayers: state.completedPrayers,
+        message: duplicateMessage,
+        record,
+        source,
+      };
+    }
+
+    // 2) Atomic insert FIRST into point_transactions (enforced by uq_point_transactions_idempotent)
+    const { data: insertedTx, error: insertErr } = await sb
+      .from('point_transactions')
+      .insert({
+        user_id: userId,
+        action_key: PRAYER_ACTION_KEY,
+        label,
+        points: PRAYER_COMPLETED_POINTS,
+        source_ref: sourceRef,
+      })
+      .select('id, action_key, label, points, source_ref, created_at')
+      .maybeSingle();
+
+    if (insertErr) {
+      if (insertErr.code === '23505') {
+        const state = await getCompletedPrayersForDate({
+          sb,
+          getLocalStore,
+          userId,
+          dateKey,
+        });
+        return {
+          ok: true,
+          awarded: false,
+          alreadyCompleted: true,
+          pointsAdded: 0,
+          dateKey,
+          completedPrayers: state.completedPrayers,
+          message: duplicateMessage,
+          record,
+          source,
+        };
+      }
+      return {
+        ok: false,
+        awarded: false,
+        alreadyCompleted: false,
+        pointsAdded: 0,
+        dateKey,
+        completedPrayers: (
+          await getCompletedPrayersForDate({ sb, getLocalStore, userId, dateKey })
+        ).completedPrayers,
+        message: 'تعذر تسجيل إتمام الصلاة حالياً، يرجى المحاولة بعد قليل.',
+        record,
+        source,
+      };
+    }
+
+    // 3) Compare-And-Swap increment on user_gamification.points so concurrent prayers never lose +10
+    const now = new Date().toISOString();
+    let updatedRow: Omit<StoredUserGamification, 'transactions'> | null = null;
+    let finalPoints = record.points;
+
+    for (let attempt = 0; attempt < 6; attempt += 1) {
+      const { data: fresh } = await sb
+        .from('user_gamification')
+        .select('points, goal_5000_reached_at')
+        .eq('user_id', userId)
+        .maybeSingle();
+
+      const freshPoints = Math.max(
+        0,
+        Number((fresh as { points?: number } | null)?.points ?? record.points) || 0
+      );
+      const nextPoints = freshPoints + PRAYER_COMPLETED_POINTS;
+      const existingGoalAt =
+        (fresh as { goal_5000_reached_at?: string | null } | null)
+          ?.goal_5000_reached_at ?? record.goal_5000_reached_at;
+
+      const fullPatch: Record<string, unknown> = {
+        points: nextPoints,
+        last_achievement_label: `${label} (+${PRAYER_COMPLETED_POINTS} نقاط)`,
+        last_achievement_at: now,
+      };
+      if (nextPoints >= GOAL_POINTS_TARGET && !existingGoalAt) {
+        fullPatch.goal_5000_reached_at = now;
+      }
+
+      const { data: casUpdated, error: casErr } = await sb
+        .from('user_gamification')
+        .update(fullPatch)
+        .eq('user_id', userId)
+        .eq('points', freshPoints)
+        .select('*')
+        .maybeSingle();
+
+      if (casErr) {
+        // Fallback if optional achievement columns are absent, still guarded by CAS .eq('points', freshPoints)
+        const { data: legacyUpdated } = await sb
+          .from('user_gamification')
+          .update({ points: nextPoints })
+          .eq('user_id', userId)
+          .eq('points', freshPoints)
+          .select('*')
+          .maybeSingle();
+        if (legacyUpdated) {
+          updatedRow = legacyUpdated as Omit<StoredUserGamification, 'transactions'>;
+          finalPoints = Math.max(nextPoints, Number(updatedRow.points) || 0);
+          break;
+        }
+        continue;
+      }
+
+      if (casUpdated) {
+        updatedRow = casUpdated as Omit<StoredUserGamification, 'transactions'>;
+        finalPoints = Math.max(nextPoints, Number(updatedRow.points) || 0);
+        break;
+      }
+    }
+
+    const txRecord: StoredPointTransaction = insertedTx
+      ? (insertedTx as StoredPointTransaction)
+      : {
+          id: crypto.randomUUID(),
+          action_key: PRAYER_ACTION_KEY,
+          label,
+          points: PRAYER_COMPLETED_POINTS,
+          source_ref: sourceRef,
+          created_at: now,
+        };
+
+    const nextRecord: StoredUserGamification = {
+      ...record,
+      ...(updatedRow || {}),
+      points: updatedRow ? finalPoints : record.points + PRAYER_COMPLETED_POINTS,
+      goal_5000_reached_at:
+        updatedRow?.goal_5000_reached_at ?? record.goal_5000_reached_at ?? null,
+      last_achievement_label:
+        updatedRow?.last_achievement_label ??
+        `${label} (+${PRAYER_COMPLETED_POINTS} نقاط)`,
+      last_achievement_at: updatedRow?.last_achievement_at ?? now,
+      transactions: [txRecord, ...record.transactions].slice(0, 25),
+      updated_at: now,
+    };
+
+    const state = await getCompletedPrayersForDate({
+      sb,
+      getLocalStore,
+      userId,
+      dateKey,
+    });
+    const completedSet = new Set<ObligatoryPrayerKey>(state.completedPrayers);
+    completedSet.add(prayerKey);
+
+    return {
+      ok: true,
+      awarded: true,
+      alreadyCompleted: false,
+      pointsAdded: PRAYER_COMPLETED_POINTS,
+      dateKey,
+      completedPrayers: OBLIGATORY_PRAYER_KEYS.filter((k) => completedSet.has(k)),
+      message: successMessage,
+      record: nextRecord,
+      source,
+    };
+  }
+
+  // Synchronous local server-store path (no await between check & save)
+  const store = getLocalStore();
+  const current = store.users[userId] || record;
+  const alreadyExists = current.transactions.some(
+    (tx) => tx.action_key === PRAYER_ACTION_KEY && tx.source_ref === sourceRef
+  );
+
+  const refs = new Map<string, ObligatoryPrayerKey>(
+    OBLIGATORY_PRAYER_KEYS.map((key) => [buildPrayerSourceRef(key, dateKey), key])
+  );
+  const completedSet = new Set<ObligatoryPrayerKey>();
+  for (const tx of current.transactions) {
+    if (tx.action_key !== PRAYER_ACTION_KEY || !tx.source_ref) continue;
+    const key = refs.get(tx.source_ref);
+    if (key) completedSet.add(key);
+  }
+
+  if (alreadyExists) {
+    return {
+      ok: true,
+      awarded: false,
+      alreadyCompleted: true,
+      pointsAdded: 0,
+      dateKey,
+      completedPrayers: OBLIGATORY_PRAYER_KEYS.filter((k) => completedSet.has(k)),
+      message: duplicateMessage,
+      record: current,
+      source: 'server-store',
+    };
+  }
+
+  const now = new Date().toISOString();
+  const nextPoints = current.points + PRAYER_COMPLETED_POINTS;
+  const txRecord: StoredPointTransaction = {
+    id: crypto.randomUUID(),
+    action_key: PRAYER_ACTION_KEY,
+    label,
+    points: PRAYER_COMPLETED_POINTS,
+    source_ref: sourceRef,
+    created_at: now,
+  };
+  const nextRecord: StoredUserGamification = {
+    ...current,
+    points: nextPoints,
+    goal_5000_reached_at:
+      nextPoints >= GOAL_POINTS_TARGET && !current.goal_5000_reached_at
+        ? now
+        : current.goal_5000_reached_at ?? null,
+    last_achievement_label: `${label} (+${PRAYER_COMPLETED_POINTS} نقاط)`,
+    last_achievement_at: now,
+    transactions: [txRecord, ...current.transactions].slice(0, 25),
+    updated_at: now,
+  };
+  saveLocalStore({
+    users: {
+      ...store.users,
+      [userId]: nextRecord,
+    },
+  });
+  completedSet.add(prayerKey);
+
+  return {
+    ok: true,
+    awarded: true,
+    alreadyCompleted: false,
+    pointsAdded: PRAYER_COMPLETED_POINTS,
+    dateKey,
+    completedPrayers: OBLIGATORY_PRAYER_KEYS.filter((k) => completedSet.has(k)),
+    message: successMessage,
+    record: nextRecord,
+    source: 'server-store',
+  };
+}

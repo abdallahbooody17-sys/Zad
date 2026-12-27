@@ -12,31 +12,31 @@ import {
   Search,
   X,
 } from 'lucide-react';
-import type { PrayerNameKey } from '../types';
+import type { GamificationSummary, PrayerNameKey } from '../types';
 import {
   PRAYER_LABELS,
-  PRAYER_ORDER,
   usePrayerTimes,
 } from '../hooks/usePrayerTimes';
 import { toArabicDigits } from './quran/QuranUtils';
 
-const OBLIGATORY_PRAYERS: ReadonlySet<PrayerNameKey> = new Set([
+const OBLIGATORY_PRAYER_LIST: readonly PrayerNameKey[] = [
   'Fajr',
   'Dhuhr',
   'Asr',
   'Maghrib',
   'Isha',
-]);
+];
+
+const OBLIGATORY_PRAYERS: ReadonlySet<PrayerNameKey> = new Set(
+  OBLIGATORY_PRAYER_LIST
+);
 
 const PRAYER_DONE_STORAGE_PREFIX = 'zad_prayer_completed_v1';
 
-function getPrayerDateKey(isoDate?: string, timeZone?: string): string {
-  if (isoDate && /^\d{4}-\d{2}-\d{2}$/.test(isoDate)) {
-    return isoDate;
-  }
+function getCairoDateKey(): string {
   try {
     const parts = new Intl.DateTimeFormat('en-CA', {
-      timeZone: timeZone || undefined,
+      timeZone: 'Africa/Cairo',
       year: 'numeric',
       month: '2-digit',
       day: '2-digit',
@@ -54,6 +54,19 @@ function getPrayerDoneStorageKey(userId: string, dateKey: string): string {
   return `${PRAYER_DONE_STORAGE_PREFIX}_${userId || 'guest'}_${dateKey}`;
 }
 
+function arrayToCompletedMap(
+  list: unknown
+): Partial<Record<PrayerNameKey, boolean>> {
+  const result: Partial<Record<PrayerNameKey, boolean>> = {};
+  if (!Array.isArray(list)) return result;
+  for (const item of list) {
+    if (typeof item === 'string' && OBLIGATORY_PRAYERS.has(item as PrayerNameKey)) {
+      result[item as PrayerNameKey] = true;
+    }
+  }
+  return result;
+}
+
 function loadCompletedPrayers(
   userId: string,
   dateKey: string
@@ -66,7 +79,7 @@ function loadCompletedPrayers(
     const parsed = JSON.parse(raw) as unknown;
     if (!parsed || typeof parsed !== 'object') return {};
     const result: Partial<Record<PrayerNameKey, boolean>> = {};
-    for (const key of OBLIGATORY_PRAYERS) {
+    for (const key of OBLIGATORY_PRAYER_LIST) {
       if ((parsed as Record<string, unknown>)[key] === true) {
         result[key] = true;
       }
@@ -105,12 +118,16 @@ function format12HourArabic(hhmm: string): string {
 
 interface PrayerAndDateBannerProps {
   userId?: string | null;
+  getAuthHeaders?: () => Promise<Record<string, string>>;
+  onGamificationUpdated?: (summary: GamificationSummary) => void;
   onNotifyToast: (msg: string) => void;
   refreshSignal?: number;
 }
 
 export function PrayerAndDateBanner({
   userId,
+  getAuthHeaders,
+  onGamificationUpdated,
   onNotifyToast,
 }: PrayerAndDateBannerProps) {
   const prayer = usePrayerTimes();
@@ -120,29 +137,142 @@ export function PrayerAndDateBanner({
   const effectiveUserId = userId || 'guest';
   const data = prayer.data;
   const next = prayer.nextPrayer;
-  const prayerDateKey = getPrayerDateKey(data?.isoDate, data?.timezone);
 
+  const [serverDateKey, setServerDateKey] = useState<string>(() =>
+    getCairoDateKey()
+  );
   const [completedPrayers, setCompletedPrayers] = useState<
     Partial<Record<PrayerNameKey, boolean>>
-  >(() => loadCompletedPrayers(effectiveUserId, prayerDateKey));
+  >(() => loadCompletedPrayers(effectiveUserId, getCairoDateKey()));
+  const [submittingKeys, setSubmittingKeys] = useState<Set<PrayerNameKey>>(
+    () => new Set()
+  );
 
+  // Instant local cache hydration on user/day change
   useEffect(() => {
-    setCompletedPrayers(loadCompletedPrayers(effectiveUserId, prayerDateKey));
-  }, [effectiveUserId, prayerDateKey]);
+    setCompletedPrayers(loadCompletedPrayers(effectiveUserId, serverDateKey));
+  }, [effectiveUserId, serverDateKey]);
 
-  const togglePrayerCompleted = (key: PrayerNameKey) => {
-    if (!OBLIGATORY_PRAYERS.has(key)) return;
-    setCompletedPrayers((prev) => {
-      const updated: Partial<Record<PrayerNameKey, boolean>> = {
-        ...prev,
-        [key]: !prev[key],
-      };
-      if (!updated[key]) {
-        delete updated[key];
+  // Authoritative sync from server (reflects completions across devices/refreshes)
+  useEffect(() => {
+    if (!userId || !getAuthHeaders) return;
+    if (typeof navigator !== 'undefined' && !navigator.onLine) return;
+
+    let active = true;
+    const syncToday = async () => {
+      try {
+        const headers = await getAuthHeaders();
+        const res = await fetch('/api/gamification/prayers/today', {
+          credentials: 'same-origin',
+          headers,
+        });
+        if (!res.ok || !active) return;
+        const json = (await res.json()) as {
+          dateKey?: string;
+          completedPrayers?: string[];
+        };
+        if (!active) return;
+        const nextDateKey =
+          typeof json.dateKey === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(json.dateKey)
+            ? json.dateKey
+            : getCairoDateKey();
+        const map = arrayToCompletedMap(json.completedPrayers);
+        setServerDateKey(nextDateKey);
+        setCompletedPrayers(map);
+        saveCompletedPrayers(effectiveUserId, nextDateKey, map);
+      } catch {
+        // Keep cached state quietly if offline or transient network error
       }
-      saveCompletedPrayers(effectiveUserId, prayerDateKey, updated);
-      return updated;
+    };
+
+    void syncToday();
+    return () => {
+      active = false;
+    };
+  }, [userId, effectiveUserId, getAuthHeaders]);
+
+  const handleCompletePrayer = async (key: PrayerNameKey) => {
+    if (!OBLIGATORY_PRAYERS.has(key)) return;
+    if (completedPrayers[key] || submittingKeys.has(key)) return;
+
+    if (!userId || !getAuthHeaders) {
+      onNotifyToast('يرجى تسجيل الدخول أولاً لتسجيل إتمام الصلاة وكسب النقاط.');
+      return;
+    }
+    if (typeof navigator !== 'undefined' && !navigator.onLine) {
+      onNotifyToast(
+        'يلزم الاتصال بالإنترنت لتسجيل إتمام الصلاة واحتساب الـ10 نقاط بأمان.'
+      );
+      return;
+    }
+
+    setSubmittingKeys((prev) => {
+      const nextSet = new Set(prev);
+      nextSet.add(key);
+      return nextSet;
     });
+
+    try {
+      const headers = await getAuthHeaders();
+      const res = await fetch('/api/gamification/prayer-complete', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: {
+          'Content-Type': 'application/json',
+          ...headers,
+        },
+        body: JSON.stringify({ prayerKey: key }),
+      });
+
+      const payload = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        awarded?: boolean;
+        alreadyCompleted?: boolean;
+        dateKey?: string;
+        completedPrayers?: string[];
+        message?: string;
+        error?: string;
+        summary?: GamificationSummary;
+      };
+
+      if (!res.ok || payload.ok === false) {
+        onNotifyToast(
+          payload.error || 'تعذر تسجيل إتمام الصلاة حالياً، يرجى المحاولة لاحقاً.'
+        );
+        return;
+      }
+
+      const nextDateKey =
+        typeof payload.dateKey === 'string' &&
+        /^\d{4}-\d{2}-\d{2}$/.test(payload.dateKey)
+          ? payload.dateKey
+          : serverDateKey;
+      const map = arrayToCompletedMap(payload.completedPrayers);
+      map[key] = true;
+      setServerDateKey(nextDateKey);
+      setCompletedPrayers(map);
+      saveCompletedPrayers(effectiveUserId, nextDateKey, map);
+
+      if (payload.summary && onGamificationUpdated) {
+        onGamificationUpdated(payload.summary);
+      }
+
+      if (payload.awarded) {
+        onNotifyToast(payload.message || 'تقبّل الله، حصلت على 10 نقاط');
+      } else if (payload.alreadyCompleted) {
+        onNotifyToast(
+          payload.message || `تم تسجيل إتمام صلاة ${PRAYER_LABELS[key]} لهذا اليوم بالفعل.`
+        );
+      }
+    } catch {
+      onNotifyToast('تعذر الاتصال بالخادم حالياً، لم تُخصم أو تُضف أي نقاط.');
+    } finally {
+      setSubmittingKeys((prev) => {
+        const nextSet = new Set(prev);
+        nextSet.delete(key);
+        return nextSet;
+      });
+    }
   };
 
   useEffect(() => {
@@ -279,63 +409,93 @@ export function PrayerAndDateBanner({
         </div>
       ) : (
         data && (
-          <div className="grid grid-cols-3 gap-1.5">
-            {PRAYER_ORDER.map((key) => {
+          <div className="space-y-1.5">
+            {OBLIGATORY_PRAYER_LIST.map((key) => {
               const isNext = next?.key === key && !next.isTomorrow;
-              const isObligatory = OBLIGATORY_PRAYERS.has(key);
-              const isCompleted = isObligatory && Boolean(completedPrayers[key]);
+              const isCompleted = Boolean(completedPrayers[key]);
+              const isSubmitting = submittingKeys.has(key);
               return (
-                <div
+                <button
                   key={key}
-                  className={`rounded-[11px] border px-1.5 py-1.5 text-center transition-colors ${
-                    isNext
-                      ? 'border-[#c9ad72] bg-gradient-to-b from-[#262013] to-[#15130c] shadow-[0_0_0_1px_rgba(201,173,114,0.25)]'
-                      : 'border-[#1d2822] bg-[#0e1411]'
+                  type="button"
+                  disabled={isCompleted || isSubmitting}
+                  onClick={() => void handleCompletePrayer(key)}
+                  aria-pressed={isCompleted}
+                  aria-label={
+                    isCompleted
+                      ? `تم إتمام صلاة ${PRAYER_LABELS[key]} اليوم`
+                      : `هل أتممت صلاة ${PRAYER_LABELS[key]}؟ اضغط هنا لتسجيل الإتمام وكسب 10 نقاط`
+                  }
+                  className={`w-full min-h-[44px] rounded-[12px] border px-2.5 py-2 flex items-center justify-between gap-2 text-right transition-all ${
+                    isCompleted
+                      ? 'border-[#2e7a57] bg-gradient-to-l from-[#123022] to-[#0d1712] cursor-default'
+                      : isNext
+                        ? 'border-[#c9ad72] bg-gradient-to-l from-[#262013] to-[#15130c] shadow-[0_0_0_1px_rgba(201,173,114,0.25)] hover:border-[#dfc282] active:scale-[0.99]'
+                        : 'border-[#1f2e26] bg-[#0e1411] hover:border-[#3fa577]/70 active:scale-[0.99]'
                   }`}
                 >
-                  <div className="flex items-center justify-center gap-1 min-h-[15px]">
+                  <div className="flex items-center gap-2 shrink-0 min-w-[106px]">
                     <span
-                      className={`text-[9.5px] font-semibold leading-none ${
-                        isNext ? 'text-[#f0d89d]' : 'text-[#8ea095]'
+                      className={`text-[11.5px] font-bold leading-none ${
+                        isCompleted
+                          ? 'text-[#7be3b3]'
+                          : isNext
+                            ? 'text-[#f0d89d]'
+                            : 'text-[#e3ebe6]'
                       }`}
                     >
                       {PRAYER_LABELS[key]}
                     </span>
-                    {isObligatory && (
-                      <button
-                        type="button"
-                        onClick={() => togglePrayerCompleted(key)}
-                        aria-pressed={isCompleted}
-                        aria-label={
-                          isCompleted
-                            ? `إلغاء تحديد إتمام صلاة ${PRAYER_LABELS[key]}`
-                            : `تحديد إتمام صلاة ${PRAYER_LABELS[key]}`
-                        }
-                        title={
-                          isCompleted
-                            ? `تم أداء صلاة ${PRAYER_LABELS[key]}`
-                            : `تحديد أداء صلاة ${PRAYER_LABELS[key]}`
-                        }
-                        className={`relative w-[15px] h-[15px] rounded-full border grid place-items-center shrink-0 transition-all before:content-[''] before:absolute before:-inset-1.5 ${
-                          isCompleted
-                            ? 'border-[#3fb37f] bg-[#163d2c] text-[#55e0a3] shadow-[0_0_8px_rgba(63,179,127,0.3)]'
-                            : 'border-[#33443b] bg-[#0a0f0c]/80 text-[#5d7166] hover:border-[#55c69a]/70 hover:text-[#98c8b0]'
-                        }`}
-                      >
-                        <Check size={9.5} strokeWidth={2.8} />
-                      </button>
-                    )}
+                    <b
+                      className={`text-[10.5px] font-semibold tabular-nums leading-none ${
+                        isCompleted
+                          ? 'text-[#a3e8c8]'
+                          : isNext
+                            ? 'text-[#55c69a]'
+                            : 'text-[#9bb0a4]'
+                      }`}
+                    >
+                      {format12HourArabic(data.timings[key])}
+                    </b>
                   </div>
-                  <b
-                    className={`block text-[11px] font-bold mt-1 tabular-nums leading-none ${
-                      isNext ? 'text-[#55c69a]' : 'text-[#eef3ef]'
-                    }`}
-                  >
-                    {format12HourArabic(data.timings[key])}
-                  </b>
-                </div>
+
+                  <div className="flex items-center gap-2 min-w-0">
+                    <span
+                      className={`text-[10px] sm:text-[10.5px] leading-tight truncate ${
+                        isCompleted
+                          ? 'font-bold text-[#67dda6]'
+                          : 'font-medium text-[#b9cdc2]'
+                      }`}
+                    >
+                      {isCompleted
+                        ? 'تمت الصلاة (+١٠ نقاط)'
+                        : 'هل أتممت الصلاة؟ اضغط هنا'}
+                    </span>
+
+                    <span
+                      className={`w-[26px] h-[26px] rounded-full border-2 grid place-items-center shrink-0 transition-all ${
+                        isCompleted
+                          ? 'border-[#46d194] bg-[#1a5c3f] text-[#effff7] shadow-[0_0_12px_rgba(70,209,148,0.45)]'
+                          : 'border-[#3fa577]/80 bg-[#10241b] text-[#55d49c]'
+                      }`}
+                    >
+                      {isSubmitting ? (
+                        <LoaderCircle size={13} className="animate-spin" />
+                      ) : (
+                        <Check size={14} strokeWidth={3} />
+                      )}
+                    </span>
+                  </div>
+                </button>
               );
             })}
+
+            <div className="flex items-center justify-center gap-1.5 pt-0.5 text-[9.5px] text-[#83968b]">
+              <span>{PRAYER_LABELS.Sunrise}:</span>
+              <b className="font-semibold text-[#b8c7be] tabular-nums">
+                {format12HourArabic(data.timings.Sunrise)}
+              </b>
+            </div>
           </div>
         )
       )}

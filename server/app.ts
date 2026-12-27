@@ -51,11 +51,14 @@ import {
 import {
   awardGamificationAction,
   claimFriendReferral,
+  completePrayerAndAwardPoints,
   computeBadgeProgress,
   computeGoalProgress,
   ensureUserGamification,
   getCairoDateString,
+  getCompletedPrayersForDate,
   getLeaderboard,
+  isObligatoryPrayerKey,
   normalizeReferralCode,
   type GamificationActionType,
   type GamificationStore,
@@ -2384,7 +2387,189 @@ export function createApiRouter(): express.Router {
     ]);
   });
 
-  // Public content read (serves Supabase first, falls back cleanly to server-store or starter posts)
+  // Scoped ETag-keyed memory cache for /api/content (revalidated against DB fingerprint on every request)
+  const CONTENT_RESPONSE_CACHE_TTL_MS = 30_000;
+  const CONTENT_RESPONSE_CACHE_MAX_ENTRIES = 6;
+  const contentResponseCache = new Map<
+    string,
+    {
+      expiresAt: number;
+      body: {
+        source: 'supabase' | 'server-store';
+        hasDatabasePosts: boolean;
+        noticesAuthoritative: boolean;
+        posts: unknown[];
+        notices: unknown[];
+      };
+    }
+  >();
+
+  function getContentCacheEntry(etag: string) {
+    const entry = contentResponseCache.get(etag);
+    if (!entry) return null;
+    if (entry.expiresAt <= Date.now()) {
+      contentResponseCache.delete(etag);
+      return null;
+    }
+    return entry.body;
+  }
+
+  function setContentCacheEntry(
+    etag: string,
+    body: {
+      source: 'supabase' | 'server-store';
+      hasDatabasePosts: boolean;
+      noticesAuthoritative: boolean;
+      posts: unknown[];
+      notices: unknown[];
+    }
+  ) {
+    if (contentResponseCache.size >= CONTENT_RESPONSE_CACHE_MAX_ENTRIES) {
+      const oldestKey = contentResponseCache.keys().next().value;
+      if (oldestKey) contentResponseCache.delete(oldestKey);
+    }
+    contentResponseCache.set(etag, {
+      expiresAt: Date.now() + CONTENT_RESPONSE_CACHE_TTL_MS,
+      body,
+    });
+  }
+
+  function getContentClientScope(
+    req: Request,
+    candidateKind: 'admin' | 'bearer' | 'anon',
+    canReadNotifications: boolean
+  ): string {
+    const cookies = parseCookies(req);
+    const hasBearer = Boolean(
+      typeof req.headers.authorization === 'string' &&
+        req.headers.authorization.startsWith('Bearer ')
+    );
+    const hasSessionCookie = Boolean(cookies[SESSION_COOKIE_NAME]);
+    const hasGuestCookie = Boolean(cookies[GUEST_DEVICE_COOKIE_NAME]);
+    // Isolate guest vs member vs admin vs anon caches explicitly
+    let bucket = 'anon';
+    if (hasSessionCookie || hasBearer) {
+      bucket = hasGuestCookie && !hasBearer ? 'guest-session' : 'auth-session';
+    } else if (hasGuestCookie) {
+      bucket = 'guest';
+    }
+    return `${candidateKind}:${canReadNotifications ? 'notices' : 'nonotices'}:${bucket}`;
+  }
+
+  function matchesIfNoneMatch(headerValue: unknown, etag: string): boolean {
+    if (typeof headerValue !== 'string' || !headerValue.trim()) return false;
+    const normalizedTarget = etag.replace(/^W\//i, '').trim();
+    return headerValue
+      .split(',')
+      .map((part) => part.trim())
+      .some((part) => {
+        if (part === '*') return true;
+        return part === etag || part.replace(/^W\//i, '').trim() === normalizedTarget;
+      });
+  }
+
+  function applyContentCacheHeaders(res: Response, etag: string | null): void {
+    res.setHeader('Cache-Control', 'private, no-cache, must-revalidate');
+    res.setHeader('Vary', 'Authorization, Cookie');
+    res.removeHeader('Pragma');
+    if (etag) {
+      res.setHeader('ETag', etag);
+    }
+  }
+
+  async function computeSupabaseContentEtag(params: {
+    client: SupabaseClient;
+    canReadNotifications: boolean;
+    scope: string;
+  }): Promise<{ etag: string | null; noticesReadable: boolean }> {
+    const { client, canReadNotifications, scope } = params;
+    try {
+      const [postsCountRes, postsMaxUpdRes, postsMaxCrtRes, noticesPair] =
+        await Promise.all([
+          client
+            .from('posts')
+            .select('id', { count: 'exact', head: true })
+            .eq('is_published', true),
+          client
+            .from('posts')
+            .select('id, updated_at')
+            .eq('is_published', true)
+            .order('updated_at', { ascending: false })
+            .limit(1),
+          client
+            .from('posts')
+            .select('id, created_at')
+            .eq('is_published', true)
+            .order('created_at', { ascending: false })
+            .limit(1),
+          canReadNotifications
+            ? Promise.all([
+                client.from('notifications').select('id', { count: 'exact', head: true }),
+                client
+                  .from('notifications')
+                  .select('id, created_at')
+                  .order('created_at', { ascending: false })
+                  .limit(1),
+              ])
+            : Promise.resolve(null),
+        ]);
+
+      // Fail open (no 304) if any posts fingerprint query failed or count/updated_at cannot be guaranteed
+      if (postsCountRes.error || postsMaxUpdRes.error || postsMaxCrtRes.error) {
+        return { etag: null, noticesReadable: false };
+      }
+      const pCount = postsCountRes.count;
+      if (typeof pCount !== 'number' || !Number.isFinite(pCount)) {
+        return { etag: null, noticesReadable: false };
+      }
+
+      const topUpd = Array.isArray(postsMaxUpdRes.data)
+        ? (postsMaxUpdRes.data[0] as { id?: string; updated_at?: string } | undefined)
+        : undefined;
+      const topCrt = Array.isArray(postsMaxCrtRes.data)
+        ? (postsMaxCrtRes.data[0] as { id?: string; created_at?: string } | undefined)
+        : undefined;
+
+      if (pCount > 0 && (!topUpd?.id || !topUpd?.updated_at || !topCrt?.id || !topCrt?.created_at)) {
+        return { etag: null, noticesReadable: false };
+      }
+
+      let nPart = 'no-notices';
+      let noticesReadable = false;
+      if (canReadNotifications && noticesPair) {
+        const [nCountRes, nMaxRes] = noticesPair;
+        if (nCountRes.error || nMaxRes.error || typeof nCountRes.count !== 'number') {
+          // Cannot verify notices freshness safely -> disable 304 for this request
+          return { etag: null, noticesReadable: false };
+        }
+        const topNotice = Array.isArray(nMaxRes.data)
+          ? (nMaxRes.data[0] as { id?: string; created_at?: string } | undefined)
+          : undefined;
+        nPart = `n:${nCountRes.count}:${topNotice?.id || ''}:${topNotice?.created_at || ''}`;
+        noticesReadable = true;
+      }
+
+      const rawFingerprint = [
+        'v1',
+        scope,
+        `p:${pCount}`,
+        `u:${topUpd?.id || ''}:${topUpd?.updated_at || ''}`,
+        `c:${topCrt?.id || ''}:${topCrt?.created_at || ''}`,
+        nPart,
+      ].join('|');
+
+      const hash = crypto
+        .createHash('sha256')
+        .update(rawFingerprint)
+        .digest('hex')
+        .slice(0, 20);
+      return { etag: `W/"c-${hash}"`, noticesReadable };
+    } catch {
+      return { etag: null, noticesReadable: false };
+    }
+  }
+
+  // Public content read (serves Supabase first, supports safe ETag/304, falls back cleanly to server-store)
   router.get('/content', async (req: Request, res: Response) => {
     const sbAdmin = getSupabaseAdminClient();
     const sbBearer = getSupabaseClientFromRequestBearer(req);
@@ -2415,6 +2600,34 @@ export function createApiRouter(): express.Router {
 
     for (const candidate of candidates) {
       try {
+        const scope = getContentClientScope(
+          req,
+          candidate.kind,
+          candidate.canReadNotifications
+        );
+        const { etag } = await computeSupabaseContentEtag({
+          client: candidate.client,
+          canReadNotifications: candidate.canReadNotifications,
+          scope,
+        });
+
+        // Fast 304 path: skips full posts.select('*') (512 KB) completely on Supabase!
+        if (etag && matchesIfNoneMatch(req.headers['if-none-match'], etag)) {
+          applyContentCacheHeaders(res, etag);
+          res.status(304).end();
+          return;
+        }
+
+        // Reuse serialized payload on same warm instance only when freshly verified ETag matches
+        if (etag) {
+          const cachedBody = getContentCacheEntry(etag);
+          if (cachedBody) {
+            applyContentCacheHeaders(res, etag);
+            res.json(cachedBody);
+            return;
+          }
+        }
+
         const readPostsFromCandidate = async () => {
           const primary = await candidate.client
             .from('posts')
@@ -2484,13 +2697,16 @@ export function createApiRouter(): express.Router {
                 ? dbNotices
                 : DEFAULT_NOTICES.map((n) => ({ ...n, isSample: true }));
 
-            res.json({
-              source: 'supabase',
+            const body = {
+              source: 'supabase' as const,
               hasDatabasePosts: dbPosts.length > 0,
               noticesAuthoritative: true,
               posts: resolvedPosts,
               notices: resolvedNotices,
-            });
+            };
+            if (etag) setContentCacheEntry(etag, body);
+            applyContentCacheHeaders(res, etag);
+            res.json(body);
             return;
           }
 
@@ -2510,13 +2726,16 @@ export function createApiRouter(): express.Router {
               ? storeRealNotices
               : DEFAULT_NOTICES.map((n) => ({ ...n, isSample: true }));
 
-          res.json({
-            source: 'supabase',
+          const body = {
+            source: 'supabase' as const,
             hasDatabasePosts: dbPosts.length > 0,
             noticesAuthoritative: false,
             posts: resolvedPosts,
             notices: fallbackNotices,
-          });
+          };
+          if (etag) setContentCacheEntry(etag, body);
+          applyContentCacheHeaders(res, etag);
+          res.json(body);
           return;
         }
 
@@ -2543,14 +2762,36 @@ export function createApiRouter(): express.Router {
       (n) => !n.isSample && n.id !== 'notice-starter-1'
     );
     const hasCustomLocalNotices = storeRealNotices.length > 0;
+    const noticesOut = hasCustomLocalNotices
+      ? storeRealNotices
+      : DEFAULT_NOTICES.map((n) => ({ ...n, isSample: true }));
+    const localScope = getContentClientScope(req, 'anon', hasCustomLocalNotices);
+    const localHash = crypto
+      .createHash('sha256')
+      .update(
+        JSON.stringify({
+          s: localScope,
+          p: published.map((p) => [p.id, p.updated_at || p.created_at || '']),
+          n: noticesOut.map((n) => [n.id, n.created_at || '']),
+        })
+      )
+      .digest('hex')
+      .slice(0, 20);
+    const localEtag = `W/"c-local-${localHash}"`;
+
+    if (matchesIfNoneMatch(req.headers['if-none-match'], localEtag)) {
+      applyContentCacheHeaders(res, localEtag);
+      res.status(304).end();
+      return;
+    }
+
+    applyContentCacheHeaders(res, localEtag);
     res.json({
       source: 'server-store',
       hasDatabasePosts: published.length > 0,
       noticesAuthoritative: hasCustomLocalNotices && !isSupabaseUrlConfigured(),
       posts: published,
-      notices: hasCustomLocalNotices
-        ? storeRealNotices
-        : DEFAULT_NOTICES.map((n) => ({ ...n, isSample: true })),
+      notices: noticesOut,
     });
   });
 
@@ -4447,6 +4688,80 @@ export function createApiRouter(): express.Router {
     res.json({
       awarded: result.awarded,
       pointsAdded: result.pointsAdded,
+      message: result.message,
+      summary,
+    });
+  });
+
+  router.get('/gamification/prayers/today', async (req: Request, res: Response) => {
+    const sb = getSupabaseAdminClient();
+    const authUser = await resolveAuthenticatedUser(req, sb);
+    if (!authUser) {
+      res.status(401).json({ error: 'يرجى تسجيل الدخول أولاً.' });
+      return;
+    }
+
+    const state = await getCompletedPrayersForDate({
+      sb,
+      getLocalStore: getGamificationStore,
+      userId: authUser.userId,
+    });
+    res.json(state);
+  });
+
+  router.post('/gamification/prayer-complete', async (req: Request, res: Response) => {
+    const sb = getSupabaseAdminClient();
+    const authUser = await resolveAuthenticatedUser(req, sb);
+    if (!authUser) {
+      res.status(401).json({ error: 'يرجى تسجيل الدخول لتسجيل إتمام الصلاة.' });
+      return;
+    }
+
+    const rawPrayerKey =
+      req.body && typeof req.body === 'object'
+        ? (req.body as Record<string, unknown>).prayerKey
+        : '';
+    if (!isObligatoryPrayerKey(rawPrayerKey)) {
+      res.status(400).json({ error: 'اسم الصلاة غير صالح.' });
+      return;
+    }
+
+    const result = await completePrayerAndAwardPoints({
+      sb,
+      getLocalStore: getGamificationStore,
+      saveLocalStore: saveGamificationStore,
+      userId: authUser.userId,
+      displayName: authUser.displayName,
+      avatarUrl: authUser.avatarUrl,
+      prayerKey: rawPrayerKey,
+    });
+
+    if (!result.ok) {
+      res.status(503).json({
+        ok: false,
+        awarded: false,
+        alreadyCompleted: false,
+        pointsAdded: 0,
+        dateKey: result.dateKey,
+        completedPrayers: result.completedPrayers,
+        error: result.message,
+      });
+      return;
+    }
+
+    const summary = await buildGamificationResponse(
+      sb,
+      authUser,
+      result.record,
+      false
+    );
+    res.json({
+      ok: true,
+      awarded: result.awarded,
+      alreadyCompleted: result.alreadyCompleted,
+      pointsAdded: result.pointsAdded,
+      dateKey: result.dateKey,
+      completedPrayers: result.completedPrayers,
       message: result.message,
       summary,
     });
